@@ -273,7 +273,12 @@ describe("server identity and tool list", () => {
             properties: {
               oldText: {
                 type: "string",
-                description: "Text to search for - must match exactly",
+                description:
+                  "Text to search for. It matches the file's text exactly, except that line " +
+                  "endings (LF or CRLF) never matter; when there is no exact match, a run of " +
+                  "whole lines matches if each line is equal once leading and trailing " +
+                  "whitespace is ignored, and newText then takes the file's indentation. " +
+                  "Whitespace inside a line must match.",
               },
               newText: {
                 type: "string",

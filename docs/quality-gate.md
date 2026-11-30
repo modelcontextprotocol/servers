@@ -195,7 +195,9 @@ covers: the repo-wide tooling and the guards that keep the gate itself honest.
   installed server. It catches what the boot smoke cannot, since the smoke
   runs the checkout: a file missing from the tarball, a dependency that only
   resolves inside the workspace. It also fails an npm tarball that ships a
-  test, a test helper or a test runner's config. It needs the network, so it is not a gate
+  test, a test helper or a test runner's config, and one that leaves out the
+  license file its `package.json` names (`SEE LICENSE IN LICENSE`; the
+  packages #5700 has yet to fix are exempt). It needs the network, so it is not a gate
   stage. `release.yml` runs it before anything publishes, and the `release`
   skill runs it by hand for the release ledger.
 - **`npm run format`** rewrites files, so it is something you run, not
