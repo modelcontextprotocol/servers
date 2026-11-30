@@ -318,6 +318,17 @@ By default nothing caps the graph. Set `MEMORY_MAX_ENTITIES`, `MEMORY_MAX_RELATI
 - The delete tools are never refused, so a graph over a limit (one that grew before the limit was set, or lowered) can always be shrunk. While it is over, calls that would grow it further on that dimension are refused.
 - `MEMORY_MAX_FILE_BYTES` counts the bytes of the file as it would be saved, unreadable lines included, so it bounds the cost of each write directly. The counts are easier to reason about but do not bound how long each entity's observations grow.
 
+#### Lines the server cannot read
+
+Each line of the memory file is expected to be one JSON object with `"type": "entity"` or `"type": "relation"` and the fields described under [Core Concepts](#core-concepts). The server reads the whole file on every tool call, and leaves any other non-blank line out of the graph it loads: a line that is not JSON, a JSON value that is not an object (a number, a string, `null`), a JSON array, an object whose `type` is missing or is neither `entity` nor `relation`, and an entity or relation that fails its schema (an entity with no `entityType`, an observation that is not a string, a relation with no `relationType`, say).
+
+- **Most skipped lines are logged to stderr, not all.** A line that is not JSON logs `Skipping malformed line in memory file`, a non-object value logs `Skipping non-object line in memory file`, and an entity or relation that fails its schema logs `Skipping invalid entity in memory file:` or `Skipping invalid relation in memory file:` followed by the fields at fault. A JSON array, and an object whose `type` is missing or unknown, are skipped without a message. The messages repeat each time the file is read, so on every tool call.
+- **Skipped lines are kept.** Every save writes them back unchanged, after the graph's own lines, so a write never drops data the server could not read. Blank lines are not kept: a save removes them.
+- **Skipped lines count toward `MEMORY_MAX_FILE_BYTES`**, since they are part of the file each save writes.
+- **No tool can reach a skipped line.** `read_graph`, `search_nodes` and `open_nodes` do not show it. `delete_entities` and `delete_observations` report its name as not found, and `add_observations` and `create_relations` refuse it as an entity that does not exist. `create_entities` under the same name stores a second record beside the skipped line rather than replacing it. A skipped relation matches no `delete_relations` call, and stays in the file after the entities it names are deleted.
+
+**The only fix is to edit the file by hand.** Quit every MCP client using the memory file, so that no server writes it while you work, then correct or delete the line in a text editor and start the clients again. A stderr line from the list above, or a `not found` for an entity you can see in the file, is the sign to look.
+
 # VS Code Installation Instructions
 
 For quick installation, use one of the one-click installation buttons below:
