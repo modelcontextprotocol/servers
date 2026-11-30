@@ -307,10 +307,13 @@ GHSA=GHSA-xxxx-yyyy-zzzz   # the advisory's real id
 ITEM_ID=   # never let an earlier lookup's id survive a failed one
 LOOKED=    # set only by a lookup over a COMPLETE listing
 [ -n "$BOARD" ] || board_list   # reuse the batch's listing; fetch only if there is none
-if [ -n "$BOARD" ]; then
+# Re-check what was handed in: a BOARD from another recipe may be truncated.
+if jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null 2>&1; then
   ITEM_ID=$(jq -r --arg p "[$GHSA]" '.items[] | select(.content.type=="DraftIssue")
         | select(.content.title | startswith($p)) | .id' <<<"$BOARD") && LOOKED=1
   [ -n "$ITEM_ID" ] || echo "no draft card titled [$GHSA] on #43" >&2
+else
+  echo "BOARD incomplete or failed — run board_list again; not concluding anything" >&2
 fi
 ```
 
@@ -382,10 +385,11 @@ ropt() {
 }
 STATUS_FID=$(rfield Status); PRIORITY_FID=$(rfield Priority)
 
-# The whole board with Status and Priority, once per batch. --paginate fails
-# the command on a failed page, so an incomplete listing is never kept.
+# The whole board with Status and Priority, once per batch. Captured before
+# jq, so a failed page empties RBOARD instead of hiding behind jq's status.
 RBOARD=$(gh api --paginate --slurp \
-  "$P/items?per_page=100&fields=$STATUS_FID,$PRIORITY_FID" | jq 'add') || RBOARD=
+  "$P/items?per_page=100&fields=$STATUS_FID,$PRIORITY_FID") \
+  && RBOARD=$(jq 'add' <<<"$RBOARD") || RBOARD=
 
 # This repo's issue N → its card's numeric item id, from that one listing.
 N=<ISSUE_NUMBER>

@@ -61,6 +61,7 @@ if jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null; then
     | grep -i "<keyword>"
 else
   echo "board listing incomplete or failed — raise --limit; not concluding anything" >&2
+  BOARD=   # never leave a bad listing for the next recipe to reuse
 fi
 ```
 
