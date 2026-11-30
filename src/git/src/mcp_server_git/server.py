@@ -486,6 +486,34 @@ def _has_staged_changes(repo: git.Repo) -> bool:
     return bool(repo.index.diff(repo.head.commit))
 
 
+def _commit_date(repo: git.Repo, role: str) -> str | None:
+    """`GIT_<role>_DATE`, as git itself reads it (#5690); None when unset.
+
+    GitPython's `index.commit()` parses these variables with its own
+    `parse_date()`, which rejects formats `git commit` accepts (ISO-8601 with
+    `Z`, `+02:00` or `-0500` offsets, fractional seconds). `git var` parses
+    them with git's own date parser, so every format and every rejection
+    matches `git commit`. The `<timestamp> <offset>` it prints is git's
+    internal format, which `parse_date()` accepts as the explicit
+    `author_date`/`commit_date`. The placeholder name and email only keep
+    `git var` from refusing an unset identity; the date is all that is read.
+    `role` is `AUTHOR` or `COMMITTER`.
+    """
+    variable = f"GIT_{role}_DATE"
+    # Unset or empty means "now" to git and to GitPython alike.
+    if not os.environ.get(variable):
+        return None
+    try:
+        ident = repo.git.var(
+            f"GIT_{role}_IDENT",
+            env={f"GIT_{role}_NAME": "-", f"GIT_{role}_EMAIL": "-"},
+        )
+    except git.GitCommandError as e:
+        raise ValueError(f"{variable}: {_git_stderr(e)}") from e
+    timestamp, offset = ident.rsplit(" ", 2)[1:]
+    return f"{timestamp} {offset}"
+
+
 def git_commit(
     repo: git.Repo, message: str, *, allowed_repository: Path | None = None
 ) -> str:
@@ -497,6 +525,8 @@ def git_commit(
             "No changes staged for commit. Use git_add to stage changes first; "
             "git_status shows what is currently staged."
         )
+    author_date = _commit_date(repo, "AUTHOR")
+    commit_date = _commit_date(repo, "COMMITTER")
     git_dir = Path(repo.git_dir)
     merge_head = git_dir / "MERGE_HEAD"
     if merge_head.exists():
@@ -506,14 +536,25 @@ def git_commit(
         parents = [repo.head.commit] + [
             repo.commit(sha) for sha in merge_head.read_text().split()
         ]
-        commit = repo.index.commit(message, parent_commits=parents, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            parent_commits=parents,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
         autostash_note = _apply_merge_autostash(repo, allowed_repository)
     else:
         # skip_hooks: GitPython runs the repository's hooks itself, ignoring
         # the core.hooksPath override (`harden_repo`).
-        commit = repo.index.commit(message, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         autostash_note = ""
     return f"Changes committed successfully with hash {commit.hexsha}{autostash_note}"
 

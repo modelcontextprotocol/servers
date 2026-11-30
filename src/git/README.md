@@ -241,6 +241,8 @@ For Docker, pass the variables to `docker run` with `-e`, as the Docker examples
 ]
 ```
 
+The commit's dates follow `git commit` too: the current time, unless `GIT_AUTHOR_DATE` or `GIT_COMMITTER_DATE` is set in the server's environment. Git itself parses them, so any format in `git commit`'s DATE FORMATS works (ISO 8601 such as `2026-01-01T00:00:00Z`, RFC 2822, or Git's internal `@<timestamp> <offset>`), and a value Git rejects fails the commit with Git's error.
+
 ### Usage with Claude Desktop
 
 Add this to your `claude_desktop_config.json`:
