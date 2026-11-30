@@ -373,9 +373,11 @@ test("checkImage fails a build that reports no image ID", async () => {
 });
 
 test("checkImage does not stop-check an image the table does not say stops", async () => {
+  // Every listed image says it stops (#5611), so the entry is made up.
   const { docker, ran } = fakeDocker();
   const { connect } = fakeSession({ tools: ["get_current_time"] });
-  await checkImage(byName("time"), { docker, connect, ...quiet });
+  const image = { ...byName("time"), cleanStop: false };
+  await checkImage(image, { docker, connect, ...quiet });
   assert.deepEqual(ran(), ["build", "rm"]);
 });
 
