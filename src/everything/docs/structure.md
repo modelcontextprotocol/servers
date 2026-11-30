@@ -194,8 +194,9 @@ src/everything
     - returns an inline `resource` with the gzipped data.
   - The linked resource is a per-session resource at `demo://resource/session/<name>` (`resources/session.ts`) for a 2025-era client, and a minted one at `demo://resource/minted/<id>/<name>` (`resources/minted.ts`) for a 2026-07-28 client, with `mimeType: application/gzip`.
   - Environment controls:
-    - `GZIP_MAX_FETCH_SIZE` (bytes, default 10 MiB)
-    - `GZIP_MAX_FETCH_TIME_MILLIS` (ms, default 30000)
+    - `GZIP_MAX_FETCH_SIZE` (whole bytes, default 10 MiB)
+    - `GZIP_MAX_FETCH_TIME_MILLIS` (whole ms up to 2147483647, default 30000)
+    - A size or time value that is not such a whole number falls back to its default, with a one-line warning on stderr
     - `GZIP_ALLOWED_DOMAINS` (comma-separated name allowlist, checked on the caller's URL and on every redirect hop; empty means any name is allowed)
     - `GZIP_ALLOW_PRIVATE_IPS` (`1`/`true` to allow loopback, private, link-local and other non-public addresses; by default a host that resolves to one is refused, on every hop)
 - `simulate-research-query.ts`
