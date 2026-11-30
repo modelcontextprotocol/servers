@@ -180,6 +180,29 @@ export function skippedEntitiesNotice(skipped: string[]): string {
   );
 }
 
+// Requested relations that createRelations did not create: the relation
+// already existed, or repeated an earlier one in the same batch (#5654).
+// createRelations returns the requested relation objects themselves, so
+// identity tells them apart, as it does for skippedEntityNames.
+export function skippedRelations(
+  requested: Relation[],
+  created: Relation[],
+): Relation[] {
+  return requested.filter((r) => !created.includes(r));
+}
+
+// Text telling the agent which relations create_relations skipped.
+export function skippedRelationsNotice(skipped: Relation[]): string {
+  const one = skipped.length === 1;
+  const listed = skipped
+    .map((r) => `${r.from} -[${r.relationType}]-> ${r.to}`)
+    .join(", ");
+  return (
+    `Skipped ${skipped.length} ${one ? "relation that already exists" : "relations that already exist"}: ` +
+    `${listed}. ${one ? "It is" : "They are"} already in the graph, so nothing was added for ${one ? "it" : "them"}.`
+  );
+}
+
 // Opt-in ceilings on how large the write tools may grow the graph (#5525).
 // Every mutation reads the whole graph file and writes it back under the
 // cross-process lock, so its cost, and how long it holds the lock, grow
@@ -1646,7 +1669,7 @@ export function createServer(
     {
       title: "Create Relations",
       description:
-        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice. A relation already in the graph, or that repeats an earlier relation in the same call, is skipped; the result lists the skipped relations in `skipped`.",
       inputSchema: z.object({
         relations: z
           .array(RelationSchema)
@@ -1656,6 +1679,8 @@ export function createServer(
       }),
       outputSchema: z.object({
         relations: z.array(RelationSchema),
+        // Present only when at least one requested relation was skipped.
+        skipped: z.array(RelationSchema).optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -1667,11 +1692,24 @@ export function createServer(
     async ({ relations }) => {
       const result = await knowledgeGraphManager.createRelations(relations);
       notifyGraphUpdated();
+      // Existing relations are ignored. Say so, as create_entities does:
+      // otherwise an empty result reads as nothing having happened (#5654).
+      const skipped = skippedRelations(relations, result);
+      const content = [
+        { type: "text" as const, text: JSON.stringify(result, null, 2) },
+      ];
+      if (skipped.length > 0) {
+        content.push({
+          type: "text" as const,
+          text: skippedRelationsNotice(skipped),
+        });
+      }
       return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(result, null, 2) },
-        ],
-        structuredContent: { relations: result },
+        content,
+        structuredContent:
+          skipped.length > 0
+            ? { relations: result, skipped }
+            : { relations: result },
       };
     },
   );
