@@ -1913,6 +1913,26 @@ class _LiteralRepo(git.Repo):
     GitCommandWrapperType = _LiteralGit
 
 
+def server_instructions(repository: Path | None) -> str | None:
+    """The `instructions` the server sends a client, naming `repository`.
+
+    Confined by `--repository`, the server tells the model the one
+    `repo_path` it accepts before the model's first call, so it does not have
+    to guess one and read the allowed repository back from a refusal (#5610).
+    The path named is the one `validate_repo_path` compares against (resolved),
+    so the exact string passes. Unconfined, any repository is in scope and
+    there is nothing to name, so the server sends none.
+    """
+    if repository is None:
+        return None
+    root = repository.resolve()
+    return (
+        f"This server is confined to the Git repository at {root}. Pass "
+        "exactly that path as repo_path to every tool and prompt: a path "
+        "outside that repository is refused."
+    )
+
+
 def create_server(repository: Path | None) -> MCPServer:
     """The git server, confined to `repository` when one is given."""
 
@@ -1936,6 +1956,9 @@ def create_server(repository: Path | None) -> MCPServer:
     server = MCPServer(
         "mcp-git",
         version=SERVER_VERSION,
+        # Both eras deliver it: the 2025-11-25 `initialize` result and the
+        # 2026-07-28 `server/discover` result each carry `instructions`.
+        instructions=server_instructions(repository),
         middleware=[reject_unknown_tools],
         # The tool list never changes, so `subscriptions/listen` is not
         # served, and the 2026-07-28 capabilities say so (listChanged false).
