@@ -31,7 +31,7 @@ import pytest
 import mcp_server_fetch.server as server_module
 from mcp_server_fetch import readability_js
 
-from .harness import FakeWeb, connect
+from .harness import SUBPROCESS_TIMEOUT_SCALE, FakeWeb, connect
 
 PAGE = "https://example.com/article"
 
@@ -272,6 +272,33 @@ def test_npm_is_run_by_the_path_shutil_which_resolves(
         [found["node"], "-v"],
         [found["npm"], "install", "--no-audit", "--no-fund"],
     ]
+
+
+# --- #5658: tests run the children under stretched budgets ------------------
+
+
+def test_children_run_under_the_stretched_test_budgets(
+    jsdir: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The autouse `generous_subprocess_timeouts` fixture keeps a loaded
+    # machine's slow but healthy child from being killed mid-test (#5658);
+    # this pins that the probe, the install and the extraction all get it.
+    monkeypatch.setattr(readability_js.shutil, "which", lambda name: f"/x/{name}")
+    timeouts: list[float] = []
+
+    def run(argv: list[str], timeout: float, cwd: Path | None = None) -> Any:
+        timeouts.append(timeout)
+        if argv[1] == "install":
+            install(jsdir)
+        # Extraction exits 1, so the call falls back without reading output.
+        code = 1 if argv[1].endswith("ExtractArticle.js") else 0
+        return subprocess.CompletedProcess(argv, code, "v24.0.0\n", "")
+
+    monkeypatch.setattr(readability_js, "_run", run)
+    assert readability_js.extract_article(ARTICLE) is None
+    scale = SUBPROCESS_TIMEOUT_SCALE
+    assert timeouts == [10.0 * scale, 120.0 * scale, 30.0 * scale]
+    assert "Readability.js failed (exit 1)" in capfd.readouterr().err
 
 
 # --- Each way Readability.js can be unavailable falls back -------------------

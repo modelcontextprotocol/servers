@@ -180,6 +180,35 @@ def private_tempdir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
+# How far the subprocess budgets are stretched for tests (#5658).
+SUBPROCESS_TIMEOUT_SCALE = 10
+
+
+@pytest.fixture(autouse=True)
+def generous_subprocess_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stretch ``readability_js``'s production timeouts for every test.
+
+    The real ``node -v`` probe, npm install and extraction run under budgets
+    sized for an idle machine (10 s, 120 s, 30 s). On a saturated one (a gate
+    run beside another worktree's build) a healthy child can outlast them, is
+    killed, and a test of something else entirely (stderr routing,
+    simplification) fails on the wall clock (#5658). Retries are forbidden, so
+    the budget is raised instead. A test of the timeout path itself sets its
+    own short timeout with ``monkeypatch.setattr`` in its body, which runs
+    after this autouse fixture and so overrides it.
+    """
+    for name in (
+        "VERSION_TIMEOUT_SECONDS",
+        "INSTALL_TIMEOUT_SECONDS",
+        "EXTRACT_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.setattr(
+            readability_js,
+            name,
+            getattr(readability_js, name) * SUBPROCESS_TIMEOUT_SCALE,
+        )
+
+
 async def raw_request(
     method: str, params: dict[str, Any]
 ) -> JSONRPCResponse | JSONRPCError:
