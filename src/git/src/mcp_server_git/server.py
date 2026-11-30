@@ -57,6 +57,19 @@ SERVER_VERSION = version("mcp-server-git")
 # Default number of context lines to show in diff output
 DEFAULT_CONTEXT_LINES = 3
 
+# The two parameters most tools share, described once so every tool's input
+# schema tells the model what they are (#5647).
+RepoPath = Annotated[str, Field(description="The path to the Git repository.")]
+ContextLines = Annotated[
+    int,
+    Field(
+        description=(
+            "Number of context lines to show around each change. "
+            f"Defaults to {DEFAULT_CONTEXT_LINES}."
+        )
+    ),
+]
+
 
 class FlagInjectionError(BadName):
     """A flag-injection guard's rejection of a value starting with '-'.
@@ -1980,7 +1993,7 @@ def create_server(repository: Path | None) -> MCPServer:
         description="Asks the model for a commit message for the staged changes",
     )
     def commit_message(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         with (
             _GIT_LOCK,
@@ -1999,7 +2012,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ),
     )
     def summarize_changes(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         target: Annotated[
             str | None,
             Field(
@@ -2025,7 +2038,7 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def status(repo_path: str) -> str:
+    def status(repo_path: RepoPath) -> str:
         return f"Repository status:\n{git_status(open_repo(repo_path))}"
 
     @server.tool(
@@ -2036,7 +2049,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff_unstaged(
-        repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
         diff = git_diff_unstaged(open_repo(repo_path), context_lines)
         return f"Unstaged changes:\n{diff}"
@@ -2048,7 +2061,9 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def diff_staged(repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES) -> str:
+    def diff_staged(
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
+    ) -> str:
         diff = git_diff_staged(open_repo(repo_path), context_lines)
         return f"Staged changes:\n{diff}"
 
@@ -2060,7 +2075,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff(
-        repo_path: str, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath,
+        target: Annotated[
+            str,
+            Field(
+                description=(
+                    "A branch, tag, commit SHA or relative revision (HEAD~1) "
+                    "to diff the working tree against, or a revision range "
+                    "(main..feature, main...feature) to diff between"
+                )
+            ),
+        ],
+        context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
     ) -> str:
         result = git_diff(open_repo(repo_path), target, context_lines)
         return f"Diff with {target}:\n{result}"
@@ -2073,7 +2099,10 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def commit(repo_path: str, message: str) -> str:
+    def commit(
+        repo_path: RepoPath,
+        message: Annotated[str, Field(description="The commit message")],
+    ) -> str:
         return git_commit(open_repo(repo_path), message, allowed_repository=repository)
 
     @server.tool(
@@ -2084,7 +2113,19 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def add(repo_path: str, files: Annotated[list[str], Field(min_length=1)]) -> str:
+    def add(
+        repo_path: RepoPath,
+        files: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                description=(
+                    "Paths of the files to stage, relative to the repository "
+                    "root or absolute inside it. ['.'] stages everything"
+                ),
+            ),
+        ],
+    ) -> str:
         return git_add(open_repo(repo_path), files)
 
     @server.tool(
@@ -2095,7 +2136,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def reset(repo_path: str) -> str:
+    def reset(repo_path: RepoPath) -> str:
         return git_reset(open_repo(repo_path))
 
     @server.tool(
@@ -2115,7 +2156,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def log(
-        repo_path: str,
+        repo_path: RepoPath,
         max_count: Annotated[
             int,
             Field(
@@ -2164,8 +2205,10 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def create_branch(
-        repo_path: str,
-        branch_name: str,
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str, Field(description="The name of the new branch to create")
+        ],
         base_branch: Annotated[
             str | None,
             Field(
@@ -2187,7 +2230,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def checkout(repo_path: str, branch_name: str) -> str:
+    def checkout(
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "The branch to switch to. A tag, commit SHA or "
+                    "remote-tracking branch is also accepted, and detaches HEAD"
+                )
+            ),
+        ],
+    ) -> str:
         return git_checkout(
             open_repo(repo_path), branch_name, allowed_repository=repository
         )
@@ -2205,7 +2259,7 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def merge(
-        repo_path: str,
+        repo_path: RepoPath,
         source_branch: Annotated[
             str,
             Field(
@@ -2236,7 +2290,19 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def show(repo_path: str, revision: str) -> str:
+    def show(
+        repo_path: RepoPath,
+        revision: Annotated[
+            str,
+            Field(
+                description=(
+                    "The commit to show: a branch, tag, commit SHA or relative "
+                    "revision (HEAD~1). <revision>:<path> shows a file's "
+                    "contents or a directory's listing at that revision"
+                )
+            ),
+        ],
+    ) -> str:
         return git_show(open_repo(repo_path), revision)
 
     @server.tool(
@@ -2247,7 +2313,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def branch(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         branch_type: Annotated[
             str,
             Field(
@@ -2282,7 +2348,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def remote(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         return git_remote(open_repo(repo_path))
 
