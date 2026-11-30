@@ -5,7 +5,7 @@
 // write failed with a raw ENOENT naming the internal .lock file. Driven
 // through an MCP client over an in-memory transport, so each test asserts on
 // what a client sees.
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { promises as fs } from "fs";
 import path from "path";
 import { call, connect, makeTempGraph, textOf } from "./helpers.js";
@@ -49,6 +49,7 @@ describe("a memory file whose directory does not exist", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await connection?.close();
     connection = undefined;
     await cleanup();
@@ -95,11 +96,31 @@ describe("a memory file whose directory does not exist", () => {
     const filePath = path.join(dir, "not-a-dir", "memory.jsonl");
     connection = await connect(filePath);
 
-    const result = await call(connection.client, "create_entities", {
-      entities: [alice],
+    for (const [name, args] of TOOLS) {
+      const result = await call(connection.client, name, args);
+      expect({ name, result }).toEqual({
+        name,
+        result: {
+          content: [{ type: "text", text: expectedError(filePath) }],
+          isError: true,
+        },
+      });
+    }
+  });
+
+  // ENOTDIR from a read whose directory checks out is not an empty graph:
+  // the read's own error reaches the client. A real filesystem cannot produce
+  // that combination, so the read is made to fail.
+  it("passes through an ENOTDIR read in a directory that exists", async () => {
+    connection = await connect(path.join(dir, "memory.jsonl"));
+    const notDir = Object.assign(new Error("ENOTDIR: simulated"), {
+      code: "ENOTDIR",
     });
+    vi.spyOn(fs, "readFile").mockRejectedValueOnce(notDir);
+
+    const result = await call(connection.client, "read_graph");
     expect(result).toEqual({
-      content: [{ type: "text", text: expectedError(filePath) }],
+      content: [{ type: "text", text: "ENOTDIR: simulated" }],
       isError: true,
     });
   });

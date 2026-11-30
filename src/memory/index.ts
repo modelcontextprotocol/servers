@@ -1041,11 +1041,15 @@ export class KnowledgeGraphManager {
       };
       return { graph, unreadable, size };
     } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      // A path component that is a file (ENOTDIR) is a missing directory too,
+      // and gets the same error; should the directory check still pass, the
+      // original error stands rather than reading as an empty graph.
+      if (code === "ENOTDIR") {
+        await this.requireMemoryDirectory();
+        throw error;
+      }
+      if (code === "ENOENT") {
         // A missing file is an empty graph, but only in a directory a write
         // can create it in (see requireMemoryDirectory).
         await this.requireMemoryDirectory();
