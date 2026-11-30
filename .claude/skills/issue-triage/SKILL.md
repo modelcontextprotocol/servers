@@ -42,10 +42,14 @@ reporter is notified of each one. So:
   manifest** that lists each item, its class, and the issue it will point at.
   A wrong class is cheap to fix in a file and expensive to fix after a
   notification went out. Closing a single item the maintainer named is fine.
-- **Pace every write loop** by `AGENTS.md` **Pacing GitHub writes**, and
+- **Pace every write loop** by `AGENTS.md` **Pacing GitHub calls**, and
   **stop on the first failed call** rather than carrying on blind. GitHub's
   secondary rate limit trips well before its primary one, and a loop that
   keeps going after a 403 leaves a half-applied batch nobody can see.
+- **List the board once per pass**, not once per issue, by the same rule.
+  The finder and the audit below each take one listing; per-issue `board-ops`
+  calls in a pass resolve their ids from it: `BOARD=$(cat "$D/b43.json")`
+  hands it to the `board-ops` lookups (**One listing per batch**).
 - **Never restate a vulnerability in public**, not even to summarize a report
   that was already filed publicly. See [Security reports](#security-reports).
 - **Keep dumps outside the repository.** Every snapshot and manifest below goes
@@ -469,7 +473,7 @@ done < "$D/manifest.tsv"
 ```
 
 Each `sleep 8` paces a sustained loop, long enough to stay inside every limit
-in `AGENTS.md` **Pacing GitHub writes** for as long as the batch runs.
+in `AGENTS.md` **Pacing GitHub calls** for as long as the batch runs.
 
 The step 0 issue closes take the same two sweep additions during the backlog
 sweep: the close label (`gh issue edit <N> --add-label`) and the `#4875`
