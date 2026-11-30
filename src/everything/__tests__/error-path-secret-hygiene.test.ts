@@ -14,9 +14,10 @@
  * and the opt-in case first shows `get-env` really returns the value
  * unmasked, so the flag is known to be in effect.
  *
- * The gzip tool reads `GZIP_ALLOW_PRIVATE_IPS` when its module loads, so it
- * is cleared before the server is imported: the refusal must not depend on
- * the developer's shell. The cases were first prototyped by GitHub user
+ * The gzip tool reads `GZIP_ALLOW_PRIVATE_IPS` and `GZIP_ALLOWED_DOMAINS`
+ * when its module loads, and a domain allowlist refuses a host before the
+ * address check runs, so both are cleared before the server is imported:
+ * the refusal must not depend on the developer's shell. The cases were first prototyped by GitHub user
  * Shanmukh-l33t on the issue.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +26,7 @@ import { INCLUDE_SECRETS_VAR } from "../tools/get-env.js";
 
 vi.hoisted(() => {
   vi.stubEnv("GZIP_ALLOW_PRIVATE_IPS", "");
+  vi.stubEnv("GZIP_ALLOWED_DOMAINS", "");
 });
 
 /** The planted credential value, unique enough not to occur by accident. */
