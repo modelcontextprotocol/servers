@@ -6,6 +6,7 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           }
@@ -29,11 +30,13 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "context_lines": {
             "default": 3,
+            "description": "Number of context lines to show around each change. Defaults to 3.",
             "title": "Context Lines",
             "type": "integer"
           }
@@ -57,11 +60,13 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "context_lines": {
             "default": 3,
+            "description": "Number of context lines to show around each change. Defaults to 3.",
             "title": "Context Lines",
             "type": "integer"
           }
@@ -85,15 +90,18 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "target": {
+            "description": "A branch, tag, commit SHA or relative revision (HEAD~1) to diff the working tree against, or a revision range (main..feature, main...feature) to diff between",
             "title": "Target",
             "type": "string"
           },
           "context_lines": {
             "default": 3,
+            "description": "Number of context lines to show around each change. Defaults to 3.",
             "title": "Context Lines",
             "type": "integer"
           }
@@ -118,10 +126,12 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "message": {
+            "description": "The commit message",
             "title": "Message",
             "type": "string"
           }
@@ -146,10 +156,12 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "files": {
+            "description": "Paths of the files to stage, relative to the repository root or absolute inside it. ['.'] stages everything",
             "items": {
               "type": "string"
             },
@@ -178,6 +190,7 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           }
@@ -201,6 +214,7 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
@@ -257,10 +271,12 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "branch_name": {
+            "description": "The name of the new branch to create",
             "title": "Branch Name",
             "type": "string"
           },
@@ -298,10 +314,12 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "branch_name": {
+            "description": "The branch to switch to. A tag, commit SHA or remote-tracking branch is also accepted, and detaches HEAD",
             "title": "Branch Name",
             "type": "string"
           }
@@ -326,6 +344,7 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
@@ -361,10 +380,12 @@
       "inputSchema": {
         "properties": {
           "repo_path": {
+            "description": "The path to the Git repository.",
             "title": "Repo Path",
             "type": "string"
           },
           "revision": {
+            "description": "The commit to show: a branch, tag, commit SHA or relative revision (HEAD~1). <revision>:<path> shows a file's contents or a directory's listing at that revision",
             "title": "Revision",
             "type": "string"
           }

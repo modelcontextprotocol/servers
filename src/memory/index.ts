@@ -203,6 +203,29 @@ export function skippedEntitiesNotice(skipped: string[]): string {
   );
 }
 
+// Requested relations that createRelations did not create: the relation
+// already existed, or repeated an earlier one in the same batch (#5654).
+// createRelations returns the requested relation objects themselves, so
+// identity tells them apart, as it does for skippedEntityNames.
+export function skippedRelations(
+  requested: Relation[],
+  created: Relation[],
+): Relation[] {
+  return requested.filter((r) => !created.includes(r));
+}
+
+// Text telling the agent which relations create_relations skipped.
+export function skippedRelationsNotice(skipped: Relation[]): string {
+  const one = skipped.length === 1;
+  const listed = skipped
+    .map((r) => `${r.from} -[${r.relationType}]-> ${r.to}`)
+    .join(", ");
+  return (
+    `Skipped ${skipped.length} ${one ? "relation that already exists" : "relations that already exist"}: ` +
+    `${listed}. ${one ? "It is" : "They are"} already in the graph, so nothing was added for ${one ? "it" : "them"}.`
+  );
+}
+
 // Opt-in ceilings on how large the write tools may grow the graph (#5525).
 // Every mutation reads the whole graph file and writes it back under the
 // cross-process lock, so its cost, and how long it holds the lock, grow
@@ -375,9 +398,28 @@ async function isLockStale(
 //   holder that stops refreshing it for staleMs is presumed dead. A lock
 //   file can go no further without a lock the kernel releases itself, which
 //   Node offers only through a native dependency.
-// - A guard left by a crash is cleared by path. Two processes clearing the
-//   same one at once can remove a guard a third took in between, which
-//   leaves that third process unguarded for its few calls (#5624).
+// - A guard left by a crash is never deleted where it stands
+//   (clearCrashLeftGuard): it is renamed aside and compared with the file
+//   judged stale, as a stale lock is, so two processes clearing the same one
+//   at once cannot remove a guard a third took in between (#5624). A live
+//   guard taken aside that way is put back with an exclusive link, which
+//   never replaces a guard a fourth process created at the path in that
+//   moment. What is left, each needing a crash inside a guarded section,
+//   two clearers of that guard at once and a third process taking it
+//   between them, and then one more event within the two calls between the
+//   rename and the link:
+//   - A fourth process creates a guard at the path. The third's guard cannot
+//     go back without replacing the fourth's, so it is dropped, and the third
+//     and fourth each run believing they hold the guard.
+//   - The link fails for another reason (a filesystem without hard links,
+//     say). The third's guard is dropped, as the removal by path dropped it
+//     before.
+//   - The third finishes and drops its guard, finding the path empty. The
+//     link then puts back a guard nobody holds, and writers wait for it to
+//     go stale as for one left by a crash: a delay of at most staleMs, never
+//     two writers at once.
+//   A server from before #5624 still clears a guard by path, with the wider
+//   gap that had.
 // - A server older than this change takes the guard only to break a lock. It
 //   releases without the guard and runs as soon as it has created the lock.
 //   Sharing a memory file with one is safe in every way it was before (same
@@ -404,7 +446,8 @@ function pause(retryMs: number): Promise<void> {
 
 // Whether a guard stands at guardPath. One left by a crash (older than
 // staleMs) is cleared on the way, and still reported: the caller looks again.
-async function isGuardHeld(
+// Exported for tests, which drive two clearers of one guard in turn.
+export async function isGuardHeld(
   guardPath: string,
   staleMs: number,
 ): Promise<boolean> {
@@ -422,13 +465,51 @@ async function isGuardHeld(
     throw error;
   }
   try {
-    if ((await judgeLock(handle, staleMs)).stale) {
-      await fs.unlink(guardPath).catch(ignoreError);
+    const judged = await judgeLock(handle, staleMs);
+    if (judged.stale) {
+      await clearCrashLeftGuard(guardPath, judged);
     }
   } finally {
+    // Closed only once the clearing is done: while the judged guard is open
+    // its inode number cannot be reused by a guard created after it, so the
+    // comparison in clearCrashLeftGuard cannot mistake one for the other.
     await handle.close();
   }
   return true;
+}
+
+// Remove the guard judged stale (left by a crash) from guardPath, without
+// removing a guard that replaced it there. Another process clearing the same
+// guard can have removed it already, and a third can have taken the guard
+// since, so a removal by path could delete that live guard (#5624). Instead
+// the file at guardPath is renamed aside to a name nobody else uses, which
+// is atomic and takes whichever file stands there at that instant, and what
+// was taken is compared with the file that was judged. A live guard taken by
+// mistake is linked back to guardPath before its aside name is removed: a
+// link is created exclusively, so it never replaces a guard created at the
+// path in the meantime. What that leaves is described above guardPathOf().
+async function clearCrashLeftGuard(
+  guardPath: string,
+  judged: LockJudgement,
+): Promise<void> {
+  const asidePath = `${guardPath}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    await fs.rename(guardPath, asidePath);
+  } catch {
+    // Gone already (another process cleared it, or its holder dropped it),
+    // or it cannot be moved: either way the caller looks again.
+    return;
+  }
+  try {
+    const taken = await fs.stat(asidePath, { bigint: true });
+    if (taken.dev !== judged.dev || taken.ino !== judged.ino) {
+      // Not the guard that was judged: one taken since. Put it back.
+      await fs.link(asidePath, guardPath).catch(ignoreError);
+    }
+  } finally {
+    // The aside name only: a guard put back keeps its name at guardPath.
+    await fs.unlink(asidePath).catch(ignoreError);
+  }
 }
 
 // Take the guard if it is free, returning whether it was taken. A guard that
@@ -935,8 +1016,17 @@ export class KnowledgeGraphManager {
   private extraFields = new WeakMap<object, Record<string, unknown>>();
 
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    const locked = () =>
-      withFileLock(`${this.memoryFilePath}.lock`, operation, this.lockOptions);
+    // The directory is checked before the lock is taken, since the lock file
+    // is created in it: a missing one would otherwise fail as a raw ENOENT
+    // naming the internal .lock path (#5689).
+    const locked = async () => {
+      await this.requireMemoryDirectory();
+      return withFileLock(
+        `${this.memoryFilePath}.lock`,
+        operation,
+        this.lockOptions,
+      );
+    };
     const result = this.mutationQueue.then(locked, locked);
     // Always resolve the queue itself, even if this operation failed, so a
     // single failed mutation doesn't permanently wedge every call after it.
@@ -946,6 +1036,34 @@ export class KnowledgeGraphManager {
       () => undefined,
     );
     return result;
+  }
+
+  // Throw an actionable error when the directory that holds the memory file
+  // does not exist (#5689). The server creates the memory file, never the
+  // directories above it: a missing directory is far more often a mistyped
+  // MEMORY_FILE_PATH or an unmounted volume than a request to create one, and
+  // creating it would put the graph somewhere the user did not mean. Reads and
+  // writes both call this, so a read no longer reports an empty graph for a
+  // store that no write can ever reach.
+  private async requireMemoryDirectory(): Promise<void> {
+    const directory = path.dirname(this.memoryFilePath);
+    let isDirectory: boolean;
+    try {
+      isDirectory = (await fs.stat(directory)).isDirectory();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw error;
+      }
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new Error(
+        `The directory for the memory file ${this.memoryFilePath} does not exist: ${directory}. ` +
+          "The server creates the memory file but not the directories above it. " +
+          "Create that directory, or set MEMORY_FILE_PATH to a file in a directory that exists.",
+      );
+    }
   }
 
   private async loadGraph(): Promise<KnowledgeGraph> {
@@ -1027,11 +1145,18 @@ export class KnowledgeGraphManager {
       };
       return { graph, unreadable, size };
     } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      // A path component that is a file (ENOTDIR) is a missing directory too,
+      // and gets the same error; should the directory check still pass, the
+      // original error stands rather than reading as an empty graph.
+      if (code === "ENOTDIR") {
+        await this.requireMemoryDirectory();
+        throw error;
+      }
+      if (code === "ENOENT") {
+        // A missing file is an empty graph, but only in a directory a write
+        // can create it in (see requireMemoryDirectory).
+        await this.requireMemoryDirectory();
         return {
           graph: { entities: [], relations: [] },
           unreadable: [],
@@ -1722,7 +1847,7 @@ export function createServer(
     {
       title: "Create Relations",
       description:
-        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice. A relation already in the graph, or that repeats an earlier relation in the same call, is skipped; the result lists the skipped relations in `skipped`.",
       inputSchema: z.object({
         relations: z
           .array(RelationSchema)
@@ -1732,6 +1857,8 @@ export function createServer(
       }),
       outputSchema: z.object({
         relations: z.array(RelationSchema),
+        // Present only when at least one requested relation was skipped.
+        skipped: z.array(RelationSchema).optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -1743,11 +1870,24 @@ export function createServer(
     async ({ relations }) => {
       const result = await knowledgeGraphManager.createRelations(relations);
       notifyGraphUpdated();
+      // Existing relations are ignored. Say so, as create_entities does:
+      // otherwise an empty result reads as nothing having happened (#5654).
+      const skipped = skippedRelations(relations, result);
+      const content = [
+        { type: "text" as const, text: JSON.stringify(result, null, 2) },
+      ];
+      if (skipped.length > 0) {
+        content.push({
+          type: "text" as const,
+          text: skippedRelationsNotice(skipped),
+        });
+      }
       return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(result, null, 2) },
-        ],
-        structuredContent: { relations: result },
+        content,
+        structuredContent:
+          skipped.length > 0
+            ? { relations: result, skipped }
+            : { relations: result },
       };
     },
   );

@@ -49,16 +49,19 @@ gh issue list --repo modelcontextprotocol/servers --state all --limit 200 \
 This repository has thousands of issues, most from outside contributors, so
 search with two or three phrasings (the symptom, the tool or server name, the
 error text) before concluding there is none. Also check the board itself, where
-approved work already has a card:
+approved work already has a card. Filing several issues in one go, take the
+listing once and check each against it (`AGENTS.md` **Pacing GitHub calls**):
+the block keeps a `BOARD` this session already holds.
 
 ```sh
-BOARD=$(gh project item-list 43 --owner modelcontextprotocol --format json --limit 2000)
+[ -n "$BOARD" ] || BOARD=$(gh project item-list 43 --owner modelcontextprotocol --format json --limit 2000)
 # --limit truncates silently: trust the listing only when it is complete.
 if jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null; then
   jq -r '.items[] | "\(.content.number)\t\(.status)\t\(.title)"' <<<"$BOARD" \
     | grep -i "<keyword>"
 else
   echo "board listing incomplete or failed — raise --limit; not concluding anything" >&2
+  BOARD=   # never leave a bad listing for the next recipe to reuse
 fi
 ```
 

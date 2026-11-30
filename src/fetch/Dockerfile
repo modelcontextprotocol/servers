@@ -28,6 +28,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.12-slim-bookworm
 
+# tini runs as PID 1 and the server as its child (#5611). PID 1 gets no default
+# signal disposition, so the server, which installs no SIGTERM handler, would
+# drop `docker stop`'s signal and be killed at the timeout. Under tini the
+# signal reaches it with its default action and the container ends at once
+# (exit 143). A handler in the server is not enough on stdio: the SDK reads
+# stdin in a worker thread that a signal cannot interrupt.
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
  
 COPY --from=uv /python /python
@@ -46,4 +55,4 @@ USER 999:999
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
 
-ENTRYPOINT ["mcp-server-fetch"]
+ENTRYPOINT ["/usr/bin/tini", "--", "mcp-server-fetch"]

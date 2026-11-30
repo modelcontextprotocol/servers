@@ -109,7 +109,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `branch_type` (string): Whether to list local branches ('local'), remote branches ('remote') or all branches('all').
      - `contains` (string, optional): The commit sha that branch should contain. Do not pass anything to this param if no commit sha is specified
      - `not_contains` (string, optional): The commit sha that branch should NOT contain. Do not pass anything to this param if no commit sha is specified
-   - Returns: List of branches
+   - Returns: One branch name per line, with none of `git branch`'s markers, colors or detached-HEAD entry, so each can be passed as is to `git_checkout`, `git_diff`, `git_show` or `git_merge`. Local branches are bare (`main`); remote ones are `origin/main` for 'remote' and `remotes/origin/main` for 'all'. A remote's default-branch pointer is listed as `origin/HEAD`
 
 14. `git_remote`
    - Lists the repository's remotes with their fetch and push URLs, like `git remote -v`
@@ -176,6 +176,8 @@ python -m mcp_server_git
 
 `--repository` (`-r`) accepts any path inside a Git working tree. At startup the server walks up to the enclosing repository root, the way `git rev-parse --show-toplevel` does, so `--repository .` works when a shared config is launched from any subdirectory of the repository. A path inside the repository therefore allows tool calls anywhere in that repository, not only under the subdirectory given. A path that does not exist, or is not inside a Git repository, is logged as a one-line error at startup.
 
+With `--repository` set, the server's `instructions` (in the `initialize` result for a 2025-11-25 client, and the `server/discover` result for a 2026-07-28 client) name that repository root, with symbolic links resolved, and tell the model to pass exactly that path as `repo_path`: for example, `This server is confined to the Git repository at /home/me/project. Pass exactly that path as repo_path to every tool and prompt: a path outside that repository is refused.` A client that gives the server's instructions to its model therefore needs no path in the user's prompt. `repo_path` is still required on every tool and prompt. Without `--repository` the server sends no instructions.
+
 A tool call's `repo_path` must be inside that repository, and so must the directories Git then uses for it: a repository nested inside whose `.git` file, `commondir` or `core.worktree` points outside is refused. The `--repository` root itself may use a Git directory outside it only when that directory names the root back. A linked worktree's Git directory lives under the main repository's `.git` (`.git/worktrees/<name>`), and the main repository's record of the worktree names the root back. Only the worktree itself may use that directory, so a repository nested in the worktree whose `.git` names it, or the main repository's `.git`, is refused. A submodule checkout can be the `--repository` too, or any root whose Git directory's own `config` sets `core.worktree` back to it, as a submodule's (`.git/modules/<name>` in the superproject) does. Any other root whose `.git` file or `commondir` names a directory outside it, including one made with `git init --separate-git-dir`, is refused on every call, and the server logs a warning saying so at startup. The root's Git directory and common directory are fixed when the server starts: if the root's `.git` is later replaced, or gains a `commondir`, so that Git would use a different directory outside the root, the call is refused. With `--repository` set, the server also refuses a repository whose Git directory:
 
 - names alternate object stores (`objects/info/alternates` or `objects/info/http-alternates` with any entry), wherever they are. A clone made with `--reference` or `--shared` therefore cannot be used under `--repository`; `git repack -a -d` and then deleting `objects/info/alternates` makes it self-contained.
@@ -240,6 +242,8 @@ For Docker, pass the variables to `docker run` with `-e`, as the Docker examples
   "mcp/git"
 ]
 ```
+
+The commit's dates follow `git commit` too: the current time, unless `GIT_AUTHOR_DATE` or `GIT_COMMITTER_DATE` is set in the server's environment. Git itself parses them, so any format in `git commit`'s DATE FORMATS works (ISO 8601 such as `2026-01-01T00:00:00Z`, RFC 2822, or Git's internal `@<timestamp> <offset>`), and a value Git rejects fails the commit with Git's error.
 
 ### Usage with Claude Desktop
 
