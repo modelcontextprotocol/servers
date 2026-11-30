@@ -1225,6 +1225,12 @@ export class KnowledgeGraphManager {
         seen.add(e.name);
         return true;
       });
+      // A string repeated within one entity's observations is stored once, as
+      // add_observations does (#5201, #5653). In place, not mapped copies:
+      // skippedEntityNames tells created entities apart by identity.
+      for (const e of newEntities) {
+        e.observations = [...new Set(e.observations)];
+      }
       graph.entities.push(...newEntities);
       // Only a call that adds something is held to the limits: re-saving can
       // grow an existing file that was not written in this exact form.
