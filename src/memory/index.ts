@@ -170,6 +170,29 @@ export function skippedEntityNames(
   return requested.filter((e) => !created.includes(e)).map((e) => e.name);
 }
 
+// The write methods match against the loaded graph through these indexes
+// rather than scanning it once per requested item (#5693).
+
+// A relation's identity as one string. JSON.stringify of the tuple is
+// collision-free: entity names are arbitrary strings, so joining the three
+// fields with any separator could make two different relations share a key.
+function relationKey(r: Relation): string {
+  return JSON.stringify([r.from, r.to, r.relationType]);
+}
+
+// Each name's FIRST entity, the one Array.prototype.find would return. A
+// hand-edited file can hold two entities with one name, and only the first
+// is ever matched by name.
+function firstEntityByName(entities: Entity[]): Map<string, Entity> {
+  const byName = new Map<string, Entity>();
+  for (const entity of entities) {
+    if (!byName.has(entity.name)) {
+      byName.set(entity.name, entity);
+    }
+  }
+  return byName;
+}
+
 // Text telling the agent which entities create_entities skipped.
 export function skippedEntitiesNotice(skipped: string[]): string {
   const one = skipped.length === 1;
@@ -1190,14 +1213,18 @@ export class KnowledgeGraphManager {
   async createEntities(entities: Entity[]): Promise<Entity[]> {
     return this.withLock(async () => {
       const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
-      const newEntities = entities.filter(
-        (e, index) =>
-          !graph.entities.some(
-            (existingEntity) => existingEntity.name === e.name,
-          ) &&
-          // Also skip duplicates appearing earlier in this same batch
-          !entities.slice(0, index).some((earlier) => earlier.name === e.name),
-      );
+      // Seeded with the stored names, and grown as the batch is read, so a
+      // name repeating an earlier one in this same batch is skipped too. The
+      // filter keeps the requested objects themselves: skippedEntityNames
+      // tells created from skipped by identity.
+      const seen = new Set(graph.entities.map((e) => e.name));
+      const newEntities = entities.filter((e) => {
+        if (seen.has(e.name)) {
+          return false;
+        }
+        seen.add(e.name);
+        return true;
+      });
       graph.entities.push(...newEntities);
       // Only a call that adds something is held to the limits: re-saving can
       // grow an existing file that was not written in this exact form.
@@ -1224,18 +1251,17 @@ export class KnowledgeGraphManager {
         }
       });
 
-      const isSameRelation = (a: Relation, b: Relation) =>
-        a.from === b.from && a.to === b.to && a.relationType === b.relationType;
-      const newRelations = relations.filter(
-        (r, index) =>
-          !graph.relations.some((existingRelation) =>
-            isSameRelation(existingRelation, r),
-          ) &&
-          // Also skip duplicates appearing earlier in this same batch
-          !relations
-            .slice(0, index)
-            .some((earlier) => isSameRelation(earlier, r)),
-      );
+      // As in createEntities: stored relations, then earlier ones in this
+      // same batch, are skipped.
+      const seen = new Set(graph.relations.map(relationKey));
+      const newRelations = relations.filter((r) => {
+        const key = relationKey(r);
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
       graph.relations.push(...newRelations);
       // Held to the limits only when it adds something (see createEntities).
       await this.saveGraph(
@@ -1252,17 +1278,26 @@ export class KnowledgeGraphManager {
   ): Promise<{ entityName: string; addedObservations: string[] }[]> {
     return this.withLock(async () => {
       const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const entityByName = firstEntityByName(graph.entities);
+      // Each touched entity's observations as a Set, built on first use and
+      // kept in step with what is pushed, so a later entry for the same
+      // entity sees what an earlier one added.
+      const storedByName = new Map<string, Set<string>>();
       const results = observations.map((o) => {
-        const entity = graph.entities.find((e) => e.name === o.entityName);
+        const entity = entityByName.get(o.entityName);
         if (!entity) {
           throw new Error(`Entity with name ${o.entityName} not found`);
         }
+        const known =
+          storedByName.get(o.entityName) ?? new Set(entity.observations);
+        storedByName.set(o.entityName, known);
         // A Set keeps the first occurrence of each string, so a repeat within
         // one call is stored and reported once (#5201).
         const newObservations = [...new Set(o.contents)].filter(
-          (content) => !entity.observations.includes(content),
+          (content) => !known.has(content),
         );
         entity.observations.push(...newObservations);
+        newObservations.forEach((content) => known.add(content));
         return { entityName: o.entityName, addedObservations: newObservations };
       });
       // Held to the limits only when it adds something (see createEntities).
@@ -1280,11 +1315,10 @@ export class KnowledgeGraphManager {
       const present = new Set(graph.entities.map((e) => e.name));
       const deleted = entityNames.filter((name) => present.has(name));
       const notFound = entityNames.filter((name) => !present.has(name));
-      graph.entities = graph.entities.filter(
-        (e) => !entityNames.includes(e.name),
-      );
+      const toDelete = new Set(entityNames);
+      graph.entities = graph.entities.filter((e) => !toDelete.has(e.name));
       graph.relations = graph.relations.filter(
-        (r) => !entityNames.includes(r.from) && !entityNames.includes(r.to),
+        (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
       );
       await this.saveGraph(graph, unreadable);
       return { deleted, notFound };
@@ -1298,12 +1332,14 @@ export class KnowledgeGraphManager {
       const { graph, unreadable } = await this.loadGraphWithUnreadable();
       let deletedCount = 0;
       const missingEntities: string[] = [];
+      const entityByName = firstEntityByName(graph.entities);
       deletions.forEach((d) => {
-        const entity = graph.entities.find((e) => e.name === d.entityName);
+        const entity = entityByName.get(d.entityName);
         if (entity) {
           const before = entity.observations.length;
+          const toDelete = new Set(d.observations);
           entity.observations = entity.observations.filter(
-            (o) => !d.observations.includes(o),
+            (o) => !toDelete.has(o),
           );
           deletedCount += before - entity.observations.length;
         } else {
@@ -1321,14 +1357,9 @@ export class KnowledgeGraphManager {
     return this.withLock(async () => {
       const { graph, unreadable } = await this.loadGraphWithUnreadable();
       const before = graph.relations.length;
+      const toDelete = new Set(relations.map(relationKey));
       graph.relations = graph.relations.filter(
-        (r) =>
-          !relations.some(
-            (delRelation) =>
-              r.from === delRelation.from &&
-              r.to === delRelation.to &&
-              r.relationType === delRelation.relationType,
-          ),
+        (r) => !toDelete.has(relationKey(r)),
       );
       await this.saveGraph(graph, unreadable);
       return { deletedCount: before - graph.relations.length };
