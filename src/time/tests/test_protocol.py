@@ -1528,6 +1528,56 @@ def tz_data_source(request: pytest.FixtureRequest) -> Iterator[str]:
             "2026-07-01T13:00:00+01:00",
             True,
         ),
+        # Morocco's last +01:00 summer before it settled on +00:00 (tzdata
+        # 2026f) is still DST; the +00:00 after it is not.
+        (
+            "2026-10-15 12:00:00+00:00",
+            "Africa/Casablanca",
+            "2026-10-15T12:00:00+00:00",
+            False,
+        ),
+        # Namibia: +02:00 summers with +01:00 negative-DST winters until it
+        # kept +02:00 for good in 2017. Once no winter follows, +02:00 is
+        # standard time, not DST, however recent the last winter was.
+        (
+            "2016-12-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2016-12-01T14:00:00+02:00",
+            True,
+        ),
+        (
+            "2017-07-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2017-07-01T13:00:00+01:00",
+            False,
+        ),
+        (
+            "2018-07-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2018-07-01T14:00:00+02:00",
+            False,
+        ),
+        (
+            "2018-09-15 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2018-09-15T14:00:00+02:00",
+            False,
+        ),
+        # Lithuania's 1998-99 summers (+02:00 over a +01:00 winter): the main
+        # format writes them as a negative DST against a +03:00 the zone never
+        # had, but they are summer time.
+        (
+            "1998-07-15 12:00:00+00:00",
+            "Europe/Vilnius",
+            "1998-07-15T14:00:00+02:00",
+            True,
+        ),
+        (
+            "1998-12-15 12:00:00+00:00",
+            "Europe/Vilnius",
+            "1998-12-15T13:00:00+01:00",
+            False,
+        ),
         # A standard offset that changed partway through a year is not DST.
         (
             "2018-08-02 12:00:00+00:00",
