@@ -326,7 +326,9 @@ describe("write lookups (#5693)", () => {
           { from: "a|b", to: "c", relationType: "knows" },
         ],
       });
-      expect(created.structuredContent).toEqual({
+      // toMatchObject, not toEqual: whether the repeat is also reported as
+      // skipped is create_relations' reporting (#5654), not this lookup.
+      expect(created.structuredContent).toMatchObject({
         relations: [
           { from: "a|b", to: "c", relationType: "knows" },
           { from: "a", to: "b|c", relationType: "knows" },
