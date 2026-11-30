@@ -1536,7 +1536,9 @@ def git_branch(
     names: list[str] = []
     for pattern, prefix in namespaces:
         refs = repo.git.for_each_ref("--format=%(refname)", *filters, pattern)
-        names += [ref.removeprefix(prefix) for ref in refs.splitlines()]
+        # Split on git's own LF only: str.splitlines() also breaks on U+2028,
+        # U+0085 and other separators a ref name may legally contain.
+        names += [ref.removeprefix(prefix) for ref in refs.split("\n") if ref]
     return "\n".join(names)
 
 

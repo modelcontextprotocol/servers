@@ -1237,6 +1237,21 @@ async def test_git_branch_contains_and_not_contains(repo: git.Repo):
     assert not_contains == text_result("main")
 
 
+async def test_git_branch_keeps_names_holding_unicode_line_separators(
+    repo: git.Repo,
+):
+    # Git allows U+2028 and U+0085 in a ref name; a listing split with
+    # str.splitlines() would cut such a name into pieces that resolve to nothing.
+    root = str(root_of(repo))
+    name = "a\u2028b\u0085c"
+    repo.git.branch(name)
+    listed = await call(None, "git_branch", {"repo_path": root, "branch_type": "local"})
+    assert listed == text_result(f"{name}\nmain")
+    assert (await call(None, "git_show", {"repo_path": root, "revision": name}))[
+        "isError"
+    ] is False
+
+
 async def test_git_branch_names_are_bare_refs_downstream_tools_accept(
     tmp_path: Path, repo: git.Repo
 ):
