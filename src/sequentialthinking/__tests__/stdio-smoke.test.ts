@@ -25,6 +25,9 @@ const packageRoot = path.join(
 );
 const distIndexPath = path.join(packageRoot, "dist", "index.js");
 
+/** How long the SIGTERM probe may take, from spawn to exit. */
+const SIGTERM_DEADLINE_MS = 4_000;
+
 /**
  * Spawn the bin over stdio, wait for its answer to `initialize`, send it
  * SIGTERM, and resolve with how it exited. Waiting on an answer rather than
@@ -57,8 +60,30 @@ function exitOnSigterm(
         },
       }) + "\n",
     );
-    child.on("error", reject);
-    child.on("exit", (code, signal) => resolve({ code, signal }));
+    // Under Vitest's 5 s test timeout, so a server that hangs is killed and
+    // reaped here rather than left running with its pipes open.
+    let timedOut = false;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, SIGTERM_DEADLINE_MS);
+    child.on("error", (error) => {
+      clearTimeout(deadline);
+      child.kill("SIGKILL");
+      reject(error);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(deadline);
+      if (timedOut) {
+        reject(
+          new Error(
+            `no exit within ${SIGTERM_DEADLINE_MS} ms of starting; killed`,
+          ),
+        );
+      } else {
+        resolve({ code, signal });
+      }
+    });
   });
 }
 
