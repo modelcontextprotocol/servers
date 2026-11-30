@@ -343,8 +343,9 @@ export function isEntryPoint(
 if (isEntryPoint(process.argv[1], import.meta.url)) {
   main().then(
     (running) => {
-      // Streamable HTTP keeps the process up on its port; stop it cleanly.
-      if (!("handler" in running)) return;
+      // Stop cleanly on either transport. As PID 1 in its Docker image the
+      // process gets no default signal disposition, so without these a
+      // `docker stop` is dropped and the container is killed (#5611).
       const stop = () => {
         running.close().then(
           () => process.exit(0),

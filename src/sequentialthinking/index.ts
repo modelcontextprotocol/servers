@@ -225,20 +225,26 @@ export function parseTransport(args: string[]): TransportName {
 
 /**
  * Start the server on the transport `args` names, and hand back how to stop
- * it. Streamable HTTP listens on `HOST`:`PORT` (loopback:3001 by default) and
- * also stops, exiting the process, on SIGINT or SIGTERM.
+ * it. Streamable HTTP listens on `HOST`:`PORT` (loopback:3001 by default).
+ * Either transport also stops, exiting the process, on SIGINT or SIGTERM: as
+ * PID 1 in its Docker image the process gets no default signal disposition,
+ * so without these a `docker stop` is dropped and the container is killed
+ * (#5611).
  */
 export async function run(
   args: string[] = process.argv.slice(2),
 ): Promise<{ close: () => Promise<void> }> {
+  let running: { close: () => Promise<void> };
   if (parseTransport(args) === "stdio") {
-    return main();
+    running = main();
+  } else {
+    const { httpEndpoint, startHttpServer } = await import("./http.js");
+    const http = await startHttpServer(httpEndpoint());
+    console.error(
+      `Sequential Thinking MCP Server running on Streamable HTTP at ${http.url}`,
+    );
+    running = http;
   }
-  const { httpEndpoint, startHttpServer } = await import("./http.js");
-  const running = await startHttpServer(httpEndpoint());
-  console.error(
-    `Sequential Thinking MCP Server running on Streamable HTTP at ${running.url}`,
-  );
   const stop = () => {
     running.close().then(
       () => process.exit(0),
