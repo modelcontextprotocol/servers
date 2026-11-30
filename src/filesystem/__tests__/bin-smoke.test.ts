@@ -91,7 +91,9 @@ describe("the built bin", () => {
     },
   );
 
-  it.skipIf(!existsSync(distIndexPath))(
+  // Windows has no SIGTERM to deliver: process.kill() there ends the process
+  // outright, so no handler can run.
+  it.skipIf(!existsSync(distIndexPath) || process.platform === "win32")(
     "exits 0 on SIGTERM over stdio",
     async () => {
       const dir = await makeTempDir("mcp-fs-sigterm-");

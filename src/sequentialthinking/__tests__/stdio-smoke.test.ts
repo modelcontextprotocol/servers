@@ -121,9 +121,14 @@ describe.skipIf(!existsSync(distIndexPath))("stdio binary smoke", () => {
     await smoke(link);
   });
 
-  it("exits 0 on SIGTERM over stdio", async () => {
-    await expect(
-      exitOnSigterm([distIndexPath], { DISABLE_THOUGHT_LOGGING: "true" }),
-    ).resolves.toEqual({ code: 0, signal: null });
-  });
+  // Windows has no SIGTERM to deliver: process.kill() there ends the process
+  // outright, so no handler can run.
+  it.skipIf(process.platform === "win32")(
+    "exits 0 on SIGTERM over stdio",
+    async () => {
+      await expect(
+        exitOnSigterm([distIndexPath], { DISABLE_THOUGHT_LOGGING: "true" }),
+      ).resolves.toEqual({ code: 0, signal: null });
+    },
+  );
 });
