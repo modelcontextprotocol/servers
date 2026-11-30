@@ -71,6 +71,7 @@ Example:
       - `name` (string): Entity identifier
       - `entityType` (string): Type classification
       - `observations` (string[]): Associated observations
+  - A string repeated within one entity's `observations` is stored once, as `add_observations` does
   - Ignores entities with existing names (and repeats of a name earlier in the same call); their observations are not added
   - Returns the created entities. When any were skipped, the structured result also lists their names in `skipped`, and a second text item says which were skipped (use `add_observations` to extend an existing entity)
 
