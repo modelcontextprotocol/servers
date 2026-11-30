@@ -28,12 +28,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.12-slim-bookworm
 
+# tini runs as PID 1 and the server as its child (#5611). PID 1 gets no default
+# signal disposition, so the server, which installs no SIGTERM handler, would
+# drop `docker stop`'s signal and be killed at the timeout. Under tini the
+# signal reaches it with its default action and the container ends at once
+# (exit 143). A handler in the server is not enough on stdio: the SDK reads
+# stdin in a worker thread that a signal cannot interrupt.
+#
 # `safe.directory '*'`: a bind-mounted repository shows up owned by whatever UID
 # the host or Docker Desktop maps it to, rarely the unprivileged `app` user the
 # server runs as, so git's ownership check would refuse every repository the
 # container is given (#4741). The only repositories the container sees are the
 # ones its user chose to mount, which is the trust that check stands in for.
-RUN apt-get update && apt-get install -y git git-lfs && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y git git-lfs tini && rm -rf /var/lib/apt/lists/* \
     && git lfs install --system \
     && git config --system --add safe.directory '*'
 
@@ -58,4 +65,4 @@ ENV PATH="/app/.venv/bin:$PATH"
 # when running the container, bind-mount the host directory holding the Git
 # repositories it may use; add --repository with an in-container path to confine
 # it to one of them
-ENTRYPOINT ["mcp-server-git"]
+ENTRYPOINT ["/usr/bin/tini", "--", "mcp-server-git"]

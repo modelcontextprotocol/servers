@@ -76,21 +76,12 @@ test("findUnlistedImages names a Dockerfile the table lacks", (t) => {
   assert.deepEqual(findUnlistedImages(src), ["newserver"]);
 });
 
-test("an image that declares a stop signal is checked for a clean stop", () => {
+test("every image is checked for a clean stop", () => {
   // The table, not the Dockerfile, decides what is asserted, so a deleted
-  // STOPSIGNAL cannot delete the check with it. This pins the other
-  // direction: an image that gains a STOPSIGNAL gains the check in the same
-  // change. Today that is `everything` and `memory`; the rest are #5611.
-  const declared = IMAGES.filter((image) =>
-    /^STOPSIGNAL\s/m.test(
-      readFileSync(
-        path.join(repoRoot, "src", image.name, "Dockerfile"),
-        "utf8",
-      ),
-    ),
-  ).map((image) => image.name);
-  assert.deepEqual(declared, ["everything", "memory"]);
-  for (const name of declared) assert.equal(byName(name).cleanStop, true, name);
+  // STOPSIGNAL or init process cannot delete the check with it. Since #5611
+  // every image stops on its own, so every entry, a new one included, must
+  // ask for the check.
+  for (const image of IMAGES) assert.equal(image.cleanStop, true, image.name);
 });
 
 test("parseArgs reads every flag, in either spelling", () => {
@@ -382,9 +373,11 @@ test("checkImage fails a build that reports no image ID", async () => {
 });
 
 test("checkImage does not stop-check an image the table does not say stops", async () => {
+  // Every listed image says it stops (#5611), so the entry is made up.
   const { docker, ran } = fakeDocker();
   const { connect } = fakeSession({ tools: ["get_current_time"] });
-  await checkImage(byName("time"), { docker, connect, ...quiet });
+  const image = { ...byName("time"), cleanStop: false };
+  await checkImage(image, { docker, connect, ...quiet });
   assert.deepEqual(ran(), ["build", "rm"]);
 });
 
