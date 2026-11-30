@@ -358,13 +358,22 @@ async function isLockStale(
 //   at once cannot remove a guard a third took in between (#5624). A live
 //   guard taken aside that way is put back with an exclusive link, which
 //   never replaces a guard a fourth process created at the path in that
-//   moment. That is the gap left: should a fourth create one there between
-//   the rename and the link, the third's guard cannot go back without
-//   replacing the fourth's, so it is dropped, and the third and fourth each
-//   run believing they hold the guard. It takes a crash inside a guarded
-//   section, two clearers of that guard at once, a third process taking it
-//   between them, and a fourth within the two calls after. A server from
-//   before #5624 still clears a guard by path, with the wider gap that had.
+//   moment. What is left, each needing a crash inside a guarded section,
+//   two clearers of that guard at once and a third process taking it
+//   between them, and then one more event within the two calls between the
+//   rename and the link:
+//   - A fourth process creates a guard at the path. The third's guard cannot
+//     go back without replacing the fourth's, so it is dropped, and the third
+//     and fourth each run believing they hold the guard.
+//   - The link fails for another reason (a filesystem without hard links,
+//     say). The third's guard is dropped, as the removal by path dropped it
+//     before.
+//   - The third finishes and drops its guard, finding the path empty. The
+//     link then puts back a guard nobody holds, and writers wait for it to
+//     go stale as for one left by a crash: a delay of at most staleMs, never
+//     two writers at once.
+//   A server from before #5624 still clears a guard by path, with the wider
+//   gap that had.
 // - A server older than this change takes the guard only to break a lock. It
 //   releases without the guard and runs as soon as it has created the lock.
 //   Sharing a memory file with one is safe in every way it was before (same
