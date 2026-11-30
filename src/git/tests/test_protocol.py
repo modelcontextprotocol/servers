@@ -111,6 +111,19 @@ async def test_list_tools_names_in_order():
     ]
 
 
+async def test_every_tool_input_property_has_a_description():
+    # #5647: a property with no description shows the model only its name.
+    async with connect(None) as session:
+        tools = wire(await session.list_tools())["tools"]
+    missing = [
+        f"{tool['name']}.{name}"
+        for tool in tools
+        for name, schema in tool["inputSchema"]["properties"].items()
+        if not schema.get("description")
+    ]
+    assert missing == []
+
+
 # --------------------------------------------------------------------------
 # Protocol-level errors common to every tool
 # --------------------------------------------------------------------------
