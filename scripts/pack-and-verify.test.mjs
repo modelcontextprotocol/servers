@@ -2,29 +2,43 @@
 // tarball check and where an installed command lives. The rest of the script
 // is `npm pack`, `npm install`, `uv build` and a real server boot, which need
 // the network and are exercised by running `npm run pack:verify` itself.
-// Run via `npm run test:scripts`.
+// One test is a guard on the repository as it stands (#5639, #5700): each npm
+// package's file list, from an offline `npm pack --dry-run`, holds the license
+// file its manifest names, with the same text as the root LICENSE. That runs
+// in `validate:guards`, so a package that would publish without it fails
+// before release rather than at it. Run via `npm run test:scripts`.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   artifactDirProblem,
   consumerEnv,
   installedLaunch,
   isDistribution,
   isTestFile,
+  licenseFile,
   main,
   parseArgs,
   tarballProblems,
 } from "./pack-and-verify.mjs";
+import { SERVERS } from "./smoke-servers.mjs";
+
+const repoRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
 
 test("parseArgs separates server names from --out", () => {
   assert.deepEqual(parseArgs([]), { names: [], out: undefined });
@@ -86,6 +100,65 @@ test("a test or test-config file in the tarball is named (#4930)", () => {
       "dist/vitest.config.js is a test file, which a package does not ship",
     ],
   );
+});
+
+test("a license file the manifest names must be in the tarball (#5639)", () => {
+  const manifest = {
+    name: "@scope/pkg",
+    bin: { cmd: "dist/index.js" },
+    license: "SEE LICENSE IN LICENSE",
+  };
+  assert.deepEqual(tarballProblems(manifest, ["dist/index.js", "LICENSE"]), []);
+  assert.deepEqual(tarballProblems(manifest, ["dist/index.js"]), [
+    'package.json says "SEE LICENSE IN LICENSE", but LICENSE is not in the tarball',
+  ]);
+  // An SPDX expression names no file, so there is nothing to look for.
+  assert.deepEqual(
+    tarballProblems({ ...manifest, license: "MIT" }, ["dist/index.js"]),
+    [],
+  );
+});
+
+test("licenseFile reads the SEE LICENSE IN form, and only that", () => {
+  assert.equal(licenseFile({ license: "SEE LICENSE IN LICENSE" }), "LICENSE");
+  assert.equal(
+    licenseFile({ license: "SEE LICENSE IN docs/LICENSE.txt" }),
+    "docs/LICENSE.txt",
+  );
+  assert.equal(licenseFile({ license: "Apache-2.0" }), null);
+  assert.equal(licenseFile({}), null);
+});
+
+test("each npm package ships the root LICENSE its manifest names", () => {
+  const rootLicense = readFileSync(path.join(repoRoot, "LICENSE"), "utf8");
+  const npmServers = SERVERS.filter((s) => s.language === "ts");
+  assert.ok(npmServers.length > 0, "no TypeScript servers found");
+  for (const server of npmServers) {
+    const pkgDir = path.join(repoRoot, "src", server.name);
+    const manifest = JSON.parse(
+      readFileSync(path.join(pkgDir, "package.json"), "utf8"),
+    );
+    const file = licenseFile(manifest);
+    assert.ok(file, `${manifest.name}: license is not "SEE LICENSE IN <file>"`);
+    // What `npm pack` would put in the tarball, read without building it:
+    // `--ignore-scripts` skips the `prepare` build, and `--dry-run` writes
+    // nothing. The license file does not depend on the build.
+    const res = spawnSync(
+      "npm",
+      ["pack", "--dry-run", "--json", "--ignore-scripts"],
+      { cwd: pkgDir, encoding: "utf8", shell: process.platform === "win32" },
+    );
+    assert.equal(res.status, 0, `npm pack failed in ${pkgDir}: ${res.stderr}`);
+    const shipped = JSON.parse(res.stdout)[0].files.some(
+      (f) => path.posix.normalize(f.path) === path.posix.normalize(file),
+    );
+    assert.ok(shipped, `${manifest.name}: ${file} is not in its tarball`);
+    assert.equal(
+      readFileSync(path.join(pkgDir, file), "utf8"),
+      rootLicense,
+      `src/${server.name}/${file} differs from the root LICENSE: copy it again`,
+    );
+  }
 });
 
 test("isTestFile matches tests, helpers and runner configs, nothing else", () => {

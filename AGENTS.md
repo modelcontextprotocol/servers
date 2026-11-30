@@ -695,13 +695,33 @@ would not, burns turns, and buries the result under no-op turns.
 - ⚠️ **If a notifier is already armed, wait for it.** Re-checking by hand
   alongside it is the polling this rule forbids.
 
-## Pacing GitHub writes
+## Pacing GitHub calls
 
 **Pace bulk GitHub writes: 1 s between requests, never in parallel, under 80 a
 minute and 500 an hour.** The secondary limit refuses while `gh api rate_limit`
 still shows quota, and most `gh` writes are GraphQL. After a refusal, wait out
 `retry-after`, or a minute without one; a refused create can still land, so
 look before retrying.
+
+- **An expensive read runs once per batch, never once per item.** The
+  secondary limit also charges each query's cost per minute, reads included,
+  and the costliest read the recipes make is the whole-board listing
+  (`gh project item-list 43 … --limit 2000`, about 50 GraphQL points). An
+  operation over many items lists the board once, checks that listing
+  complete, resolves every item id and option id it needs from that one
+  result (and `field-list` from one call per session), then makes its writes
+  under the pacing above. The `board-ops` lookups take a listing they are
+  given for exactly this.
+- **A retry after a refusal waits without making expensive calls.** Re-running
+  the listing to see whether the refusal has lifted is what keeps it in force.
+- **The GraphQL quota is per account**, shared by every session and tool on
+  it, so one session's listings can exhaust it for all the others. Exhausted,
+  `gh project` fails with `unknown owner type` rather than a rate-limit error;
+  `gh api rate_limit` (the `graphql` resource) shows the real state, so check
+  it before retrying. Board reads and Status or Priority edits can then go
+  over the Projects v2 REST endpoints, which draw on the separate core quota,
+  under the same pacing, instead of waiting for the reset. The recipes are in
+  `board-ops`.
 
 ## MCP protocol
 

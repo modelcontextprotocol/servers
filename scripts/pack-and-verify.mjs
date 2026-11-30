@@ -101,8 +101,10 @@ export function parseArgs(argv) {
 
 /**
  * What is wrong with an npm tarball's contents, judged from its manifest and
- * file list alone: every `bin` target must be in it, and no test or test
- * config file may be (#4930). Anything subtler (a module the entry point
+ * file list alone: every `bin` target must be in it, no test or test config
+ * file may be (#4930), and a license file the manifest names
+ * (`"license": "SEE LICENSE IN LICENSE"`) must be in it (#5639, #5700).
+ * Anything subtler (a module the entry point
  * imports, a data file) is found by actually running the installed bin, which
  * is the next step.
  *
@@ -124,6 +126,30 @@ export function tarballProblems(manifest, files) {
     ...files
       .filter(isTestFile)
       .map((f) => `${f} is a test file, which a package does not ship`),
+    ...licenseProblems(manifest, present),
+  ];
+}
+
+/**
+ * The license file a manifest points at, from the `SEE LICENSE IN <file>`
+ * form of its `license` field, or `null` when it names an SPDX expression or
+ * nothing.
+ *
+ * @param {{ license?: string }} manifest
+ * @returns {string | null}
+ */
+export function licenseFile(manifest) {
+  const match = /^SEE LICENSE IN (.+)$/.exec(manifest.license ?? "");
+  return match ? match[1].trim() : null;
+}
+
+/** The license file the manifest names, when the tarball lacks it. */
+function licenseProblems(manifest, present) {
+  const file = licenseFile(manifest);
+  if (!file) return [];
+  if (present.has(path.posix.normalize(file))) return [];
+  return [
+    `package.json says "${manifest.license}", but ${file} is not in the tarball`,
   ];
 }
 

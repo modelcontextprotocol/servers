@@ -83,6 +83,88 @@ class TimeConversionInput(BaseModel):
     target_tz_list: list[str]
 
 
+ZERO = timedelta()
+
+# How far either side of an instant `is_dst` looks for the neighbouring period
+# (a stretch of one UTC offset and one `dst()`). A seasonal pair alternates
+# within every year, so a year each way always reaches both neighbours.
+NEIGHBOUR_SEARCH_DAYS = 366
+
+Period = tuple[timedelta, timedelta]
+
+
+def period_of(at: datetime) -> Period:
+    """`at`'s UTC offset and `dst()`, the two things a tz period is made of."""
+    return at.utcoffset() or ZERO, at.dst() or ZERO
+
+
+def neighbouring_period(at: datetime, direction: int) -> Period | None:
+    """The period just before (`direction` -1) or after (+1) the one `at` is in.
+
+    Stepped a day at a time, so a period shorter than a day is not seen; a
+    seasonal period lasts weeks at the least. `None` when nothing changes within
+    `NEIGHBOUR_SEARCH_DAYS`, or the search runs off the end of `datetime`.
+    """
+    here = period_of(at)
+    instant = at.astimezone(ZoneInfo("UTC"))
+    for days in range(1, NEIGHBOUR_SEARCH_DAYS + 1):
+        try:
+            other = (instant + timedelta(days=direction * days)).astimezone(at.tzinfo)
+        except OverflowError:
+            return None
+        if period_of(other) != here:
+            return period_of(other)
+    return None
+
+
+def is_dst(at: datetime) -> bool:
+    """Whether `at` is on summer time: the ahead half of a seasonal pair.
+
+    `bool(at.dst())` is not that. The tz database's main format (Debian, so
+    the Docker image, and the PyPI `tzdata` package) writes Irish winter time,
+    and Morocco's Ramadan time, as a *negative* DST: `dst()` is `-1:00` in
+    that half and `0` in the other, so `bool()` reads them inverted. The
+    "rearguard" format (macOS's `/usr/share/zoneinfo`) writes the same zones
+    with a positive DST, so the same call gave opposite answers by host
+    (#5686). This reads the main format the way rearguard writes it:
+
+    - A positive `dst()` is DST.
+    - A negative `dst()` is the lower half of a pair, so not DST, when a
+      neighbouring period sits at the standard offset it names
+      (`utcoffset - dst`). When none does, the format is using the sign for
+      something else (Vilnius in 1998-99 names a +03:00 it never had), and
+      the period is still DST.
+    - A zero `dst()` is the upper half of a negative-DST pair, so DST, when
+      both neighbouring periods are at a lower offset and one of them is a
+      negative DST naming this offset as its standard. Requiring both means
+      that a zone which kept its summer offset for good (`Africa/Windhoek`
+      from 2017) is not DST once the last winter has passed, and a one-off
+      change of standard offset (`Asia/Pyongyang` in 2018), which has no
+      negative period, never is.
+    """
+    dst = at.dst()
+    if dst is None:
+        return False
+    if dst > ZERO:
+        return True
+
+    offset = at.utcoffset() or ZERO
+    neighbours = [
+        p
+        for p in (neighbouring_period(at, -1), neighbouring_period(at, 1))
+        if p is not None
+    ]
+    if dst < ZERO:
+        standard = offset - dst
+        return all(p_offset != standard for p_offset, _ in neighbours)
+
+    if len(neighbours) < 2 or any(p_offset >= offset for p_offset, _ in neighbours):
+        return False
+    return any(
+        p_dst < ZERO and p_offset - p_dst == offset for p_offset, p_dst in neighbours
+    )
+
+
 def get_local_tz(local_tz_override: str | None = None) -> ZoneInfo:
     if local_tz_override:
         return ZoneInfo(local_tz_override)
@@ -144,7 +226,7 @@ class TimeServer:
             timezone=timezone_name,
             datetime=current_time.isoformat(timespec="seconds"),
             day_of_week=current_time.strftime("%A"),
-            is_dst=bool(current_time.dst()),
+            is_dst=is_dst(current_time),
         )
 
     def get_time_ago(
@@ -175,7 +257,7 @@ class TimeServer:
             timezone=timezone_name,
             datetime=past_time.isoformat(timespec="seconds"),
             day_of_week=past_time.strftime("%A"),
-            is_dst=bool(past_time.dst()),
+            is_dst=is_dst(past_time),
         )
 
     def convert_time(
@@ -227,13 +309,13 @@ class TimeServer:
                     timezone=source_tz,
                     datetime=at.isoformat(timespec="seconds"),
                     day_of_week=at.strftime("%A"),
-                    is_dst=bool(at.dst()),
+                    is_dst=is_dst(at),
                 ),
                 TimeResult(
                     timezone=target_tz,
                     datetime=target_time.isoformat(timespec="seconds"),
                     day_of_week=target_time.strftime("%A"),
-                    is_dst=bool(target_time.dst()),
+                    is_dst=is_dst(target_time),
                 ),
                 time_diff_str,
             )
