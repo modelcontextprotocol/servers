@@ -912,8 +912,17 @@ export class KnowledgeGraphManager {
   private extraFields = new WeakMap<object, Record<string, unknown>>();
 
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    const locked = () =>
-      withFileLock(`${this.memoryFilePath}.lock`, operation, this.lockOptions);
+    // The directory is checked before the lock is taken, since the lock file
+    // is created in it: a missing one would otherwise fail as a raw ENOENT
+    // naming the internal .lock path (#5689).
+    const locked = async () => {
+      await this.requireMemoryDirectory();
+      return withFileLock(
+        `${this.memoryFilePath}.lock`,
+        operation,
+        this.lockOptions,
+      );
+    };
     const result = this.mutationQueue.then(locked, locked);
     // Always resolve the queue itself, even if this operation failed, so a
     // single failed mutation doesn't permanently wedge every call after it.
@@ -923,6 +932,34 @@ export class KnowledgeGraphManager {
       () => undefined,
     );
     return result;
+  }
+
+  // Throw an actionable error when the directory that holds the memory file
+  // does not exist (#5689). The server creates the memory file, never the
+  // directories above it: a missing directory is far more often a mistyped
+  // MEMORY_FILE_PATH or an unmounted volume than a request to create one, and
+  // creating it would put the graph somewhere the user did not mean. Reads and
+  // writes both call this, so a read no longer reports an empty graph for a
+  // store that no write can ever reach.
+  private async requireMemoryDirectory(): Promise<void> {
+    const directory = path.dirname(this.memoryFilePath);
+    let isDirectory: boolean;
+    try {
+      isDirectory = (await fs.stat(directory)).isDirectory();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw error;
+      }
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new Error(
+        `The directory for the memory file ${this.memoryFilePath} does not exist: ${directory}. ` +
+          "The server creates the memory file but not the directories above it. " +
+          "Create that directory, or set MEMORY_FILE_PATH to a file in a directory that exists.",
+      );
+    }
   }
 
   private async loadGraph(): Promise<KnowledgeGraph> {
@@ -1009,6 +1046,9 @@ export class KnowledgeGraphManager {
         "code" in error &&
         error.code === "ENOENT"
       ) {
+        // A missing file is an empty graph, but only in a directory a write
+        // can create it in (see requireMemoryDirectory).
+        await this.requireMemoryDirectory();
         return {
           graph: { entities: [], relations: [] },
           unreadable: [],
