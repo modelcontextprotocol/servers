@@ -162,7 +162,7 @@ const expectedTools = [
     name: "create_relations",
     title: "Create Relations",
     description:
-      "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+      "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice. A relation already in the graph, or that repeats an earlier relation in the same call, is skipped; the result lists the skipped relations in `skipped`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -178,7 +178,10 @@ const expectedTools = [
     },
     outputSchema: {
       type: "object",
-      properties: { relations: { type: "array", items: relationItem(true) } },
+      properties: {
+        relations: { type: "array", items: relationItem(true) },
+        skipped: { type: "array", items: relationItem(true) },
+      },
       required: ["relations"],
       $schema: JSON_SCHEMA_2020_12,
       additionalProperties: false,
@@ -653,17 +656,49 @@ describe("memory tools over the protocol", () => {
       );
     });
 
-    it("skips relations that already exist or repeat within the batch", async () => {
+    it("skips relations that already exist or repeat within the batch, and reports them (#5654)", async () => {
       await call(client, "create_relations", { relations: [aliceKnowsBob] });
       const result = await call(client, "create_relations", {
         relations: [aliceKnowsBob, aliceWorksAtAcme, aliceWorksAtAcme],
       });
+      expect(result.isError).toBeUndefined();
       expect(result.structuredContent).toEqual({
         relations: [aliceWorksAtAcme],
+        skipped: [aliceKnowsBob, aliceWorksAtAcme],
       });
+      expect(result.content).toEqual([
+        { type: "text", text: JSON.stringify([aliceWorksAtAcme], null, 2) },
+        {
+          type: "text",
+          text: `Skipped 2 relations that already exist: Alice -[${aliceKnowsBob.relationType}]-> Bob, Alice -[${aliceWorksAtAcme.relationType}]-> ${aliceWorksAtAcme.to}. They are already in the graph, so nothing was added for them.`,
+        },
+      ]);
       expect(await readGraph()).toEqual({
         entities: [alice, bob, acme],
         relations: [aliceKnowsBob, aliceWorksAtAcme],
+      });
+    });
+
+    it("reports a repeated call's relation as skipped rather than returning a bare empty list (#5654)", async () => {
+      await call(client, "create_relations", { relations: [aliceKnowsBob] });
+      const result = await call(client, "create_relations", {
+        relations: [aliceKnowsBob],
+      });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({
+        relations: [],
+        skipped: [aliceKnowsBob],
+      });
+      expect(result.content).toEqual([
+        { type: "text", text: "[]" },
+        {
+          type: "text",
+          text: `Skipped 1 relation that already exists: Alice -[${aliceKnowsBob.relationType}]-> Bob. It is already in the graph, so nothing was added for it.`,
+        },
+      ]);
+      expect(await readGraph()).toEqual({
+        entities: [alice, bob, acme],
+        relations: [aliceKnowsBob],
       });
     });
 
