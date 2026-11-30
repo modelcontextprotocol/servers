@@ -155,25 +155,22 @@ describe("a memory file whose directory does not exist", () => {
     expect(JSON.parse(textOf(result))).toEqual({ entities: [], relations: [] });
   });
 
-  // A directory that cannot be examined is not reported as missing: the
-  // stat error (EACCES here) reaches the client unchanged. Root reads through
-  // a mode-000 directory, so the case cannot be produced there.
-  it.skipIf(process.getuid?.() === 0)(
-    "passes through an error other than a missing directory",
-    async () => {
-      const locked = path.join(dir, "locked");
-      await fs.mkdir(path.join(locked, "inner"), { recursive: true });
-      await fs.chmod(locked, 0o000);
-      try {
-        connection = await connect(path.join(locked, "inner", "memory.jsonl"));
-        const result = await call(connection.client, "create_entities", {
-          entities: [alice],
-        });
-        expect(result.isError).toBe(true);
-        expect(textOf(result)).toMatch(/^EACCES/);
-      } finally {
-        await fs.chmod(locked, 0o700);
-      }
-    },
-  );
+  // A directory that cannot be examined is not reported as missing: the stat
+  // error reaches the client unchanged. The stat is made to fail, because a
+  // mode-000 directory denies nothing on Windows or to root.
+  it("passes through an error other than a missing directory", async () => {
+    connection = await connect(path.join(dir, "memory.jsonl"));
+    const denied = Object.assign(new Error("EACCES: simulated"), {
+      code: "EACCES",
+    });
+    vi.spyOn(fs, "stat").mockRejectedValueOnce(denied);
+
+    const result = await call(connection.client, "create_entities", {
+      entities: [alice],
+    });
+    expect(result).toEqual({
+      content: [{ type: "text", text: "EACCES: simulated" }],
+      isError: true,
+    });
+  });
 });
