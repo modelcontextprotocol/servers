@@ -57,6 +57,19 @@ SERVER_VERSION = version("mcp-server-git")
 # Default number of context lines to show in diff output
 DEFAULT_CONTEXT_LINES = 3
 
+# The two parameters most tools share, described once so every tool's input
+# schema tells the model what they are (#5647).
+RepoPath = Annotated[str, Field(description="The path to the Git repository.")]
+ContextLines = Annotated[
+    int,
+    Field(
+        description=(
+            "Number of context lines to show around each change. "
+            f"Defaults to {DEFAULT_CONTEXT_LINES}."
+        )
+    ),
+]
+
 
 class FlagInjectionError(BadName):
     """A flag-injection guard's rejection of a value starting with '-'.
@@ -486,6 +499,34 @@ def _has_staged_changes(repo: git.Repo) -> bool:
     return bool(repo.index.diff(repo.head.commit))
 
 
+def _commit_date(repo: git.Repo, role: str) -> str | None:
+    """`GIT_<role>_DATE`, as git itself reads it (#5690); None when unset.
+
+    GitPython's `index.commit()` parses these variables with its own
+    `parse_date()`, which rejects formats `git commit` accepts (ISO-8601 with
+    `Z`, `+02:00` or `-0500` offsets, fractional seconds). `git var` parses
+    them with git's own date parser, so every format and every rejection
+    matches `git commit`. The `<timestamp> <offset>` it prints is git's
+    internal format, which `parse_date()` accepts as the explicit
+    `author_date`/`commit_date`. The placeholder name and email only keep
+    `git var` from refusing an unset identity; the date is all that is read.
+    `role` is `AUTHOR` or `COMMITTER`.
+    """
+    variable = f"GIT_{role}_DATE"
+    # Unset or empty means "now" to git and to GitPython alike.
+    if not os.environ.get(variable):
+        return None
+    try:
+        ident = repo.git.var(
+            f"GIT_{role}_IDENT",
+            env={f"GIT_{role}_NAME": "-", f"GIT_{role}_EMAIL": "-"},
+        )
+    except git.GitCommandError as e:
+        raise ValueError(f"{variable}: {_git_stderr(e)}") from e
+    timestamp, offset = ident.rsplit(" ", 2)[1:]
+    return f"{timestamp} {offset}"
+
+
 def git_commit(
     repo: git.Repo, message: str, *, allowed_repository: Path | None = None
 ) -> str:
@@ -497,6 +538,8 @@ def git_commit(
             "No changes staged for commit. Use git_add to stage changes first; "
             "git_status shows what is currently staged."
         )
+    author_date = _commit_date(repo, "AUTHOR")
+    commit_date = _commit_date(repo, "COMMITTER")
     git_dir = Path(repo.git_dir)
     merge_head = git_dir / "MERGE_HEAD"
     if merge_head.exists():
@@ -506,14 +549,25 @@ def git_commit(
         parents = [repo.head.commit] + [
             repo.commit(sha) for sha in merge_head.read_text().split()
         ]
-        commit = repo.index.commit(message, parent_commits=parents, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            parent_commits=parents,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
         autostash_note = _apply_merge_autostash(repo, allowed_repository)
     else:
         # skip_hooks: GitPython runs the repository's hooks itself, ignoring
         # the core.hooksPath override (`harden_repo`).
-        commit = repo.index.commit(message, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         autostash_note = ""
     return f"Changes committed successfully with hash {commit.hexsha}{autostash_note}"
 
@@ -1506,32 +1560,40 @@ def git_branch(
             f"Invalid not_contains value: '{not_contains}' - cannot start with '-'"
         )
 
-    match contains:
-        case None:
-            contains_sha = (None,)
-        case _:
-            contains_sha = ("--contains", contains)
-
-    match not_contains:
-        case None:
-            not_contains_sha = (None,)
-        case _:
-            not_contains_sha = ("--no-contains", not_contains)
-
+    # `git branch` decorates its listing for a terminal: `* ` on the branch
+    # checked out here, `+ ` on one checked out in a linked worktree, ANSI
+    # color under `color.branch=always`, and a `(HEAD detached at ...)` entry
+    # that is no ref at all. None of that resolves as a revision, so a name a
+    # client kept from this tool failed in git_checkout, git_diff, git_show and
+    # git_merge (#5641). `for-each-ref` prints the full ref name and nothing
+    # else, and takes the same --contains / --no-contains filters; each name
+    # is shortened the way `git branch` shortens it (`main`, `origin/main` for
+    # 'remote', `remotes/origin/main` for 'all'), so every line is one bare,
+    # unambiguous revision. A remote's symbolic HEAD is listed as
+    # `origin/HEAD`, which resolves to the branch it points at.
     match branch_type:
         case "local":
-            b_type = None
+            namespaces = (("refs/heads/", "refs/heads/"),)
         case "remote":
-            b_type = "-r"
+            namespaces = (("refs/remotes/", "refs/remotes/"),)
         case "all":
-            b_type = "-a"
+            namespaces = (("refs/heads/", "refs/heads/"), ("refs/remotes/", "refs/"))
         case _:
             raise ValueError(f"Invalid branch type: {branch_type}")
 
-    # None value will be auto deleted by GitPython
-    branch_info = repo.git.branch(b_type, *contains_sha, *not_contains_sha)
+    filters: list[str] = []
+    if contains is not None:
+        filters += ["--contains", contains]
+    if not_contains is not None:
+        filters += ["--no-contains", not_contains]
 
-    return branch_info
+    names: list[str] = []
+    for pattern, prefix in namespaces:
+        refs = repo.git.for_each_ref("--format=%(refname)", *filters, pattern)
+        # Split on git's own LF only: str.splitlines() also breaks on U+2028,
+        # U+0085 and other separators a ref name may legally contain.
+        names += [ref.removeprefix(prefix) for ref in refs.split("\n") if ref]
+    return "\n".join(names)
 
 
 # A URL with an authority part, `scheme://...`; anything else (an scp-like
@@ -1913,6 +1975,26 @@ class _LiteralRepo(git.Repo):
     GitCommandWrapperType = _LiteralGit
 
 
+def server_instructions(repository: Path | None) -> str | None:
+    """The `instructions` the server sends a client, naming `repository`.
+
+    Confined by `--repository`, the server tells the model the one
+    `repo_path` it accepts before the model's first call, so it does not have
+    to guess one and read the allowed repository back from a refusal (#5610).
+    The path named is the one `validate_repo_path` compares against (resolved),
+    so the exact string passes. Unconfined, any repository is in scope and
+    there is nothing to name, so the server sends none.
+    """
+    if repository is None:
+        return None
+    root = repository.resolve()
+    return (
+        f"This server is confined to the Git repository at {root}. Pass "
+        "exactly that path as repo_path to every tool and prompt: a path "
+        "outside that repository is refused."
+    )
+
+
 def create_server(repository: Path | None) -> MCPServer:
     """The git server, confined to `repository` when one is given."""
 
@@ -1936,6 +2018,9 @@ def create_server(repository: Path | None) -> MCPServer:
     server = MCPServer(
         "mcp-git",
         version=SERVER_VERSION,
+        # Both eras deliver it: the 2025-11-25 `initialize` result and the
+        # 2026-07-28 `server/discover` result each carry `instructions`.
+        instructions=server_instructions(repository),
         middleware=[reject_unknown_tools],
         # The tool list never changes, so `subscriptions/listen` is not
         # served, and the 2026-07-28 capabilities say so (listChanged false).
@@ -1980,7 +2065,7 @@ def create_server(repository: Path | None) -> MCPServer:
         description="Asks the model for a commit message for the staged changes",
     )
     def commit_message(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         with (
             _GIT_LOCK,
@@ -1999,7 +2084,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ),
     )
     def summarize_changes(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         target: Annotated[
             str | None,
             Field(
@@ -2025,7 +2110,7 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def status(repo_path: str) -> str:
+    def status(repo_path: RepoPath) -> str:
         return f"Repository status:\n{git_status(open_repo(repo_path))}"
 
     @server.tool(
@@ -2036,7 +2121,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff_unstaged(
-        repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
         diff = git_diff_unstaged(open_repo(repo_path), context_lines)
         return f"Unstaged changes:\n{diff}"
@@ -2048,7 +2133,9 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def diff_staged(repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES) -> str:
+    def diff_staged(
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
+    ) -> str:
         diff = git_diff_staged(open_repo(repo_path), context_lines)
         return f"Staged changes:\n{diff}"
 
@@ -2060,7 +2147,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff(
-        repo_path: str, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath,
+        target: Annotated[
+            str,
+            Field(
+                description=(
+                    "A branch, tag, commit SHA or relative revision (HEAD~1) "
+                    "to diff the working tree against, or a revision range "
+                    "(main..feature, main...feature) to diff between"
+                )
+            ),
+        ],
+        context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
     ) -> str:
         result = git_diff(open_repo(repo_path), target, context_lines)
         return f"Diff with {target}:\n{result}"
@@ -2073,7 +2171,10 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def commit(repo_path: str, message: str) -> str:
+    def commit(
+        repo_path: RepoPath,
+        message: Annotated[str, Field(description="The commit message")],
+    ) -> str:
         return git_commit(open_repo(repo_path), message, allowed_repository=repository)
 
     @server.tool(
@@ -2084,7 +2185,19 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def add(repo_path: str, files: Annotated[list[str], Field(min_length=1)]) -> str:
+    def add(
+        repo_path: RepoPath,
+        files: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                description=(
+                    "Paths of the files to stage, relative to the repository "
+                    "root or absolute inside it. ['.'] stages everything"
+                ),
+            ),
+        ],
+    ) -> str:
         return git_add(open_repo(repo_path), files)
 
     @server.tool(
@@ -2095,7 +2208,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def reset(repo_path: str) -> str:
+    def reset(repo_path: RepoPath) -> str:
         return git_reset(open_repo(repo_path))
 
     @server.tool(
@@ -2115,7 +2228,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def log(
-        repo_path: str,
+        repo_path: RepoPath,
         max_count: Annotated[
             int,
             Field(
@@ -2164,8 +2277,10 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def create_branch(
-        repo_path: str,
-        branch_name: str,
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str, Field(description="The name of the new branch to create")
+        ],
         base_branch: Annotated[
             str | None,
             Field(
@@ -2187,7 +2302,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def checkout(repo_path: str, branch_name: str) -> str:
+    def checkout(
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "The branch to switch to. A tag, commit SHA or "
+                    "remote-tracking branch is also accepted, and detaches HEAD"
+                )
+            ),
+        ],
+    ) -> str:
         return git_checkout(
             open_repo(repo_path), branch_name, allowed_repository=repository
         )
@@ -2205,7 +2331,7 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def merge(
-        repo_path: str,
+        repo_path: RepoPath,
         source_branch: Annotated[
             str,
             Field(
@@ -2236,7 +2362,19 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def show(repo_path: str, revision: str) -> str:
+    def show(
+        repo_path: RepoPath,
+        revision: Annotated[
+            str,
+            Field(
+                description=(
+                    "The commit to show: a branch, tag, commit SHA or relative "
+                    "revision (HEAD~1). <revision>:<path> shows a file's "
+                    "contents or a directory's listing at that revision"
+                )
+            ),
+        ],
+    ) -> str:
         return git_show(open_repo(repo_path), revision)
 
     @server.tool(
@@ -2247,7 +2385,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def branch(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         branch_type: Annotated[
             str,
             Field(
@@ -2282,7 +2420,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def remote(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         return git_remote(open_repo(repo_path))
 

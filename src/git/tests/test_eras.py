@@ -224,3 +224,46 @@ async def test_ping_is_served_only_in_the_legacy_era(repo: git.Repo) -> None:
         with pytest.raises(MCPError) as excinfo:
             await client.session.send_ping()
     assert excinfo.value.error.code == METHOD_NOT_FOUND
+
+
+# A 2026-07-28 client reads `instructions` from the `server/discover` result,
+# so the modern case is an "auto" client, which sends that request; one pinned
+# to 2026-07-28 adopts a discover result it builds itself and asks nothing.
+# Asserting the negotiated version keeps it from passing on a fallback.
+DISCOVERING_ERAS = [
+    pytest.param("auto", MODERN, id=MODERN),
+    pytest.param("legacy", LEGACY, id=LEGACY),
+]
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), DISCOVERING_ERAS)
+async def test_instructions_name_the_allowed_repository_in_each_era(
+    tmp_path: Path, repo: git.Repo, mode: str, negotiated: str
+) -> None:
+    # Started on a subdirectory reached through a symlink to the repository,
+    # the server names the repository root with the link resolved (#5610):
+    # the path validate_repo_path compares against, so the exact string the
+    # instructions give is accepted as repo_path.
+    link = tmp_path / "link"
+    link.symlink_to(repo_dir(repo), target_is_directory=True)
+    (repo_dir(repo) / "subdir").mkdir()
+    root = str(repo_dir(repo).resolve())
+    async with connect(mode, link / "subdir") as client:
+        assert client.session.protocol_version == negotiated
+        instructions = client.instructions
+        assert instructions is not None
+        assert f"confined to the Git repository at {root}." in instructions
+        assert "repo_path" in instructions
+        result = await client.call_tool("git_status", {"repo_path": root})
+    assert result.is_error is False
+    assert text_of(result).startswith("Repository status:\n")
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), DISCOVERING_ERAS)
+async def test_no_instructions_without_a_repository_in_each_era(
+    mode: str, negotiated: str
+) -> None:
+    # Unconfined, every repository is in scope and there is nothing to name.
+    async with connect(mode, None) as client:
+        assert client.session.protocol_version == negotiated
+        assert client.instructions is None
