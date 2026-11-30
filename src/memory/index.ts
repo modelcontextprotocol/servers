@@ -1422,6 +1422,11 @@ export class KnowledgeGraphManager {
     });
   }
 
+  // deletedCount is how many distinct requested (entityName, observation)
+  // pairs matched a stored observation, not how many stored records went:
+  // a pair repeated in the request counts once, and so does a pair that
+  // matched a stored duplicate (#5655). It never exceeds
+  // countDistinctObservations(deletions), which the tool compares it with.
   async deleteObservations(
     deletions: { entityName: string; observations: string[] }[],
   ): Promise<{ deletedCount: number; missingEntities: string[] }> {
@@ -1432,11 +1437,14 @@ export class KnowledgeGraphManager {
       deletions.forEach((d) => {
         const entity = graph.entities.find((e) => e.name === d.entityName);
         if (entity) {
-          const before = entity.observations.length;
+          // A pair an earlier entry already removed is no longer stored, so
+          // it is not counted twice.
+          deletedCount += [...new Set(d.observations)].filter((o) =>
+            entity.observations.includes(o),
+          ).length;
           entity.observations = entity.observations.filter(
             (o) => !d.observations.includes(o),
           );
-          deletedCount += before - entity.observations.length;
         } else {
           missingEntities.push(d.entityName);
         }
@@ -1446,12 +1454,20 @@ export class KnowledgeGraphManager {
     });
   }
 
+  // deletedCount is how many distinct requested relations matched a stored
+  // one, not how many stored records went: a relation repeated in the
+  // request counts once, and so does one that matched a stored duplicate
+  // (#5655). It never exceeds countDistinctRelations(relations), which the
+  // tool compares it with.
   async deleteRelations(
     relations: Relation[],
   ): Promise<{ deletedCount: number }> {
     return this.withLock(async () => {
       const { graph, unreadable } = await this.loadGraphWithUnreadable();
-      const before = graph.relations.length;
+      const stored = new Set(graph.relations.map(relationKey));
+      const deletedCount = [...new Set(relations.map(relationKey))].filter(
+        (key) => stored.has(key),
+      ).length;
       graph.relations = graph.relations.filter(
         (r) =>
           !relations.some(
@@ -1462,7 +1478,7 @@ export class KnowledgeGraphManager {
           ),
       );
       await this.saveGraph(graph, unreadable);
-      return { deletedCount: before - graph.relations.length };
+      return { deletedCount };
     });
   }
 
@@ -1599,6 +1615,37 @@ function limitObservations(
     observations: e.observations.slice(0, observationLimit),
     observationCount: e.observations.length,
   }));
+}
+
+// A relation's identity as one string, for Set lookups. JSON-encoding the
+// three fields as an array cannot collide, whatever the names hold; joining
+// them with a separator could ("a|b" + "c" against "a" + "b|c").
+function relationKey(r: Relation): string {
+  return JSON.stringify([r.from, r.to, r.relationType]);
+}
+
+// How many distinct relations a delete_relations request names: the same
+// relation listed twice is one request item, so it can match only once
+// (#5655).
+function countDistinctRelations(relations: Relation[]): number {
+  return new Set(relations.map(relationKey)).size;
+}
+
+// How many distinct (entityName, observation) pairs a delete_observations
+// request names, whether repeated inside one entry or across entries for the
+// same entity (#5655).
+function countDistinctObservations(
+  deletions: { entityName: string; observations: string[] }[],
+): number {
+  const byEntity = new Map<string, Set<string>>();
+  for (const d of deletions) {
+    const observations = byEntity.get(d.entityName) ?? new Set<string>();
+    d.observations.forEach((o) => observations.add(o));
+    byEntity.set(d.entityName, observations);
+  }
+  let total = 0;
+  byEntity.forEach((observations) => (total += observations.size));
+  return total;
 }
 
 // Zod schemas for entities and relations
@@ -1948,10 +1995,7 @@ export function createServer(
       const { deletedCount, missingEntities } =
         await knowledgeGraphManager.deleteObservations(deletions);
       notifyGraphUpdated();
-      const requested = deletions.reduce(
-        (total, d) => total + d.observations.length,
-        0,
-      );
+      const requested = countDistinctObservations(deletions);
       const message =
         deletedCount === requested
           ? "Observations deleted successfully"
@@ -1993,10 +2037,11 @@ export function createServer(
       const { deletedCount } =
         await knowledgeGraphManager.deleteRelations(relations);
       notifyGraphUpdated();
+      const requested = countDistinctRelations(relations);
       const message =
-        deletedCount === relations.length
+        deletedCount === requested
           ? "Relations deleted successfully"
-          : `Deleted ${deletedCount} of ${relations.length} relations. The rest matched nothing.`;
+          : `Deleted ${deletedCount} of ${requested} relations. The rest matched nothing.`;
       return {
         content: [{ type: "text" as const, text: message }],
         structuredContent: { success: true, message },
