@@ -1506,32 +1506,38 @@ def git_branch(
             f"Invalid not_contains value: '{not_contains}' - cannot start with '-'"
         )
 
-    match contains:
-        case None:
-            contains_sha = (None,)
-        case _:
-            contains_sha = ("--contains", contains)
-
-    match not_contains:
-        case None:
-            not_contains_sha = (None,)
-        case _:
-            not_contains_sha = ("--no-contains", not_contains)
-
+    # `git branch` decorates its listing for a terminal: `* ` on the branch
+    # checked out here, `+ ` on one checked out in a linked worktree, ANSI
+    # color under `color.branch=always`, and a `(HEAD detached at ...)` entry
+    # that is no ref at all. None of that resolves as a revision, so a name a
+    # client kept from this tool failed in git_checkout, git_diff, git_show and
+    # git_merge (#5641). `for-each-ref` prints the full ref name and nothing
+    # else, and takes the same --contains / --no-contains filters; each name
+    # is shortened the way `git branch` shortens it (`main`, `origin/main` for
+    # 'remote', `remotes/origin/main` for 'all'), so every line is one bare,
+    # unambiguous revision. A remote's symbolic HEAD is listed as
+    # `origin/HEAD`, which resolves to the branch it points at.
     match branch_type:
         case "local":
-            b_type = None
+            namespaces = (("refs/heads/", "refs/heads/"),)
         case "remote":
-            b_type = "-r"
+            namespaces = (("refs/remotes/", "refs/remotes/"),)
         case "all":
-            b_type = "-a"
+            namespaces = (("refs/heads/", "refs/heads/"), ("refs/remotes/", "refs/"))
         case _:
             raise ValueError(f"Invalid branch type: {branch_type}")
 
-    # None value will be auto deleted by GitPython
-    branch_info = repo.git.branch(b_type, *contains_sha, *not_contains_sha)
+    filters: list[str] = []
+    if contains is not None:
+        filters += ["--contains", contains]
+    if not_contains is not None:
+        filters += ["--no-contains", not_contains]
 
-    return branch_info
+    names: list[str] = []
+    for pattern, prefix in namespaces:
+        refs = repo.git.for_each_ref("--format=%(refname)", *filters, pattern)
+        names += [ref.removeprefix(prefix) for ref in refs.splitlines()]
+    return "\n".join(names)
 
 
 # A URL with an authority part, `scheme://...`; anything else (an scp-like

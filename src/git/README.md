@@ -109,7 +109,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `branch_type` (string): Whether to list local branches ('local'), remote branches ('remote') or all branches('all').
      - `contains` (string, optional): The commit sha that branch should contain. Do not pass anything to this param if no commit sha is specified
      - `not_contains` (string, optional): The commit sha that branch should NOT contain. Do not pass anything to this param if no commit sha is specified
-   - Returns: List of branches
+   - Returns: One branch name per line, with none of `git branch`'s markers, colors or detached-HEAD entry, so each can be passed as is to `git_checkout`, `git_diff`, `git_show` or `git_merge`. Local branches are bare (`main`); remote ones are `origin/main` for 'remote' and `remotes/origin/main` for 'all'. A remote's default-branch pointer is listed as `origin/HEAD`
 
 14. `git_remote`
    - Lists the repository's remotes with their fetch and push URLs, like `git remote -v`
