@@ -114,6 +114,41 @@ about the board's size; don't make the recipes depend on it being right.
   file, an incomplete dump is deleted, so that step fails on the missing file
   rather than running on partial data.
 
+### One listing per batch
+
+The whole-board listing is the costliest read these recipes make (about 50
+GraphQL points), so **a batch takes it once and every lookup in the batch
+reads that one result**, as `AGENTS.md` **Pacing GitHub calls** says. Never
+re-list per item, and never re-list to test whether a refusal has lifted.
+
+```sh
+# board_list → BOARD holds the complete listing, or is empty and the call fails.
+board_list() {
+  BOARD=$(gh project item-list 43 --owner modelcontextprotocol --format json --limit 2000) || BOARD=
+  jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null 2>&1 \
+    || { echo "item-list incomplete or failed — raise --limit; not concluding anything" >&2
+         BOARD=; return 1; }
+}
+
+# issue_item <N> → the item id of this repo's issue N in BOARD, or nothing.
+# Arguments reach jq through --args, never as shell positional parameters (#5160).
+issue_item() {
+  jq -r '($ARGS.positional[0] | tonumber) as $n | .items[]
+    | select(.content.type=="Issue" and .content.repository=="modelcontextprotocol/servers"
+             and .content.number==$n) | .id' --args "$@" <<<"$BOARD"
+}
+
+board_list    # once, at the start of the batch
+```
+
+Every lookup below that needs the listing runs `[ -n "$BOARD" ] || board_list`
+first, so it reuses a listing it is given and fetches only when there is none.
+A listing is a snapshot: it holds no card added after it was taken, so take a
+fresh one for the next batch, not for the next item. For a batch of issues,
+`issue_item` replaces the per-issue lookup in
+[Move an existing card](#move-an-existing-card); for one issue, that lookup is
+cheaper than a listing.
+
 ## Recipes
 
 Every recipe below assumes `FIELDS` and `opt` from [IDs](#ids) are defined in
@@ -263,20 +298,22 @@ finds the follow-up.
 
 ⚠️ **A draft card has no repository and no issue number**, so the issue-side
 lookup above cannot find one. Look it up by its **bracketed GHSA id** in the
-full listing, checked for truncation, then feed that item id to `item-edit` or
-`item-delete` exactly as usual:
+complete listing from [One listing per batch](#one-listing-per-batch), then
+feed that item id to `item-edit` or `item-delete` exactly as usual. Over
+several advisories, run this block once per GHSA against the same `BOARD`:
 
 ```sh
 GHSA=GHSA-xxxx-yyyy-zzzz   # the advisory's real id
 ITEM_ID=   # never let an earlier lookup's id survive a failed one
 LOOKED=    # set only by a lookup over a COMPLETE listing
-BOARD=$(gh project item-list 43 --owner modelcontextprotocol --format json --limit 2000)
-if jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null; then
+[ -n "$BOARD" ] || board_list   # reuse the batch's listing; fetch only if there is none
+# Re-check what was handed in: a BOARD from another recipe may be truncated.
+if jq -e '(.items | length) == .totalCount' <<<"$BOARD" >/dev/null 2>&1; then
   ITEM_ID=$(jq -r --arg p "[$GHSA]" '.items[] | select(.content.type=="DraftIssue")
         | select(.content.title | startswith($p)) | .id' <<<"$BOARD") && LOOKED=1
   [ -n "$ITEM_ID" ] || echo "no draft card titled [$GHSA] on #43" >&2
 else
-  echo "item-list incomplete or failed — raise --limit; not concluding anything" >&2
+  echo "BOARD incomplete or failed — run board_list again; not concluding anything" >&2
 fi
 ```
 
@@ -299,6 +336,10 @@ fi
 # Then the two chained item-edit calls from "Add a card and set its fields".
 ```
 
+A card this creates is not in `BOARD`, which predates it, so a batch never
+runs the lookup and create a second time for the same GHSA against one
+listing: it would find nothing and create a duplicate.
+
 **Convert** it to an issue when its fix is ready to merge, keeping its opaque
 title; a follow-up card converts only after the advisory is **published**. When
 each happens, and what the issue gets, is the `/security-advisory` flow. The web
@@ -314,6 +355,64 @@ REPO_ID=$(gh api repos/modelcontextprotocol/servers --jq .node_id) || REPO_ID=
 
 The card keeps its place and its field values; the new issue takes the card's
 title and body.
+
+## When GraphQL is exhausted: the REST endpoints
+
+The GraphQL quota is per account, so concurrent sessions can exhaust it
+together (`AGENTS.md` **Pacing GitHub calls**). Then every `gh project`
+command fails with `unknown owner type`, because its first owner lookup is
+refused. Confirm it before doing anything else:
+
+```sh
+gh api rate_limit --jq '.resources | {graphql, core}'
+```
+
+Projects v2 also has REST endpoints, which draw on the separate **core**
+quota. They cover listing the fields and items, adding an issue, and setting
+Status or Priority, under the same pacing. They do **not** cover editing a
+draft card's body, which still needs GraphQL. REST uses **numeric** ids for
+fields and items, not the `PVTSSF_…` / `PVTI_…` node ids above; option ids are
+the same short ids `opt` returns.
+
+```sh
+P=/orgs/modelcontextprotocol/projectsV2/43
+RFIELDS=$(gh api "$P/fields") || RFIELDS=   # once per session, like FIELDS
+# rfield <Field> → its numeric REST id; ropt <Field> <Option> → the option id.
+rfield() { jq -r '.[] | select(.name == $ARGS.positional[0]) | .id' --args "$@" <<<"$RFIELDS"; }
+ropt() {
+  jq -r '$ARGS.positional as [$f, $o] | .[] | select(.name == $f)
+    | .options[] | select(.name.raw == $o) | .id' --args "$@" <<<"$RFIELDS"
+}
+STATUS_FID=$(rfield Status); PRIORITY_FID=$(rfield Priority)
+
+# The whole board with Status and Priority, once per batch. Captured before
+# jq, so a failed page empties RBOARD instead of hiding behind jq's status.
+RBOARD=$(gh api --paginate --slurp \
+  "$P/items?per_page=100&fields=$STATUS_FID,$PRIORITY_FID") \
+  && RBOARD=$(jq 'add' <<<"$RBOARD") || RBOARD=
+
+# This repo's issue N → its card's numeric item id, from that one listing.
+N=<ISSUE_NUMBER>
+RITEM=$(jq -r --argjson n "$N" '.[] | select(.content_type=="Issue"
+    and .content.number==$n
+    and (.content.repository_url | endswith("/modelcontextprotocol/servers")))
+  | .id' <<<"$RBOARD")
+
+# Set one field: Status here; Priority is the same call with PRIORITY_FID.
+STATUS_OPT=$(ropt Status "In Review")
+if [ -n "$RITEM" ] && [ -n "$STATUS_FID" ] && [ -n "$STATUS_OPT" ]; then
+  jq -n --argjson f "$STATUS_FID" --arg v "$STATUS_OPT" '{fields: [{id: $f, value: $v}]}' \
+    | gh api -X PATCH "$P/items/$RITEM" --input -
+else
+  echo "no item, field or option id — nothing edited" >&2
+fi
+
+# Add an issue's card: by the issue's numeric id, not its number. The
+# response's .id is the new item's numeric id; set its fields as above.
+ISSUE_DBID=$(gh api repos/modelcontextprotocol/servers/issues/"$N" --jq .id) || ISSUE_DBID=
+[ -n "$ISSUE_DBID" ] && jq -n --argjson i "$ISSUE_DBID" '{type: "Issue", id: $i}' \
+  | gh api -X POST "$P/items" --input - --jq .id
+```
 
 ## ⚠️ The option-deletion hazard
 
@@ -440,7 +539,7 @@ if [ -s "$BOARD_TMP/lost-ids.json" ]; then
     gh project item-edit --project-id PVT_kwDOCt2Azc4BcZgq --id "$id" \
       --field-id PVTSSF_lADOCt2Azc4BcZgqzhXCpm0 --single-select-option-id <NEW_OPTION_ID> \
       || { echo "item-edit failed on $id — stopping; re-run step 1 to see what is left" >&2; break; }
-    sleep 8   # a sustained loop: see AGENTS.md "Pacing GitHub writes"
+    sleep 8   # a sustained loop: see AGENTS.md "Pacing GitHub calls"
   done
 else
   echo "no lost-ids.json — step 1 did not complete; nothing re-applied" >&2
@@ -448,7 +547,7 @@ fi
 ```
 
 Step 3 is a sustained loop, so it sleeps 8 s between edits, long enough to stay
-inside every limit in `AGENTS.md` **Pacing GitHub writes** for as long as it
+inside every limit in `AGENTS.md` **Pacing GitHub calls** for as long as it
 runs: a restore of 250 cards takes about 35 minutes.
 
 Step 1's join is the safety check: only a card that held the deleted option in
