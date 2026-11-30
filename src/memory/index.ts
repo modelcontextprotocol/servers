@@ -352,9 +352,28 @@ async function isLockStale(
 //   holder that stops refreshing it for staleMs is presumed dead. A lock
 //   file can go no further without a lock the kernel releases itself, which
 //   Node offers only through a native dependency.
-// - A guard left by a crash is cleared by path. Two processes clearing the
-//   same one at once can remove a guard a third took in between, which
-//   leaves that third process unguarded for its few calls (#5624).
+// - A guard left by a crash is never deleted where it stands
+//   (clearCrashLeftGuard): it is renamed aside and compared with the file
+//   judged stale, as a stale lock is, so two processes clearing the same one
+//   at once cannot remove a guard a third took in between (#5624). A live
+//   guard taken aside that way is put back with an exclusive link, which
+//   never replaces a guard a fourth process created at the path in that
+//   moment. What is left, each needing a crash inside a guarded section,
+//   two clearers of that guard at once and a third process taking it
+//   between them, and then one more event within the two calls between the
+//   rename and the link:
+//   - A fourth process creates a guard at the path. The third's guard cannot
+//     go back without replacing the fourth's, so it is dropped, and the third
+//     and fourth each run believing they hold the guard.
+//   - The link fails for another reason (a filesystem without hard links,
+//     say). The third's guard is dropped, as the removal by path dropped it
+//     before.
+//   - The third finishes and drops its guard, finding the path empty. The
+//     link then puts back a guard nobody holds, and writers wait for it to
+//     go stale as for one left by a crash: a delay of at most staleMs, never
+//     two writers at once.
+//   A server from before #5624 still clears a guard by path, with the wider
+//   gap that had.
 // - A server older than this change takes the guard only to break a lock. It
 //   releases without the guard and runs as soon as it has created the lock.
 //   Sharing a memory file with one is safe in every way it was before (same
@@ -381,7 +400,8 @@ function pause(retryMs: number): Promise<void> {
 
 // Whether a guard stands at guardPath. One left by a crash (older than
 // staleMs) is cleared on the way, and still reported: the caller looks again.
-async function isGuardHeld(
+// Exported for tests, which drive two clearers of one guard in turn.
+export async function isGuardHeld(
   guardPath: string,
   staleMs: number,
 ): Promise<boolean> {
@@ -399,13 +419,51 @@ async function isGuardHeld(
     throw error;
   }
   try {
-    if ((await judgeLock(handle, staleMs)).stale) {
-      await fs.unlink(guardPath).catch(ignoreError);
+    const judged = await judgeLock(handle, staleMs);
+    if (judged.stale) {
+      await clearCrashLeftGuard(guardPath, judged);
     }
   } finally {
+    // Closed only once the clearing is done: while the judged guard is open
+    // its inode number cannot be reused by a guard created after it, so the
+    // comparison in clearCrashLeftGuard cannot mistake one for the other.
     await handle.close();
   }
   return true;
+}
+
+// Remove the guard judged stale (left by a crash) from guardPath, without
+// removing a guard that replaced it there. Another process clearing the same
+// guard can have removed it already, and a third can have taken the guard
+// since, so a removal by path could delete that live guard (#5624). Instead
+// the file at guardPath is renamed aside to a name nobody else uses, which
+// is atomic and takes whichever file stands there at that instant, and what
+// was taken is compared with the file that was judged. A live guard taken by
+// mistake is linked back to guardPath before its aside name is removed: a
+// link is created exclusively, so it never replaces a guard created at the
+// path in the meantime. What that leaves is described above guardPathOf().
+async function clearCrashLeftGuard(
+  guardPath: string,
+  judged: LockJudgement,
+): Promise<void> {
+  const asidePath = `${guardPath}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    await fs.rename(guardPath, asidePath);
+  } catch {
+    // Gone already (another process cleared it, or its holder dropped it),
+    // or it cannot be moved: either way the caller looks again.
+    return;
+  }
+  try {
+    const taken = await fs.stat(asidePath, { bigint: true });
+    if (taken.dev !== judged.dev || taken.ino !== judged.ino) {
+      // Not the guard that was judged: one taken since. Put it back.
+      await fs.link(asidePath, guardPath).catch(ignoreError);
+    }
+  } finally {
+    // The aside name only: a guard put back keeps its name at guardPath.
+    await fs.unlink(asidePath).catch(ignoreError);
+  }
 }
 
 // Take the guard if it is free, returning whether it was taken. A guard that
