@@ -2,7 +2,7 @@
 // tarball check and where an installed command lives. The rest of the script
 // is `npm pack`, `npm install`, `uv build` and a real server boot, which need
 // the network and are exercised by running `npm run pack:verify` itself.
-// One test is a guard on the repository as it stands (#5639): each npm
+// One test is a guard on the repository as it stands (#5639, #5700): each npm
 // package's file list, from an offline `npm pack --dry-run`, holds the license
 // file its manifest names, with the same text as the root LICENSE. That runs
 // in `validate:guards`, so a package that would publish without it fails
@@ -23,7 +23,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  LICENSE_PENDING,
   artifactDirProblem,
   consumerEnv,
   installedLaunch,
@@ -118,12 +117,6 @@ test("a license file the manifest names must be in the tarball (#5639)", () => {
     tarballProblems({ ...manifest, license: "MIT" }, ["dist/index.js"]),
     [],
   );
-  // A package still waiting on its fix (#5700) is passed meanwhile.
-  const [pending] = LICENSE_PENDING;
-  assert.deepEqual(
-    tarballProblems({ ...manifest, name: pending }, ["dist/index.js"]),
-    [],
-  );
 });
 
 test("licenseFile reads the SEE LICENSE IN form, and only that", () => {
@@ -136,17 +129,15 @@ test("licenseFile reads the SEE LICENSE IN form, and only that", () => {
   assert.equal(licenseFile({}), null);
 });
 
-test("each npm package ships the root LICENSE its manifest names, unless pending", () => {
+test("each npm package ships the root LICENSE its manifest names", () => {
   const rootLicense = readFileSync(path.join(repoRoot, "LICENSE"), "utf8");
   const npmServers = SERVERS.filter((s) => s.language === "ts");
   assert.ok(npmServers.length > 0, "no TypeScript servers found");
-  const names = new Set();
   for (const server of npmServers) {
     const pkgDir = path.join(repoRoot, "src", server.name);
     const manifest = JSON.parse(
       readFileSync(path.join(pkgDir, "package.json"), "utf8"),
     );
-    names.add(manifest.name);
     const file = licenseFile(manifest);
     assert.ok(file, `${manifest.name}: license is not "SEE LICENSE IN <file>"`);
     // What `npm pack` would put in the tarball, read without building it:
@@ -161,13 +152,6 @@ test("each npm package ships the root LICENSE its manifest names, unless pending
     const shipped = JSON.parse(res.stdout)[0].files.some(
       (f) => path.posix.normalize(f.path) === path.posix.normalize(file),
     );
-    if (LICENSE_PENDING.has(manifest.name)) {
-      assert.ok(
-        !shipped,
-        `${manifest.name} now ships ${file}: remove it from LICENSE_PENDING`,
-      );
-      continue;
-    }
     assert.ok(shipped, `${manifest.name}: ${file} is not in its tarball`);
     assert.equal(
       readFileSync(path.join(pkgDir, file), "utf8"),
@@ -175,11 +159,6 @@ test("each npm package ships the root LICENSE its manifest names, unless pending
       `src/${server.name}/${file} differs from the root LICENSE: copy it again`,
     );
   }
-  for (const pending of LICENSE_PENDING)
-    assert.ok(
-      names.has(pending),
-      `LICENSE_PENDING names ${pending}, which is not a package here`,
-    );
 });
 
 test("isTestFile matches tests, helpers and runner configs, nothing else", () => {
