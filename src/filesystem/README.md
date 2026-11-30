@@ -221,7 +221,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): File to edit
     - `edits` (array): List of edit operations
-      - `oldText` (string): Text to search for (can be substring)
+      - `oldText` (string): Text to search for: an exact substring of the file (line endings aside) or, when there is none, a run of whole lines that differ only in leading and trailing whitespace (see Matching below)
       - `newText` (string): Text to replace with
     - `dryRun` (boolean): Preview changes without applying (default: false)
   - Returns detailed diff and match information for dry runs, otherwise applies changes
