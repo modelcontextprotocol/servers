@@ -6,10 +6,12 @@
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import git
 import pytest
 from click.testing import CliRunner
 from mcp import Client
@@ -38,13 +40,16 @@ def free_port() -> int:
 
 
 @asynccontextmanager
-async def http_server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
-    """Run `serve()` over Streamable HTTP and yield its URL once it answers."""
+async def http_server(
+    monkeypatch: pytest.MonkeyPatch, repository: Path | None = None
+) -> AsyncIterator[str]:
+    """Run `serve(repository)` over Streamable HTTP and yield its URL once it
+    answers."""
     port = free_port()
     monkeypatch.setenv("HOST", "127.0.0.1")
     monkeypatch.setenv("PORT", str(port))
     async with anyio.create_task_group() as tg:
-        tg.start_soon(serve, None, "streamable-http")
+        tg.start_soon(serve, repository, "streamable-http")
         with anyio.fail_after(10):
             while True:
                 try:
@@ -64,6 +69,31 @@ async def test_serves_each_era_over_streamable_http(
         assert client.session.protocol_version == negotiated
         tools = await client.list_tools()
         assert "git_status" in [tool.name for tool in tools.tools]
+
+
+# "auto" for 2026-07-28: only a client that sends `server/discover` reads the
+# instructions in that era (see test_eras.py).
+@pytest.mark.parametrize(
+    ("mode", "negotiated"),
+    [
+        pytest.param("auto", "2026-07-28", id="2026-07-28"),
+        pytest.param("legacy", "2025-11-25", id="2025-11-25"),
+    ],
+)
+async def test_instructions_name_the_repository_over_streamable_http(
+    monkeypatch: pytest.MonkeyPatch, repo: git.Repo, mode: str, negotiated: str
+) -> None:
+    # The --repository instructions (#5610) reach an HTTP client in each era.
+    root = str(Path(repo.working_dir).resolve())
+    async with (
+        http_server(monkeypatch, Path(repo.working_dir)) as url,
+        Client(url, mode=mode) as client,
+    ):
+        assert client.session.protocol_version == negotiated
+        assert client.instructions is not None
+        assert f"confined to the Git repository at {root}." in client.instructions
+        result = await client.call_tool("git_status", {"repo_path": root})
+        assert result.is_error is False
 
 
 def test_http_endpoint_defaults_to_loopback() -> None:
