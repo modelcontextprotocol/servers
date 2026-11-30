@@ -108,7 +108,7 @@ Example:
     - Each object contains:
       - `entityName` (string): Target entity
       - `observations` (string[]): Observations to remove
-  - No error if an observation doesn't exist; the response reports how many were deleted
+  - No error if an observation doesn't exist; the response reports how many of the requested observations were deleted, counting an observation listed more than once for the same entity as one
 
 - **delete_relations**
   - Remove specific relations from the graph, keeping the entities they connect (to remove an entity itself, use `delete_entities`)
@@ -118,7 +118,7 @@ Example:
       - `to` (string): Target entity name
       - `relationType` (string): Relationship type
   - A relation is deleted only when `from`, `to` and `relationType` all match a stored one exactly; read the stored `relationType` with `open_nodes` (or `search_nodes`) first if unsure
-  - No error if a relation doesn't exist; the response reports how many were deleted
+  - No error if a relation doesn't exist; the response reports how many of the requested relations were deleted, counting a relation listed more than once as one
 
 - **read_graph**
   - Read the entire knowledge graph
