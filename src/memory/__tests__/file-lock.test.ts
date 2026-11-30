@@ -33,6 +33,8 @@ describe("withFileLock", () => {
   });
 
   afterEach(async () => {
+    // Also runs when a test times out, which skips the test's own finally.
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await cleanup();
   });
@@ -322,13 +324,18 @@ describe("withFileLock", () => {
     // heartbeat's interval are fake and move only when the test advances
     // them; timeouts stay real, so the waiter keeps retrying on its own. Each
     // step waits for the refresh it fires to land and for the waiter to look
-    // at the lock again, so a slow runner only makes the test take longer. A
-    // heartbeat that stops refreshing the lock fails it on its timeout.
+    // at the lock again, so a slow runner only makes the test take longer.
+    // Each wait gives up after 10 s of real time, well inside the test's
+    // timeout, so a heartbeat that stops refreshing the lock fails the test
+    // by name and the cleanup below still runs.
     const opts = { staleMs: 100, timeoutMs: 60_000, retryMs: 5 };
     vi.useFakeTimers({
       now: Date.now(),
       toFake: ["Date", "setInterval", "clearInterval"],
     });
+    const order: string[] = [];
+    let finish = () => {};
+    const running: Promise<void>[] = [];
     try {
       const realOpen = fs.open;
       let judgments = 0;
@@ -341,15 +348,20 @@ describe("withFileLock", () => {
         return realOpen(...args);
       }) as typeof fs.open);
       const realUtimes = fs.utimes;
-      let refreshLanded: (() => void) | undefined;
+      let refreshes = 0;
       vi.spyOn(fs, "utimes").mockImplementation(async (...args) => {
         await realUtimes(...args);
         if (args[0] === lockPath) {
-          refreshLanded?.();
+          refreshes++;
         }
       });
-      const until = async (done: () => boolean): Promise<void> => {
+      const until = async (what: string, done: () => boolean) => {
+        // performance.now is not faked, so this bound is real time.
+        const giveUpAt = performance.now() + 10_000;
         while (!done()) {
+          if (performance.now() > giveUpAt) {
+            throw new Error(`Gave up waiting for ${what}`);
+          }
           await new Promise((resolve) => setTimeout(resolve, 1));
         }
       };
@@ -357,52 +369,60 @@ describe("withFileLock", () => {
       // started and finished, and the waiter came back for another.
       const waiterLooksAgain = () => {
         const seen = judgments;
-        return until(() => judgments >= seen + 2);
+        return until("the waiter to judge the lock again", () => {
+          return judgments >= seen + 2;
+        });
       };
 
-      const order: string[] = [];
       let started!: () => void;
       const holding = new Promise<void>((resolve) => (started = resolve));
-      let finish!: () => void;
       const finished = new Promise<void>((resolve) => (finish = resolve));
-      const long = withFileLock(
-        lockPath,
-        async () => {
-          order.push("long start");
-          started();
-          await finished;
-          order.push("long end");
-        },
-        opts,
+      running.push(
+        withFileLock(
+          lockPath,
+          async () => {
+            order.push("long start");
+            started();
+            await finished;
+            order.push("long end");
+          },
+          opts,
+        ),
       );
       await holding;
-      const waiter = withFileLock(
-        lockPath,
-        async () => {
-          order.push("waiter");
-        },
-        opts,
+      running.push(
+        withFileLock(
+          lockPath,
+          async () => {
+            order.push("waiter");
+          },
+          opts,
+        ),
       );
       await waiterLooksAgain();
 
       // Hold the lock for four times staleMs, one heartbeat at a time.
       const start = Date.now();
       for (let beat = 0; beat < 8; beat++) {
-        const refreshed = new Promise<void>(
-          (resolve) => (refreshLanded = resolve),
-        );
+        const seen = refreshes;
         vi.advanceTimersByTime(opts.staleMs / 2);
-        await refreshed;
+        await until(`heartbeat ${beat + 1} to refresh the lock`, () => {
+          return refreshes > seen;
+        });
         await waiterLooksAgain();
       }
       expect(Date.now() - start).toBe(4 * opts.staleMs);
       expect(order).toEqual(["long start"]);
 
       finish();
-      await Promise.all([long, waiter]);
+      await Promise.all(running);
       expect(order).toEqual(["long start", "long end", "waiter"]);
     } finally {
+      // On a failure, let both lock operations finish before the lock
+      // directory is removed, so neither outlives the test.
       vi.useRealTimers();
+      finish();
+      await Promise.allSettled(running);
     }
   }, 30_000);
 
