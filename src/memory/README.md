@@ -82,7 +82,8 @@ Example:
       - `from` (string): Source entity name
       - `to` (string): Target entity name
       - `relationType` (string): Relationship type in active voice
-  - Skips duplicate relations
+  - Skips relations that already exist (and repeats of a relation earlier in the same call)
+  - Returns the created relations. When any were skipped, the structured result also lists them in `skipped`, and a second text item says which were skipped
   - Fails if either the source or target entity doesn't exist
 
 - **add_observations**

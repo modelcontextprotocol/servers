@@ -220,7 +220,10 @@ describe("write limits", () => {
         relations: [{ from: "A", to: "B", relationType: "knows" }],
       });
       expect(repeat.isError).toBeUndefined();
-      expect(repeat.structuredContent).toEqual({ relations: [] });
+      expect(repeat.structuredContent).toEqual({
+        relations: [],
+        skipped: [{ from: "A", to: "B", relationType: "knows" }],
+      });
     });
   });
 
