@@ -83,6 +83,56 @@ class TimeConversionInput(BaseModel):
     target_tz_list: list[str]
 
 
+ZERO = timedelta()
+
+# How far either side of an instant `is_dst` looks for a negative-DST period.
+# A seasonal pair recurs every year, so a year each way always reaches the
+# other half of the pair the instant sits in.
+NEGATIVE_DST_SEARCH_DAYS = 366
+
+
+def is_dst(at: datetime) -> bool:
+    """Whether `at` is on summer time: the later, ahead half of a seasonal pair.
+
+    `bool(at.dst())` is not that. The tz database's main format writes Irish
+    winter time, and Morocco's Ramadan time, as a *negative* DST: `dst()` is
+    `-1:00` in winter and `0` in summer, so it reads inverted. The "rearguard"
+    format (macOS's `/usr/share/zoneinfo`) writes the same zones with a
+    positive DST, so the same call gave opposite answers by host (#5686).
+
+    So a negative `dst()` is the standard half of its pair (not DST), and a
+    zero `dst()` is DST only when a negative-DST period within a year either
+    side names the current offset as its standard one: the summer half of a
+    negative-DST pair. A zone whose standard offset simply changed
+    (`Asia/Pyongyang` in 2018) has no negative period, so it stays not DST.
+    Both formats then give the same answer.
+    """
+    dst = at.dst()
+    if dst is None or dst < ZERO:
+        return False
+    if dst > ZERO:
+        return True
+
+    offset = at.utcoffset()
+    instant = at.astimezone(ZoneInfo("UTC"))
+    for days in range(1, NEGATIVE_DST_SEARCH_DAYS + 1):
+        for step in (timedelta(days=-days), timedelta(days=days)):
+            try:
+                other = (instant + step).astimezone(at.tzinfo)
+            except OverflowError:
+                continue  # past what `datetime` holds; nothing to compare
+            other_dst = other.dst()
+            other_offset = other.utcoffset()
+            if (
+                other_dst is not None
+                and other_offset is not None
+                and other_dst < ZERO
+                and other_offset - other_dst == offset
+            ):
+                return True
+    return False
+
+
 def get_local_tz(local_tz_override: str | None = None) -> ZoneInfo:
     if local_tz_override:
         return ZoneInfo(local_tz_override)
@@ -144,7 +194,7 @@ class TimeServer:
             timezone=timezone_name,
             datetime=current_time.isoformat(timespec="seconds"),
             day_of_week=current_time.strftime("%A"),
-            is_dst=bool(current_time.dst()),
+            is_dst=is_dst(current_time),
         )
 
     def get_time_ago(
@@ -175,7 +225,7 @@ class TimeServer:
             timezone=timezone_name,
             datetime=past_time.isoformat(timespec="seconds"),
             day_of_week=past_time.strftime("%A"),
-            is_dst=bool(past_time.dst()),
+            is_dst=is_dst(past_time),
         )
 
     def convert_time(
@@ -227,13 +277,13 @@ class TimeServer:
                     timezone=source_tz,
                     datetime=at.isoformat(timespec="seconds"),
                     day_of_week=at.strftime("%A"),
-                    is_dst=bool(at.dst()),
+                    is_dst=is_dst(at),
                 ),
                 TimeResult(
                     timezone=target_tz,
                     datetime=target_time.isoformat(timespec="seconds"),
                     day_of_week=target_time.strftime("%A"),
-                    is_dst=bool(target_time.dst()),
+                    is_dst=is_dst(target_time),
                 ),
                 time_diff_str,
             )

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -9,6 +10,7 @@ from mcp_server_time.server import (
     TimeServer,
     get_local_tz,
     get_zoneinfo,
+    is_dst,
     known_timezones,
 )
 
@@ -547,3 +549,21 @@ def test_get_zoneinfo_rejects_a_key_the_tz_database_does_not_list():
     ):
         get_zoneinfo("Europe/Warsaw")
     assert str(get_zoneinfo("Europe/Warsaw")) == "Europe/Warsaw"
+
+
+def test_is_dst_is_false_for_a_tzinfo_with_no_dst() -> None:
+    # A fixed-offset tzinfo returns None from dst(), which is not DST.
+    assert is_dst(datetime(2026, 7, 1, tzinfo=timezone.utc)) is False
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        datetime(1, 1, 1, 12, tzinfo=ZoneInfo("UTC")),
+        datetime(9999, 12, 31, 12, tzinfo=ZoneInfo("UTC")),
+    ],
+)
+def test_is_dst_searches_past_the_ends_of_the_calendar(at: datetime) -> None:
+    # The year-each-way search steps past what datetime can hold at either
+    # end; those steps are skipped rather than raising OverflowError.
+    assert is_dst(at) is False
