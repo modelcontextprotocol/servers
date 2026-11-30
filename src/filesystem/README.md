@@ -221,7 +221,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): File to edit
     - `edits` (array): List of edit operations
-      - `oldText` (string): Text to search for (can be substring)
+      - `oldText` (string): Text to search for: an exact substring of the file (line endings aside) or, when there is none, a run of whole lines that differ only in leading and trailing whitespace (see Matching below)
       - `newText` (string): Text to replace with
     - `dryRun` (boolean): Preview changes without applying (default: false)
   - Returns detailed diff and match information for dry runs, otherwise applies changes
@@ -603,4 +603,10 @@ docker build -t mcp/filesystem -f src/filesystem/Dockerfile .
 
 ## License
 
-This MCP server is licensed under the MIT License. This means you are free to use, modify, and distribute the software, subject to the terms and conditions of the MIT License. For more details, please see the LICENSE file in the project repository.
+This server is distributed under the terms of the [`LICENSE`](LICENSE) file, a copy of the repository's root `LICENSE` that ships in the npm package. The Model Context Protocol project is moving from the MIT License to the Apache License, Version 2.0 (Apache-2.0), so those terms depend on the contribution:
+
+- New code and specification contributions are licensed under Apache-2.0, as are contributions whose authors have consented to relicensing.
+- Contributions from authors who originally licensed their work under the MIT License and have not granted permission to relicense remain licensed under the MIT License.
+- Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
+
+The [`LICENSE`](LICENSE) file holds the full text of the Apache-2.0 and MIT licenses and the terms above; it, not this summary, is authoritative.

@@ -138,7 +138,7 @@ issue so triage can score it.
 
 Close each outside PR with the comment for its class, naming the harvest issue
 where there is one. Pace the closes as
-[`AGENTS.md` **Pacing GitHub writes**](../AGENTS.md#pacing-github-writes) says,
+[`AGENTS.md` **Pacing GitHub calls**](../AGENTS.md#pacing-github-calls) says,
 and stop on the first failed call rather than carrying on blind.
 
 Closing a PR does not delete it: its branch, diff and discussion stay readable,
