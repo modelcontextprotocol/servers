@@ -130,7 +130,8 @@ board and opens a Claude Code session naming it:
 stopping at the first plausible attempt, which is what lets several sessions
 run at once and be checked on later. Each works in its own git worktree.
 Because several can reach the gate at once on one machine, the gate runs under
-a machine-wide lease (`scripts/gate-lease.mjs`) and queues rather than racing.
+a machine-wide lease (`scripts/gate-lease.mjs`) and queues rather than racing;
+a machine with cores to spare can grant more than one slot.
 
 ## The quality gate
 
