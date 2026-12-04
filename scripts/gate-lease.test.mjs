@@ -85,7 +85,11 @@ function collectLog() {
   return { lines, log: (line) => lines.push(line) };
 }
 
-/** Run `node -e <source>` under the lease with quiet stdio and fast knobs. */
+/**
+ * Run `node -e <source>` under the lease with quiet stdio and fast knobs. One
+ * slot unless a test says otherwise: the gate runs these tests, so a slot
+ * count or worker cap exported for the gate itself must not reach them.
+ */
 function runNode(source, opts = {}) {
   return runUnderLease({
     command: process.execPath,
@@ -93,6 +97,7 @@ function runNode(source, opts = {}) {
     stdio: "ignore",
     pollMs: 25,
     progressMs: 60_000,
+    env: slotEnv(1),
     ...opts,
   });
 }
@@ -423,7 +428,7 @@ test("a waiter reports progress while it waits", async () => {
 test(`${SKIP_ENV}=1 runs without touching the lease`, async () => {
   const dir = freshDir();
   const { lines, log } = collectLog();
-  const env = { ...process.env, [SKIP_ENV]: "1" };
+  const env = slotEnv(1, { [SKIP_ENV]: "1" });
   assert.equal(await runNode("", { dir, log, env }), 0);
   assert.match(lines.join("\n"), new RegExp(`${SKIP_ENV} is set`));
   assert.ok(!existsSync(lockPathOf(dir)));
@@ -881,7 +886,7 @@ for (const [signal, code] of [
         process.execPath,
         [SCRIPT, process.execPath, "-e", idle],
         {
-          env: { ...process.env, [DIR_ENV]: dir },
+          env: slotEnv(1, { [DIR_ENV]: dir }),
           stdio: ["ignore", "ignore", "pipe"],
         },
       );
