@@ -55,7 +55,9 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           DRAFT=false
-          if [ "$EVENT" = push ]; then
+          # v2/main is the head of the release merge PR into main, which can
+          # be a draft; neither long-lived branch is ever a draft's branch.
+          if [ "$EVENT" = push ] && [ "$BRANCH" != v2/main ] && [ "$BRANCH" != main ]; then
             DRAFT=$(gh pr list --head "$BRANCH" --state open --json isDraft \
               --jq 'if length > 0 and all(.[]; .isDraft) then "true" else "false" end') \
               || DRAFT=false

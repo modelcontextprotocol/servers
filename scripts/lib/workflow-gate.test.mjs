@@ -430,6 +430,15 @@ describe("the gate's name", () => {
       );
   });
 
+  for (const file of ["typescript.yml", "python.yml"])
+    it(`${file}: the draft lookup never reads v2/main or main as a draft (#5759)`, () => {
+      // v2/main heads the release merge PR into main, which can be a draft;
+      // reading it as one would skip coverage and the smoke on v2/main.
+      const text = readFileSync(join(workflowDir, file), "utf8");
+      assert.match(text, /\[ "\$BRANCH" != v2\/main \]/);
+      assert.match(text, /\[ "\$BRANCH" != main \]/);
+    });
+
   it("puts the draft gate under the same lease, with verify:dco", () => {
     assert.equal(
       scripts["local:gate:draft"],

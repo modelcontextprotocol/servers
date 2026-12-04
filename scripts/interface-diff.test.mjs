@@ -235,6 +235,11 @@ test("resolveBase: --base wins, then GATE_BASE, so one GATE_BASE scopes every ga
       encoding: "utf8",
     }).trim();
   assert.equal(resolveBase(null, { GATE_BASE: "HEAD" }), rev("HEAD"));
-  assert.equal(resolveBase("HEAD~1", { GATE_BASE: "HEAD" }), rev("HEAD~1"));
+  // `--base` wins: an unresolvable GATE_BASE is never read. HEAD only, since
+  // CI's checkout holds a single commit.
+  assert.equal(
+    resolveBase("HEAD", { GATE_BASE: "no-such-ref-5759" }),
+    rev("HEAD"),
+  );
   assert.throws(() => resolveBase(null, { GATE_BASE: "no-such-ref-5759" }));
 });
