@@ -272,14 +272,16 @@ advisory. Whatever a fork holds is disclosed to everyone who can see it:
   fix and name no other advisory**, not even to say how the fixes relate. A PR
   body's edit history keeps text you later remove.
 - **A combined fix for several advisories is allowed only when they share the
-  same reporters.** Compare the credits, and combine only when the lists
-  match; otherwise each advisory gets its own branch, even when the fixes
-  overlap:
+  same reporters.** Compare each advisory's reporter credits (`type`
+  `reporter` only, since other credit types are not reporters), and combine
+  only when the lists match; otherwise each advisory gets its own branch, even
+  when the fixes overlap:
 
   ```sh
   for GHSA in <GHSA_ID> <GHSA_ID>; do
     gh api repos/modelcontextprotocol/servers/security-advisories/$GHSA \
-      --jq '[.credits_detailed[].user.login] | sort | join(",")'
+      --jq '[.credits_detailed[] | select(.type == "reporter") | .user.login]
+            | unique | join(",")'
   done
   ```
 
