@@ -54,6 +54,7 @@
 // Usage:
 //   npm run image-smoke                      # base: merge-base with origin/v2/main
 //   npm run image-smoke -- --base <ref>      # any commit, tag or branch
+//   GATE_BASE=<ref> npm run image-smoke      # the same, as the gate passes it
 //   npm run image-smoke -- --server <name>   # this image, changed or not (repeatable)
 //   npm run image-smoke -- --all             # every image, changed or not
 //   npm run image-smoke -- --list            # print the selected images as JSON; build nothing

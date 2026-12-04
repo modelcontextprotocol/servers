@@ -90,7 +90,8 @@ The gate prints its decision before running anything:
 ```
 
 `GATE_BASE=<ref> npm run local:gate` scopes against another commit, such as
-a stacked branch's parent. Stages 1 to 3 and 9 are not scoped: they check the
+a stacked branch's parent; stages 10 and 11 read it too, so every stage
+compares against the same base. Stages 1 to 3 and 9 are not scoped: they check the
 repository, and run every time. Stages 10 and 11 make their own, finer
 selection (below), so a change to a root file runs every per-server stage but
 diffs and builds only the servers it can reach.

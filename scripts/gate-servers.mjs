@@ -120,7 +120,7 @@ export function parseArgs(argv) {
  * @param {{
  *   env?: Record<string, string | undefined>,
  *   changes?: (base: string) => { changedFiles: string[] },
- *   base?: (ref: string | null) => string,
+ *   base?: (ref: string | null, env: Record<string, string | undefined>) => string,
  *   run?: (argv: string[]) => number,
  *   log?: (line: string) => void,
  *   now?: () => number,
@@ -146,7 +146,7 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   let scope;
   let sha;
   try {
-    sha = base(env.GATE_BASE || null);
+    sha = base(null, env);
     scope = chooseScope(changes(sha).changedFiles);
   } catch (err) {
     console.error(

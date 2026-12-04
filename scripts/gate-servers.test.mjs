@@ -81,7 +81,7 @@ describe("main", () => {
     const ran = [];
     const deps = {
       env: {},
-      base: (ref) => ref ?? "0123456789abcdef0123",
+      base: () => "0123456789abcdef0123",
       changes: () => ({ changedFiles }),
       run: (argv) => {
         ran.push(argv.join(" "));
@@ -131,8 +131,8 @@ describe("main", () => {
     const { deps, lines } = fake(["src/memory/index.ts"]);
     let asked;
     deps.env = { GATE_BASE: "my-parent" };
-    deps.base = (ref) => {
-      asked = ref;
+    deps.base = (ref, env) => {
+      asked = ref ?? env.GATE_BASE;
       return "fedcba9876543210";
     };
     assert.equal(main([], deps), 0);
