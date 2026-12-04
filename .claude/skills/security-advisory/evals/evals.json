@@ -34,5 +34,13 @@
   {
     "prompt": "The fix for a private advisory only covers Linux and macOS; Windows needs a bigger change. Where do I track the Windows work before the advisory is published?",
     "expect": "security-advisory"
+  },
+  {
+    "prompt": "Two accepted advisories in the memory server touch the same function. Can I cut the second one's fix branch from the first one's so they apply cleanly in order?",
+    "expect": "security-advisory"
+  },
+  {
+    "prompt": "My fix for an accepted advisory is committed in its worktree. How do I push the branch up to the advisory's private fork?",
+    "expect": "security-advisory"
   }
 ]
