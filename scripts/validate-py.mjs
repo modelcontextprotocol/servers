@@ -5,6 +5,7 @@
  *
  *   node scripts/validate-py.mjs            # every server under src/ with a pyproject.toml
  *   node scripts/validate-py.mjs fetch git  # just the named ones
+ *   node scripts/validate-py.mjs --no-pytest fetch  # every step but pytest
  *   npm run validate:py                     # the root entry point (all servers)
  *
  * Each server runs the same chain, in its own directory, through `uv` (never
@@ -19,6 +20,10 @@
  * lockfile or the lint is red — but carries on to the next server, so one run
  * reports every server's verdict. CI calls the same script with one server per
  * matrix leg, so the local command and CI cannot drift.
+ *
+ * `--no-pytest` drops the pytest step, for a caller that runs the suite
+ * under coverage right after (`coverage-py.mjs`): the pre-push gate and CI's
+ * non-draft legs, which would otherwise run every test twice (#5759).
  *
  * Servers are discovered, not listed: a new Python server is gated the moment
  * it lands with a `pyproject.toml`, rather than silently falling outside a
@@ -86,6 +91,25 @@ export function selectServers(args, available) {
     };
   }
   return { servers: args };
+}
+
+/**
+ * Split the command line into server names and the `--no-pytest` flag. Any
+ * other `--` flag is an error, so a typo is never read as a server name.
+ * @param {string[]} argv
+ * @returns {{ names: string[], steps: typeof STEPS } | { error: string }}
+ */
+export function parseArgs(argv) {
+  const flags = argv.filter((a) => a.startsWith("-"));
+  const unknown = flags.filter((a) => a !== "--no-pytest");
+  if (unknown.length > 0)
+    return { error: `unknown flag(s): ${unknown.join(" ")}` };
+  return {
+    names: argv.filter((a) => !a.startsWith("-")),
+    steps: flags.includes("--no-pytest")
+      ? STEPS.filter((s) => s.name !== "pytest")
+      : STEPS,
+  };
 }
 
 /**
@@ -178,15 +202,21 @@ function main() {
     "..",
   );
   const srcDir = path.join(repoRoot, "src");
-  const selection = selectServers(
-    process.argv.slice(2),
-    discoverServers(srcDir),
-  );
+  const args = parseArgs(process.argv.slice(2));
+  if ("error" in args) {
+    console.error(`[validate:py] ${args.error}`);
+    return 2;
+  }
+  const selection = selectServers(args.names, discoverServers(srcDir));
   if ("error" in selection) {
     console.error(`[validate:py] ${selection.error}`);
     return 2;
   }
-  const results = validateServers({ servers: selection.servers, srcDir });
+  const results = validateServers({
+    servers: selection.servers,
+    srcDir,
+    steps: args.steps,
+  });
   const { lines, exitCode } = summarize(results);
   console.log(["\n[validate:py] summary", ...lines].join("\n"));
   return exitCode;
