@@ -75,9 +75,9 @@
  * N gates hold the lease at once, each slot its own lock with the same stale
  * takeover, and gives each gate `cores / N` Vitest workers through
  * `VITEST_MAX_WORKERS`: N gates together then ask for about what one asked
- * for, and each still runs on a share of the machine it can count on. A
- * waiter may ask only while fewer gates are queued ahead of it than there are
- * free slots, so the queue keeps its arrival order. The count is read from
+ * for, and each still runs on a share of the machine it can count on. Only
+ * the head of the queue asks, as with one slot, for the first free slot (see
+ * {@link acquireLease} for why). The count is read from
  * each gate's own environment, so it only holds if every session on the
  * machine sees the same value. A `VITEST_MAX_WORKERS` already set is kept.
  *
@@ -231,21 +231,16 @@ export function lockPathOf(dir, slot = 0) {
  * refreshed within `staleMs`. A stale one counts as free, because the waiter
  * that asks for it takes it over.
  */
-function isSlotHeld(dir, slot, { now = Date.now(), staleMs = STALE_MS } = {}) {
+export function isSlotHeld(
+  dir,
+  slot,
+  { now = Date.now(), staleMs = STALE_MS } = {},
+) {
   try {
     return now - statSync(lockPathOf(dir, slot)).mtimeMs <= staleMs;
   } catch {
     return false;
   }
-}
-
-/** How many of the `slots` locks no live gate holds. */
-export function countFree(dir, slots, opts = {}) {
-  let free = 0;
-  for (let slot = 0; slot < slots; slot += 1) {
-    if (!isSlotHeld(dir, slot, opts)) free += 1;
-  }
-  return free;
 }
 
 /**
@@ -496,8 +491,18 @@ function identify(lockPath) {
  * gate in beside the winner. Every removal the library performs goes through
  * this object, so guarding here covers both paths. Identity is captured in
  * the `mkdir` callback, the moment the directory becomes ours; `owned.id`
- * stays `null` until then so a stale directory the library removes on the
- * way to acquiring passes through untouched.
+ * stays `null` until then, while the library removes a stale directory on the
+ * way to acquiring.
+ *
+ * That takeover is stat, then remove, then `mkdir`, so its staleness verdict
+ * can be out of date by the time it removes: another waiter may have taken
+ * the stale lock over in between and made a fresh one. Before it is ours, a
+ * removal therefore re-checks that the directory is still stale and leaves a
+ * fresh one alone. The library's retry `mkdir` then fails, and the waiter
+ * reads that as a held slot (#5757). The re-check and the removal are
+ * synchronous and back to back, which narrows the window to almost nothing
+ * but does not close it: the residual race is the overlap described in the
+ * file header.
  *
  * `base` is the filesystem the shim delegates to — `node:fs` in real runs, and
  * a deliberately slow one in the test that pins inspector#2369.
@@ -510,7 +515,17 @@ function guardedFs(lockPath, owned, onRefused, base = nodeFs) {
     return now.ino === owned.id.ino && now.birthtimeMs === owned.id.birthtimeMs;
   };
   const removeIfMine = () => {
-    if (!mine()) {
+    if (owned.id === null) {
+      // A takeover: remove only what is still stale. Missing is fine too;
+      // the library ignores ENOENT.
+      let fresh = false;
+      try {
+        fresh = Date.now() - statSync(lockPath).mtimeMs <= STALE_MS;
+      } catch {
+        // Gone already: nothing to protect.
+      }
+      if (fresh) return;
+    } else if (!mine()) {
       onRefused();
       return;
     }
@@ -603,10 +618,12 @@ function signalTree(child, signal) {
  * created here at all — the caller then runs unleased. Throws only when the
  * wait budget is exhausted against a live holder.
  *
- * With several slots, a waiter may ask only while fewer gates are queued
- * ahead of it than there are free slots, so the queue keeps its order: two
- * waiters never race for one slot, and a newer one cannot take a slot an
- * older one is about to ask for. It then tries each free slot in turn.
+ * With several slots, still only the head of the line asks, trying each free
+ * slot in turn. Letting several waiters ask at once would race them through
+ * `proper-lockfile`'s stale takeover, which is stat, remove, then mkdir: two
+ * waiters can both find one slot stale, and the second's remove deletes the
+ * lock the first just made, so both run in that slot. Gates holding separate
+ * slots still run together; they only start one poll apart.
  *
  * `waited` is the time spent queued behind a holder, and is `0` whenever the
  * first attempt succeeded — however long that attempt took. An uncontended
@@ -654,14 +671,10 @@ async function acquireLease({
     for (;;) {
       if (ticket !== null) refreshTicket(ticket);
       const ahead = ticket === null ? 0 : countAhead(dir, ticket);
-      // Only as many waiters as there are free slots ask, from the head of
-      // the line; everyone behind them waits for its turn rather than racing
-      // them for a release. With one slot that is the head alone.
-      for (
-        let slot = 0;
-        slot < slots && ahead < countFree(dir, slots);
-        slot += 1
-      ) {
+      // Only the head of the line asks, whatever the slot count; everyone
+      // behind it waits for its turn rather than racing it. Its ticket goes
+      // only once it holds a slot, so the next waiter asks a poll later.
+      for (let slot = 0; ahead === 0 && slot < slots; slot += 1) {
         if (isSlotHeld(dir, slot)) continue;
         try {
           const release = await properLockfile.lock(leaseTarget(dir, slot), {

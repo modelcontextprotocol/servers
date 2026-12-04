@@ -287,10 +287,11 @@ another session does not take it.
 - **Each slot is a lock of its own** (`local-gate.lock`, then
   `local-gate-1.lock` and so on), with the same stale takeover after 30
   seconds and the same holder record.
-- **The queue keeps its order.** A waiter asks for a slot only while fewer
-  gates are queued ahead of it than there are free slots, so a newer gate
-  never takes the slot an older one is about to ask for. While every slot is
-  held, the waiting line names each holder:
+- **The queue keeps its order.** Only the gate at the head of the queue asks
+  for a slot, as with one, and it takes the first free one. Gates therefore
+  start a poll (2 seconds) apart even when several slots are free, which keeps
+  two of them from taking over the same dead holder's slot at once. While
+  every slot is held, the waiting line names each holder:
   `all N gate lease slots are held (…)`.
 - **Set it machine-wide or not at all.** Each gate reads the count from its
   own environment, so a session that sees 1 while others see 3 waits only for

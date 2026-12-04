@@ -32,7 +32,6 @@ import {
   STALE_MS,
   VITEST_WORKERS_ENV,
   countAhead,
-  countFree,
   describeHolder,
   describeQueue,
   describeWait,
@@ -40,6 +39,7 @@ import {
   formatDuration,
   gateEnv,
   isSkipped,
+  isSlotHeld,
   isTicketLive,
   joinQueue,
   leaseDir,
@@ -723,15 +723,20 @@ test("leaseTarget/lockPathOf: slot 0 keeps the single lease's name; others are d
   assert.equal(lockPathOf("/d", 2), `${leaseTarget("/d", 2)}.lock`);
 });
 
-test("countFree: a fresh lock is held; a missing or stale one is free", () => {
+test("isSlotHeld: a fresh lock is held; a missing or stale one is free", () => {
   const dir = freshDir();
-  assert.equal(countFree(dir, 3), 3);
+  assert.equal(isSlotHeld(dir, 0), false);
   mkdirSync(lockPathOf(dir, 0));
   mkdirSync(lockPathOf(dir, 2));
   const dead = new Date(Date.now() - STALE_MS - 1_000);
   utimesSync(lockPathOf(dir, 2), dead, dead);
-  assert.equal(countFree(dir, 3), 2);
-  assert.equal(countFree(dir, 1), 0);
+  assert.equal(isSlotHeld(dir, 0), true);
+  assert.equal(isSlotHeld(dir, 1), false);
+  assert.equal(
+    isSlotHeld(dir, 2),
+    false,
+    "a stale lock is taken over, so free",
+  );
 });
 
 test("with 2 slots, two runs overlap and a third waits for one of them", async () => {
@@ -789,7 +794,47 @@ test("a stale slot is taken over while another slot is held", async () => {
   );
 });
 
-test("with a slot free, a waiter behind as many live tickets as free slots still waits its turn", async () => {
+test("two waiters never take over the same stale slot together; they end up in different slots", async () => {
+  // `proper-lockfile`'s stale takeover is stat, then remove, then mkdir. Two
+  // waiters asking at once can both find slot 0 stale, and the second's
+  // remove then deletes the lock the first just made, so both run in slot 0
+  // and slot 1 stays free for a third. Only the head of the queue may ask.
+  for (let round = 0; round < 5; round += 1) {
+    const dir = freshDir();
+    mkdirSync(lockPathOf(dir, 0));
+    const dead = new Date(Date.now() - STALE_MS - 1_000);
+    utimesSync(lockPathOf(dir, 0), dead, dead);
+    const env = slotEnv(2);
+    const hold = "setTimeout(() => {}, 800)";
+    // The window made certain: each stale check's `stat` is taken at once,
+    // but its answer is held until a second waiter has asked too (or 300 ms
+    // have passed, for a waiter that asks alone). Then the first answer goes
+    // out, and the second 50 ms later, after the first waiter has removed
+    // the stale lock and made its own: the order in which the second
+    // waiter's remove deletes a live lock.
+    const pending = [];
+    const flush = () =>
+      pending.splice(0).forEach((answer, i) => setTimeout(answer, i * 50));
+    const lateStat = {
+      ...nodeFs,
+      stat: (p, cb) =>
+        nodeFs.stat(p, (err, st) => {
+          pending.push(() => cb(err, st));
+          if (pending.length >= 2) flush();
+          else setTimeout(flush, 300);
+        }),
+    };
+    const opts = { dir, log: () => {}, env, fs: lateStat };
+    const runs = [runNode(hold, opts), runNode(hold, opts)];
+    await waitFor(
+      () => existsSync(leaseTarget(dir, 0)) && existsSync(leaseTarget(dir, 1)),
+      3_000,
+    );
+    assert.deepEqual(await Promise.all(runs), [0, 0]);
+  }
+});
+
+test("with a slot free, a waiter behind a live ticket still waits its turn", async () => {
   const dir = freshDir();
   plantHolder(dir, 0, { pid: 424242, cwd: "/live" });
   plantTicket(dir, { queuedAt: 1, pid: process.pid });
