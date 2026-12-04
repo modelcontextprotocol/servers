@@ -36,7 +36,7 @@
     "expect": "security-advisory"
   },
   {
-    "prompt": "Two accepted advisories in the memory server touch the same function. Can I cut the second one's fix branch from the first one's so they apply cleanly in order?",
+    "prompt": "How do I handle fix branches when two accepted security advisories need changes to the same code?",
     "expect": "security-advisory"
   },
   {
