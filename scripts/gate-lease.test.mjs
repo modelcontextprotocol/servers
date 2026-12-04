@@ -656,11 +656,18 @@ test("a queue that cannot be joined still takes the lease, out of turn", async (
 
 // --- Lease slots and the Vitest worker share (#5757) ---
 
-/** `process.env` with the slot count set and no inherited worker cap. */
+/**
+ * `process.env` with the slot count set and every lease variable the gate
+ * itself may have been run with removed (a skip, a lease directory, a worker
+ * cap), unless `extra` sets it: the gate runs these tests, and an inherited
+ * `SERVERS_SKIP_GATE_LEASE=1` or slot count would change what they test.
+ */
 function slotEnv(slots, extra = {}) {
-  const env = { ...process.env, [SLOTS_ENV]: String(slots), ...extra };
-  if (!(VITEST_WORKERS_ENV in extra)) delete env[VITEST_WORKERS_ENV];
-  return env;
+  const env = { ...process.env };
+  for (const name of [SKIP_ENV, DIR_ENV, SLOTS_ENV, VITEST_WORKERS_ENV]) {
+    delete env[name];
+  }
+  return { ...env, [SLOTS_ENV]: String(slots), ...extra };
 }
 
 /** Plant a live holder's lock (fresh, so not stale) and its record in `slot`. */
