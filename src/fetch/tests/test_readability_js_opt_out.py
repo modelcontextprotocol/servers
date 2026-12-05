@@ -6,14 +6,16 @@ must not start them can opt out: with the flag the server uses readabilipy's
 pure-Python extractor and never probes for Node at all.
 
 The opt-out tests replace the ``subprocess`` module of both the server's
-Readability.js runner and readabilipy with one that fails on any use, so they
-prove no process is started rather than inferring it from the Markdown that
-comes back. The default-path test needs Node on PATH,
+Readability.js runner and readabilipy with one that fails when any process
+other than the simplification worker (this Python, see ``simplify``) is
+started, so they prove Node.js and npm are not started rather than inferring
+it from the Markdown that comes back. The default-path test needs Node on PATH,
 like the repository's other Readability.js tests.
 """
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from typing import Any
 from unittest.mock import AsyncMock
@@ -45,6 +47,24 @@ class NoProcesses:
         raise AssertionError(f"a process was started: subprocess.{name}")
 
 
+class OnlyTheWorker:
+    """Stands in for ``readability_js``'s ``subprocess`` module: starting any
+    process but the simplification worker fails the test."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("run", "call", "check_call", "check_output"):
+            raise AssertionError(f"a process was started: subprocess.{name}")
+        if name != "Popen":
+            return getattr(subprocess, name)
+
+        def popen(argv: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+            if argv[0] != sys.executable:
+                raise AssertionError(f"a process was started: {argv[0]}")
+            return subprocess.Popen(argv, **kwargs)
+
+        return popen
+
+
 @pytest.fixture
 def no_processes(monkeypatch: pytest.MonkeyPatch) -> None:
     # The server's Node probe, its `npm install` and its Readability.js run
@@ -52,7 +72,7 @@ def no_processes(monkeypatch: pytest.MonkeyPatch) -> None:
     # (which the server no longer takes) goes through its module's. The probe
     # cache is cleared so a probe made by an earlier test cannot hide one.
     monkeypatch.setattr(readability_js, "_probed", False)
-    monkeypatch.setattr(readability_js, "subprocess", NoProcesses())
+    monkeypatch.setattr(readability_js, "subprocess", OnlyTheWorker())
     monkeypatch.setattr(readabilipy.simple_json, "subprocess", NoProcesses())
 
 
@@ -70,7 +90,7 @@ def html(body: str) -> httpx.Response:
 
 def test_no_processes_fixture_catches_the_node_probe(no_processes: None) -> None:
     # The guard the opt-out tests rely on does fire on the default path.
-    with pytest.raises(AssertionError, match="a process was started: subprocess"):
+    with pytest.raises(AssertionError, match="a process was started: "):
         server_module.extract_content_from_html(ARTICLE)
 
 

@@ -16,6 +16,7 @@ on Windows; the tests of `harden_repo` itself run everywhere.
 import os
 import shlex
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -346,6 +347,139 @@ async def test_signing_program_never_runs(repo: git.Repo, payload: Payload):
     assert payload.runs() == []
 
 
+def signed_tag_of(repo: git.Repo, revision: str, armor: str) -> None:
+    """A tag carrying a fake `armor` signature, stored at `refs/tags/<sha>`.
+
+    git_merge hands git the merged commit's sha, which git also reads as a
+    ref name: with `merge.log`, the merge message lists the tag found there
+    and verifies its signature.
+    """
+    sha = repo.git.rev_parse(revision)
+    tag = git_input(
+        repo,
+        f"object {sha}\ntype commit\ntag t\ntagger T <t@example.com> 0 +0000\n"
+        f"\nmessage\n-----BEGIN {armor}-----\nAAAA\n-----END {armor}-----\n",
+        "mktag",
+    )
+    repo.git.update_ref(f"refs/tags/{sha}", tag)
+
+
+def git_input(repo: git.Repo, text: str, *args: str) -> str:
+    """Run `git <args>` in `repo` with `text` on its standard input."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=root_of(repo),
+        input=text,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("armor", "program_key"),
+    [
+        ("PGP SIGNATURE", "gpg.program"),
+        ("PGP SIGNATURE", "gpg.openpgp.program"),
+        ("SIGNED MESSAGE", "gpg.x509.program"),
+        ("SSH SIGNATURE", "gpg.ssh.program"),
+    ],
+)
+@pytest.mark.parametrize("fast_forward_only", [True, False])
+async def test_merge_log_never_runs_the_signing_program(
+    repo: git.Repo,
+    payload: Payload,
+    armor: str,
+    program_key: str,
+    fast_forward_only: bool,
+):
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    repo.git.checkout("-b", "feature")
+    commit_file(repo, "feature.txt", "feature\n")
+    repo.git.checkout("main")
+    if not fast_forward_only:
+        commit_file(repo, "main.txt", "main\n")
+    signed_tag_of(repo, "feature", armor)
+    repo.git.config("merge.log", "true")
+    repo.git.config(program_key, str(gpg))
+    allowed = payload.script.parent / "allowed_signers"
+    allowed.write_text("")
+    repo.git.config("gpg.ssh.allowedSignersFile", str(allowed))
+
+    result = await call(
+        "git_merge",
+        {
+            "repo_path": str(root_of(repo)),
+            "source_branch": "feature",
+            "fast_forward_only": fast_forward_only,
+        },
+    )
+
+    assert result["isError"] is False, result
+    assert payload.runs() == []
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("armor", "program_key"),
+    [
+        ("PGP SIGNATURE", "gpg.program"),
+        ("PGP SIGNATURE", "gpg.openpgp.program"),
+        ("SIGNED MESSAGE", "gpg.x509.program"),
+        ("SSH SIGNATURE", "gpg.ssh.program"),
+    ],
+)
+def test_no_verification_runs_the_repositorys_signing_program(
+    repo: git.Repo, payload: Payload, armor: str, program_key: str
+):
+    # Whatever makes git verify a signature (here `git verify-tag`, which no
+    # tool runs), the program is the null device, not the repository's.
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    signed_tag_of(repo, "HEAD", armor)
+    repo.git.config(program_key, str(gpg))
+    allowed = payload.script.parent / "allowed_signers"
+    allowed.write_text("")
+    repo.git.config("gpg.ssh.allowedSignersFile", str(allowed))
+    harden_repo(repo)
+
+    with pytest.raises(git.GitCommandError):
+        repo.git.verify_tag(f"refs/tags/{repo.head.commit.hexsha}")
+
+    assert payload.runs() == []
+
+
+@posix_only
+async def test_branch_sorted_by_signature_never_runs_the_signing_program(
+    repo: git.Repo, payload: Payload
+):
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    # A branch whose tip carries a fake signature header.
+    head = repo.git.cat_file("commit", "HEAD")
+    tree, rest = head.split("\n", 1)
+    signed = (
+        f"{tree}\n{rest.split(chr(10) + chr(10), 1)[0]}\n"
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n AAAA\n -----END PGP SIGNATURE-----\n"
+        "\nsigned\n"
+    )
+    sha = git_input(repo, signed, "hash-object", "-t", "commit", "-w", "--stdin")
+    repo.git.branch("signed", sha)
+    set_config(repo, branch__sort="signature", gpg__program=str(gpg))
+
+    result = await call(
+        "git_branch", {"repo_path": str(root_of(repo)), "branch_type": "all"}
+    )
+
+    assert result["isError"] is False, result
+    assert payload.runs() == []
+
+
 @posix_only
 async def test_merge_options_never_run_the_signing_program(
     repo: git.Repo, payload: Payload
@@ -407,6 +541,119 @@ async def test_submodule_configuration_is_not_reached(
             assert result["isError"] is False, (tool, result)
 
     assert payload.runs() == []
+
+
+# --------------------------------------------------------------------------
+# Hooks defined in configuration (git 2.54+)
+# --------------------------------------------------------------------------
+
+# Git 2.54 runs a hook its configuration defines (`hook.<name>.command`, on the
+# event `hook.<name>.event` names) beside the hooks directory, so
+# `core.hooksPath` does not stop it. An older git ignores the keys, so there
+# the protocol tests would pass without testing the override.
+config_hooks = pytest.mark.skipif(
+    git.Git().version_info[:2] < (2, 54),
+    reason="git before 2.54 runs no hook defined in configuration",
+)
+
+CONFIG_HOOK_EVENTS = (
+    "post-index-change",
+    "reference-transaction",
+    "post-checkout",
+    "pre-merge-commit",
+    "post-merge",
+)
+
+
+def configure_hooks(repo: git.Repo, payload: Payload) -> None:
+    for event in CONFIG_HOOK_EVENTS:
+        repo.git.config(f"hook.canary-{event}.event", event)
+        repo.git.config(f"hook.canary-{event}.command", payload.command(event))
+
+
+@posix_only
+@config_hooks
+@pytest.mark.parametrize("confined", [False, True])
+async def test_no_configured_hook_runs(
+    repo: git.Repo, payload: Payload, confined: bool
+):
+    repo.git.checkout("-b", "feature")
+    commit_file(repo, "feature.txt", "feature\n")
+    repo.git.checkout("main")
+    commit_file(repo, "main.txt", "main\n")
+    configure_hooks(repo, payload)
+    # Same content, new mtime: git status refreshes the index and writes it.
+    os.utime(root_of(repo) / "test.txt", (1_000_000_000, 1_000_000_000))
+    (root_of(repo) / "new.txt").write_text("new\n")
+    path = str(root_of(repo))
+
+    async with connect(root_of(repo) if confined else None) as session:
+        calls: list[tuple[str, dict[str, Any]]] = [
+            ("git_status", {}),
+            ("git_add", {"files": ["new.txt"]}),
+            ("git_reset", {}),
+            ("git_checkout", {"branch_name": "feature"}),
+            ("git_checkout", {"branch_name": "main"}),
+            ("git_merge", {"source_branch": "feature", "fast_forward_only": False}),
+        ]
+        for tool, arguments in calls:
+            result = wire(
+                await session.call_tool(tool, {"repo_path": path, **arguments})
+            )
+            assert result["isError"] is False, (tool, result)
+
+    assert payload.runs() == []
+
+
+def test_harden_repo_turns_off_the_repositorys_configured_hooks(
+    tmp_path: Path, repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # A hook the repository defines is turned off by name, whether it gives
+    # the command or only the event (aiming the user's own command at an
+    # event of its choosing). The user's own hooks keep working.
+    global_config = tmp_path / "global-config"
+    global_config.write_text(
+        '[hook "mine"]\n\tevent = pre-commit\n\tcommand = my-check\n'
+        '[hook "aimed"]\n\tcommand = my-other-check\n'
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    set_config(
+        repo,
+        hook__evil__command="evil",
+        hook__evil__event="post-index-change",
+        hook__aimed__event="post-index-change",
+    )
+    # A name may hold dots and capitals (`hook.Dotted.name.command`) or be
+    # empty (`[hook ""]`), and a repository may enable its own hook: the
+    # command-scope override is read last, so it still wins.
+    repo.git.config("hook.Dotted.name.command", "evil")
+    repo.git.config("hook..command", "evil")
+    repo.git.config("hook.evil.enabled", "true")
+
+    harden_repo(repo)
+
+    assert config_value(repo, "hook.evil.enabled") == "false"
+    assert config_value(repo, "hook.Dotted.name.enabled") == "false"
+    assert config_value(repo, "hook..enabled") == "false"
+    assert config_value(repo, "hook.aimed.enabled") == "false"
+    with pytest.raises(git.GitCommandError):
+        config_value(repo, "hook.mine.enabled")
+
+
+def test_submodule_configured_hooks_are_turned_off(repo: git.Repo):
+    # git_add runs git inside a checked-out submodule, under its own
+    # configuration.
+    inner = make_repo(root_of(repo) / "sm")
+    repo.git.update_index(
+        "--add", "--cacheinfo", f"160000,{inner.head.commit.hexsha},sm"
+    )
+    repo.git.commit("-m", "add sm")
+    set_config(inner, hook__evil__command="evil", hook__evil__event="post-index-change")
+    inner.close()
+
+    harden_repo(repo)
+
+    assert config_value(repo, "hook.evil.enabled") == "false"
 
 
 # --------------------------------------------------------------------------

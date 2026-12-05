@@ -394,7 +394,9 @@ gate-lease: pid 12345 in /path/to/other-worktree, running for 40s holds the gate
 is queued behind another worktree's gate. That is normal: it starts once the
 holder (and any gate that arrived before it) finishes. The line names the
 holder's pid and worktree, so you can tell whether to wait or to stop that
-gate.
+gate. When `SERVERS_GATE_LEASE_SLOTS` allows more than one gate at once, the
+line reads `all N gate lease slots are held (…)` and names every holder; the
+gate starts when any one of them finishes.
 
 - A holder that was **killed** stops refreshing its lock and is taken over
   after 30 seconds. Nothing needs cleaning up.

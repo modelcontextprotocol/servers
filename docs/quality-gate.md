@@ -314,7 +314,8 @@ gate before pushing. Two gates at once compete for every core, so both slow
 down and any time-sensitive test is measured on a machine it was not written
 for. `local:gate` therefore runs under a **machine-wide lease**
 (`scripts/gate-lease.mjs`, ported from the MCP Inspector): one gate runs, and
-any other started meanwhile waits its turn.
+any other started meanwhile waits its turn. A machine with cores to spare can
+let more than one run at once ([below](#lease-slots)).
 
 What you see when another gate holds the lease:
 
@@ -342,3 +343,35 @@ gate-lease: pid 12345 in /path/to/other-worktree, running for 40s holds the gate
 
 The lease covers `local:gate` and `local:gate:draft` only. A bare
 `npm run validate` or `npm test` in another session does not take it.
+
+### Lease slots
+
+**`SERVERS_GATE_LEASE_SLOTS=N`** lets up to N gates hold the lease at once
+(#5757). Unset, it is 1, and everything above holds exactly as written.
+
+- **Each gate gets an even share of the cores.** Most stages use a core or
+  two (the builds, pyright and pytest run one at a time), but Vitest starts
+  one worker per core less one. With N slots the lease sets
+  `VITEST_MAX_WORKERS` for the gate it runs to the core count divided by N,
+  never below 1, so N gates together ask for about what one gate does alone.
+  The gate's first line says what it chose:
+  `gate-lease: N lease slots; this gate's Vitest runs use W workers`. A
+  `VITEST_MAX_WORKERS` you set yourself is kept. CI and a bare `npm test` are
+  untouched.
+- **Each slot is a lock of its own** (`local-gate.lock`, then
+  `local-gate-1.lock` and so on), with the same stale takeover after 30
+  seconds and the same holder record.
+- **The queue keeps its order.** Only the gate at the head of the queue asks
+  for a slot, as with one, and it takes the first free one. Gates therefore
+  start a poll (2 seconds) apart even when several slots are free, which keeps
+  two of them from taking over the same dead holder's slot at once. While
+  every slot is held, the waiting line names each holder:
+  `all N gate lease slots are held (…)`.
+- **Set it machine-wide or not at all.** Each gate reads the count from its
+  own environment, so a session that sees 1 while others see 3 waits only for
+  the first slot, and runs beside the other two. Export it from the shell
+  profile every session starts from.
+- **Pick N by measuring.** Time one gate alone, then N at once, over a few
+  runs each. A count that makes gates fail on time limits, or finish no
+  sooner in total, is too high. A value that is not a whole number of at
+  least 1 is reported and treated as 1.

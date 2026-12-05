@@ -30,6 +30,11 @@
 # installed there ahead of time (the README says how) are found and nothing is
 # fetched.
 #
+# What a child produces is read only up to a limit: its stdout and stderr are
+# collected into bounded buffers (the rest is drained and dropped, so the child
+# is never blocked on a full pipe), and Readability.js's article.json is read
+# up to ARTICLE_LIMIT_BYTES, over which the run counts as failed.
+#
 # Everything here is synchronous: the caller runs extraction in a worker
 # thread (`asyncio.to_thread`), so the server's event loop never waits on it.
 
@@ -44,6 +49,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from typing import IO, Any
 
 import readabilipy
 
@@ -56,6 +62,17 @@ VERSION_TIMEOUT_SECONDS = 10.0
 # How long cleanup after a timeout may wait: for `taskkill`, and for the
 # killed child to be reaped.
 KILL_TIMEOUT_SECONDS = 5.0
+# How much of a child's stdout, and of its stderr, is kept. It is only ever
+# logged (npm's progress, Node.js's error), so a megabyte is plenty.
+OUTPUT_LIMIT_BYTES = 1024 * 1024
+# The most of Readability.js's article.json that is read: several times the
+# server's 5 MiB read limit, which an ordinary page's article stays well
+# within. A larger one is treated as a failed run, and the pure-Python
+# extractor is used.
+ARTICLE_LIMIT_BYTES = 20 * 1024 * 1024
+# How long reading a child's output may continue after the child exits: a
+# process it started can keep the pipes open.
+DRAIN_TIMEOUT_SECONDS = 5.0
 # readabilipy's `package.json` declares `"engines": {"node": ">=14.0.0"}`.
 MIN_NODE_MAJOR = 14
 # What `ExtractArticle.js` requires; all three present means installed.
@@ -83,7 +100,7 @@ def _forward(output: str) -> None:
         sys.stderr.flush()
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
+def _kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill ``proc`` and everything it started (npm runs node, `npm.cmd` runs cmd)."""
     if sys.platform == "win32":
         try:
@@ -109,21 +126,50 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
     proc.kill()
 
 
+def _collect(stream: IO[bytes], into: bytearray, limit: int) -> None:
+    """Read ``stream`` to its end, keeping at most ``limit`` bytes of it."""
+    with stream:
+        # os.read returns whatever is available, rather than waiting for a
+        # full buffer as the file object's read does.
+        while chunk := os.read(stream.fileno(), 65536):
+            if len(into) < limit:
+                into += chunk[: limit - len(into)]
+
+
+def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
+    """Write ``data`` to a child's stdin in chunks, then close it. Stops early
+    when ``stop`` is set (the child timed out) or the child stops reading."""
+    try:
+        with stream:
+            view = memoryview(data)
+            while view and not stop.is_set():
+                written = os.write(stream.fileno(), view[:65536])
+                view = view[written:]
+    except OSError:
+        # The child exited, or was killed, before reading it all.
+        pass
+
+
 def _run(
-    argv: list[str], timeout: float, cwd: Path | None = None
+    argv: list[str],
+    timeout: float,
+    cwd: Path | None = None,
+    input: bytes | None = None,
+    output_limit: int | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``argv`` detached from the server's stdio, or None if it could not
-    start or did not finish within ``timeout`` seconds (it is killed then)."""
+    start or did not finish within ``timeout`` seconds (it is killed then).
+
+    Its stdin is ``input``, or the null device. Its stdout and stderr are
+    returned decoded as UTF-8; stderr is cut at OUTPUT_LIMIT_BYTES, and
+    stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES)."""
     try:
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             # POSIX only (ignored on Windows): its own process group, so a
             # timeout can kill the processes it starts as well.
             start_new_session=True,
@@ -131,20 +177,64 @@ def _run(
     except OSError as e:
         _log(f"could not start {argv[0]}: {e}")
         return None
+    out, err = bytearray(), bytearray()
+    limits = (
+        OUTPUT_LIMIT_BYTES if output_limit is None else output_limit,
+        OUTPUT_LIMIT_BYTES,
+    )
+    # Threads, so that feeding a large input cannot deadlock against a child
+    # blocked on writing its output.
+    readers = [
+        threading.Thread(target=_collect, args=(stream, buffer, limit), daemon=True)
+        for stream, buffer, limit in (
+            (proc.stdout, out, limits[0]),
+            (proc.stderr, err, limits[1]),
+        )
+        if stream is not None
+    ]
+    stop_feeding = threading.Event()
+    if input is not None and proc.stdin is not None:
+        readers.append(
+            threading.Thread(
+                target=_feed, args=(proc.stdin, input, stop_feeding), daemon=True
+            )
+        )
+    for reader in readers:
+        reader.start()
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        stop_feeding.set()
         _kill_tree(proc)
-        # Reap the child, but do not drain its pipes: a descendant that left
-        # its process group (or survived taskkill) can hold them open forever.
-        # The pipes close when `proc` is collected.
+        # Reap the child, but do not wait for the readers: a descendant that
+        # left its process group (or survived taskkill) can hold the pipes
+        # open forever. The daemon readers end when the pipes close.
         try:
             proc.wait(timeout=KILL_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             pass
         _log(f"{Path(argv[0]).name} did not finish within {timeout:g} s and was killed")
         return None
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    for reader in readers:
+        reader.join(DRAIN_TIMEOUT_SECONDS)
+    return subprocess.CompletedProcess(
+        argv,
+        proc.returncode,
+        bytes(out).decode("utf-8", errors="replace"),
+        bytes(err).decode("utf-8", errors="replace"),
+    )
+
+
+def read_file_capped(path: Path, limit: int) -> str | None:
+    """``path`` decoded as UTF-8, or None when it is missing or over ``limit`` bytes."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+    except FileNotFoundError:
+        return None
+    if len(data) > limit:
+        return None
+    return data.decode("utf-8", errors="replace")
 
 
 def _node_major(version: str) -> int | None:
@@ -231,9 +321,19 @@ def extract_article(html: str) -> str | None:
     if node is None:
         return None
     jsdir = javascript_dir()
-    with tempfile.TemporaryDirectory(
-        prefix="mcp-server-fetch-", ignore_cleanup_errors=True
-    ) as tmp:
+    try:
+        workdir = tempfile.TemporaryDirectory(
+            prefix="mcp-server-fetch-", ignore_cleanup_errors=True
+        )
+    except OSError as e:
+        # Readability.js reads and writes files; with no writable temporary
+        # directory, the pure-Python extractor (which needs none) is used.
+        _log(
+            f"no temporary directory for Readability.js ({e}); using the "
+            "pure-Python extractor for this page"
+        )
+        return None
+    with workdir as tmp:
         page = Path(tmp, "page.html")
         result = Path(tmp, "article.json")
         page.write_text(html, encoding="utf-8")
@@ -262,8 +362,15 @@ def extract_article(html: str) -> str | None:
                 "pure-Python extractor for this page"
             )
             return None
+        output = read_file_capped(result, ARTICLE_LIMIT_BYTES)
+        if output is None:
+            _log(
+                f"Readability.js wrote more than {ARTICLE_LIMIT_BYTES} bytes; using "
+                "the pure-Python extractor for this page"
+            )
+            return None
         try:
-            article = json.loads(result.read_text(encoding="utf-8"))
+            article = json.loads(output)
         except ValueError:
             _log(
                 "Readability.js wrote unreadable output; using the pure-Python extractor"

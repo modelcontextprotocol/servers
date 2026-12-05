@@ -247,17 +247,18 @@ describe("symlinks", () => {
     await fs.symlink(path.join(outside, "secret.txt"), link);
     const result = await read(link);
     expect(textOf(result)).toBe(
-      `Access denied - symlink target outside allowed directories: ${path.join(outside, "secret.txt")} not in ${dir}`,
+      `Access denied - path outside allowed directories: ${link} not in ${dir}`,
     );
   });
 
   it("refuses a new path under a symlinked directory that leaves (#4629)", async () => {
     await fs.symlink(outside, path.join(dir, "link"), "junction");
+    const requested = path.join(dir, "link", "a", "b");
     const result = await call(client, "create_directory", {
-      path: path.join(dir, "link", "a", "b"),
+      path: requested,
     });
     expect(textOf(result)).toBe(
-      `Access denied - symlink target outside allowed directories: ${outside} not in ${dir}`,
+      `Access denied - path outside allowed directories: ${requested} not in ${dir}`,
     );
     expect(await fs.readdir(outside)).toEqual(["secret.txt"]);
   });
@@ -265,37 +266,40 @@ describe("symlinks", () => {
   describe.skipIf(!caseInsensitive)(
     "spelled with other letter case on a case-insensitive file system",
     () => {
-      const refusal = () =>
-        `Access denied - symlink target outside allowed directories: ${outside} not in ${dir}`;
+      const refusal = (requested: string) =>
+        `Access denied - path outside allowed directories: ${requested} not in ${dir}`;
 
       it("refuses create_directory under a symlink that leaves", async () => {
         await fs.symlink(outside, path.join(dir, "link"), "junction");
+        const requested = path.join(dir, "LINK", "a");
         const result = await call(client, "create_directory", {
-          path: path.join(dir, "LINK", "a"),
+          path: requested,
         });
-        expect(textOf(result)).toBe(refusal());
+        expect(textOf(result)).toBe(refusal(requested));
         expect(await fs.readdir(outside)).toEqual(["secret.txt"]);
       });
 
       it("refuses write_file when only an ancestor of the symlink is respelled", async () => {
         await fs.mkdir(path.join(dir, "sub"));
         await fs.symlink(outside, path.join(dir, "sub", "ln2"), "junction");
+        const requested = path.join(dir, "SUB", "ln2", "nested.txt");
         const result = await call(client, "write_file", {
-          path: path.join(dir, "SUB", "ln2", "nested.txt"),
+          path: requested,
           content: "x",
         });
-        expect(textOf(result)).toBe(refusal());
+        expect(textOf(result)).toBe(refusal(requested));
         expect(await fs.readdir(outside)).toEqual(["secret.txt"]);
       });
 
       it("refuses a move_file destination under a symlink that leaves", async () => {
         await fs.symlink(outside, path.join(dir, "link"), "junction");
         await fs.writeFile(path.join(dir, "note.txt"), "note");
+        const destination = path.join(dir, "lInK", "moved.txt");
         const result = await call(client, "move_file", {
           source: path.join(dir, "note.txt"),
-          destination: path.join(dir, "lInK", "moved.txt"),
+          destination,
         });
-        expect(textOf(result)).toBe(refusal());
+        expect(textOf(result)).toBe(refusal(destination));
         expect(await fs.readdir(outside)).toEqual(["secret.txt"]);
         expect(await fs.readFile(path.join(dir, "note.txt"), "utf8")).toBe(
           "note",
@@ -315,10 +319,7 @@ describe("symlinks", () => {
       });
 
       it("refuses to write under a respelled dangling symlink, naming it as broken (#5191)", async () => {
-        await fs.symlink(
-          path.join(outside, "not-yet"),
-          path.join(dir, "dangling"),
-        );
+        await fs.symlink(path.join(dir, "not-yet"), path.join(dir, "dangling"));
         const result = await call(client, "write_file", {
           path: path.join(dir, "DANGLING", "f.txt"),
           content: "x",
@@ -326,7 +327,7 @@ describe("symlinks", () => {
         expect(textOf(result)).toBe(
           `Broken symlink: ${path.join(dir, "DANGLING")} points to a target that does not exist`,
         );
-        await expect(fs.stat(path.join(outside, "not-yet"))).rejects.toThrow();
+        await expect(fs.stat(path.join(dir, "not-yet"))).rejects.toThrow();
       });
     },
   );
@@ -335,7 +336,7 @@ describe("symlinks", () => {
   // than reporting its parent, which exists, as missing.
   it("refuses to write through a dangling symlink, naming it as broken (#5191)", async () => {
     const link = path.join(dir, "dangling");
-    await fs.symlink(path.join(outside, "not-yet"), link);
+    await fs.symlink(path.join(dir, "not-yet"), link);
     const result = await call(client, "write_file", {
       path: link,
       content: "x",
@@ -343,7 +344,7 @@ describe("symlinks", () => {
     expect(textOf(result)).toBe(
       `Broken symlink: ${link} points to a target that does not exist`,
     );
-    await expect(fs.stat(path.join(outside, "not-yet"))).rejects.toThrow();
+    await expect(fs.stat(path.join(dir, "not-yet"))).rejects.toThrow();
   });
 
   it("refuses to read a dangling symlink, naming it as broken (#5191)", async () => {
@@ -369,15 +370,12 @@ describe("symlinks", () => {
     await expect(fs.stat(path.join(dir, "gone"))).rejects.toThrow();
   });
 
-  it("reports a realpath failure other than ENOENT as is", async () => {
+  // A failure inside the allowed directories is reported as it is; the walk
+  // that rules out a symlink leaving them reports it from the file's listing.
+  it("reports a realpath failure other than ENOENT inside as is", async () => {
     await fs.writeFile(path.join(dir, "file.txt"), "");
     const result = await read(path.join(dir, "file.txt", "child"));
-    // Windows reports the failing syscall as scandir rather than realpath.
-    expect(textOf(result)).toMatch(
-      process.platform === "win32"
-        ? /^ENOTDIR: not a directory/
-        : /^ENOTDIR: not a directory, realpath/,
-    );
+    expect(textOf(result)).toMatch(/^ENOTDIR: not a directory/);
   });
 });
 

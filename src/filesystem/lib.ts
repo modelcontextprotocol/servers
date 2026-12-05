@@ -1,12 +1,20 @@
 import fs from "fs/promises";
-import type { Dirent } from "fs";
+import type { Dirent, Stats } from "fs";
 import path from "path";
 import { StringDecoder } from "string_decoder";
 import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
-import { normalizePathFormat, expandHome } from "./path-utils.js";
+import {
+  assertRepresentableRequestPath,
+  normalizePathFormat,
+  expandHome,
+} from "./path-utils.js";
 import { isPathWithinAllowedDirectories } from "./path-validation.js";
-import { assertWritable } from "./read-only-directories.js";
+import {
+  assertWritable,
+  NO_READ_ONLY_DIRECTORIES,
+  type ReadOnlyDirectories,
+} from "./read-only-directories.js";
 import {
   appendFileInDirectory,
   createDirectoryInPlace,
@@ -384,115 +392,372 @@ async function respellAllowedDirectoryCase(
   return absolutePath;
 }
 
-// Whether a directory entry of this name exists, without following it.
-async function entryExists(entryPath: string): Promise<boolean> {
+// Refusing a path whose resolution leaves the allowed directories.
+//
+// Every way resolution can end up outside the allowed directories is refused
+// with this one error, which names only the path the client asked for (as
+// resolved lexically) and the allowed directories. It never names a realpath,
+// a symlink's target, or an error the file system raised past the boundary:
+// whether something outside exists, is a file, or can be read is none of the
+// client's business, so every outside case answers the same.
+class OutsideAllowedDirectoriesError extends Error {
+  constructor(requestedPath: string, allowedDirectories: readonly string[]) {
+    super(
+      `Access denied - path outside allowed directories: ${requestedPath} not in ${allowedDirectories.join(", ")}`,
+    );
+    this.name = "OutsideAllowedDirectoriesError";
+  }
+}
+
+// How many symlinks one resolution follows before it reports a loop: more
+// than any supported OS follows (Linux 40, macOS 32, Windows 63), so a chain
+// the OS would resolve is never cut short.
+const MAX_SYMLINK_HOPS = 64;
+
+// The entry at a path, without following it; undefined when there is none.
+async function lstatEntry(entryPath: string): Promise<Stats | undefined> {
   try {
-    await fs.lstat(entryPath);
-    return true;
+    return await withFsTimeout(fs.lstat(entryPath), "lstat", entryPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
 }
 
+// The on-disk spelling of a name missing as requested, when the directory
+// holds exactly one canonically equivalent one (#1970); undefined when it
+// holds none. A directory that can be entered but not listed offers none.
+async function respellMissingEntry(
+  directory: string,
+  requestedPart: string,
+): Promise<string | undefined> {
+  const entries =
+    (await withFsTimeout(fs.readdir(directory), "readdir", directory).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "EACCES" || error.code === "EPERM") return [];
+        throw error;
+      },
+    )) ?? [];
+  const equivalentMatches = entries.filter(
+    (entry) => unicodeMatchKey(entry) === unicodeMatchKey(requestedPart),
+  );
+  if (equivalentMatches.length > 1) {
+    throw new Error(`Ambiguous Unicode path component: ${requestedPart}`);
+  }
+  return equivalentMatches[0];
+}
+
+// The real path of the allowed directory lexically holding `target`, and the
+// components of `target` below it; undefined when no allowed directory holds
+// it. An allowed directory can be a symlink (the advertised form of a Root or
+// a command-line directory), retargeted since it was allowed, so its realpath
+// is checked like every component below it (#5183).
+async function anchorInAllowedDirectory(
+  target: string,
+  allowedDirectories: readonly string[],
+  requestedPath: string,
+): Promise<{ realDirectory: string; parts: string[] } | undefined> {
+  const allowedDirectory = [...allowedDirectories]
+    .sort((left, right) => right.length - left.length)
+    .find((directory) =>
+      isPathWithinAllowedDirectories(normalizePathFormat(target), [directory]),
+    );
+  if (!allowedDirectory) return undefined;
+  const realDirectory = await realpathWithTimeout(allowedDirectory);
+  if (
+    !isPathWithinAllowedDirectories(
+      normalizePathFormat(realDirectory),
+      allowedDirectories,
+    )
+  ) {
+    throw new OutsideAllowedDirectoriesError(requestedPath, allowedDirectories);
+  }
+  return {
+    realDirectory,
+    parts: path
+      .relative(allowedDirectory, target)
+      .split(path.sep)
+      .filter(Boolean),
+  };
+}
+
+/**
+ * Resolve a path lexically inside the allowed directories to its real
+ * location, refusing it if that location is outside them.
+ *
+ * The path is walked one component at a time from the real path of its
+ * allowed directory, with lstat, and each symlink met is resolved here, by
+ * reading it, rather than by the OS. A target the walk can place inside the
+ * allowed directories is walked in turn; one it cannot is refused at once,
+ * before anything past it is looked at. So the answer, and the work done to
+ * reach it, never depend on what lies outside: an existing and a missing
+ * outside path are refused by the same calls. A directory is listed only to
+ * respell a name missing as requested (#1970), never to cross a symlink. The
+ * walk ends with one realpath of the deepest existing component, which gives
+ * the on-disk spelling (letter case included) that later checks compare
+ * against.
+ *
+ * Inside the allowed directories, a missing tail is appended to the real
+ * path, so create_directory can mkdir -p it; a symlink whose target is
+ * missing is named as broken (#5191); and a chain of symlinks too long to
+ * follow is reported as a loop.
+ */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
 ): Promise<string> {
-  const allowedDirectory = [...allowedDirectories]
-    .sort((left, right) => right.length - left.length)
-    .find((directory) =>
-      isPathWithinAllowedDirectories(normalizePathFormat(absolutePath), [
-        directory,
-      ]),
-    );
-
-  /* v8 ignore next -- validatePath calls this only after the same allow-list check passed, so a containing directory always exists */
-  if (!allowedDirectory) {
+  const anchor = await anchorInAllowedDirectory(
+    absolutePath,
+    allowedDirectories,
+    absolutePath,
+  );
+  /* v8 ignore next 3 -- validatePath calls this only after the same allow-list check passed, so a containing directory always exists */
+  if (!anchor) {
     return absolutePath;
   }
 
-  let currentPath = await realpathWithTimeout(allowedDirectory);
-  // An allowed directory can be a symlink (the advertised form of a Root or a
-  // command-line directory), retargeted since it was allowed, so its realpath
-  // is checked like every component below it (#5183).
-  if (
-    !isPathWithinAllowedDirectories(
-      normalizePathFormat(currentPath),
+  // Each pending component remembers the symlink in the request that led to
+  // it, if any (`via`), so a missing target is reported against that symlink,
+  // and the expansion of a symlink's target it belongs to, if any (`origin`).
+  type Origin = { readonly link: string };
+  type Pending = { name: string; via?: string; origin?: Origin };
+  let currentPath = anchor.realDirectory;
+  let pending: Pending[] = anchor.parts.map((name) => ({ name }));
+  let hops = 0;
+  // What currentPath is known to be: a directory, the entry the walk last
+  // stepped onto (a directory or not), or not known yet (a realpath's result).
+  let current: "directory" | Stats | "unknown" = "directory";
+  const notADirectory = (): never => {
+    throw Object.assign(
+      new Error(`ENOTDIR: not a directory, lstat '${absolutePath}'`),
+      { code: "ENOTDIR" },
+    );
+  };
+
+  const refuse = (): never => {
+    throw new OutsideAllowedDirectoriesError(absolutePath, allowedDirectories);
+  };
+  const isInside = (candidate: string): boolean =>
+    isPathWithinAllowedDirectories(
+      normalizePathFormat(candidate),
       allowedDirectories,
-    )
-  ) {
-    throw new Error(
-      `Access denied - symlink target outside allowed directories: ${currentPath} not in ${allowedDirectories.join(", ")}`,
     );
-  }
-  const relativeParts = path
-    .relative(allowedDirectory, absolutePath)
-    .split(path.sep)
-    .filter(Boolean);
-
-  for (let index = 0; index < relativeParts.length; index++) {
-    const requestedPart = relativeParts[index];
-    const entries =
-      (await withFsTimeout(fs.readdir(currentPath), "readdir", currentPath)) ??
-      [];
-    const exactMatch = entries.find((entry) => entry === requestedPart);
-    const equivalentMatches = exactMatch
-      ? [exactMatch]
-      : entries.filter(
-          (entry) => unicodeMatchKey(entry) === unicodeMatchKey(requestedPart),
-        );
-
-    if (equivalentMatches.length > 1) {
-      throw new Error(`Ambiguous Unicode path component: ${requestedPart}`);
-    }
-
-    // When no entry matches by spelling, the requested name still goes to the
-    // OS as it is: on a case-insensitive file system (macOS and Windows by
-    // default) it can name an existing entry spelled with other letter case,
-    // and that entry can be a symlink that leaves the allowed directories. So
-    // it is resolved and checked like a match, and only a name that does not
-    // exist at all (lstat, so a dangling symlink still counts as existing)
-    // starts the missing tail.
-    const candidate = path.join(
-      currentPath,
-      equivalentMatches[0] ?? requestedPart,
-    );
-    if (equivalentMatches.length === 0 && !(await entryExists(candidate))) {
-      // Nothing below this point exists yet, so there are no symlinks left to
-      // resolve. currentPath is already realpath'd and inside an allowed
-      // directory; append the missing tail so create_directory can mkdir -p it.
-      return path.join(currentPath, ...relativeParts.slice(index));
-    }
-
+  // A target a symlink spells outside can still be an allowed directory
+  // reached another way (through a symlink outside, or spelled in other
+  // letter case). Only its realpath, a fixed path the request does not
+  // choose, can tell, and anything but a real path inside is refused alike.
+  const realInside = async (fixedTarget: string): Promise<string> => {
+    let realTarget: string;
     try {
-      currentPath = await realpathWithTimeout(candidate);
-    } catch (error) {
-      // The entry exists (lstat found it just above) but realpath cannot
-      // follow it, so it is a symlink whose target is missing. Name it: a bare
-      // ENOENT reaches validatePath's catch, which would report its parent,
-      // a directory that plainly exists, as missing (#5191).
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      realTarget = await realpathWithTimeout(fixedTarget);
+    } catch {
+      return refuse();
+    }
+    return isInside(realTarget) ? realTarget : refuse();
+  };
+  // The same for a fixed target spelled as components from `start`, where
+  // each `.` or `..` must step from a directory, as the OS requires; a libc
+  // realpath can be more lenient (macOS steps `..` out of a file). The
+  // prefixes checked belong to the fixed target, never to the request, and
+  // one outside is refused rather than named.
+  // Components appended as spelled: `..` and `.` are left for the OS.
+  const spell = (start: string, parts: string[]): string =>
+    parts.length === 0
+      ? start
+      : start.replace(/[\\/]+$/, "") + path.sep + parts.join(path.sep);
+  const realInsideAsTheOS = async (
+    start: string,
+    stretch: string[],
+  ): Promise<string> => {
+    for (let index = 0; index < stretch.length; index++) {
+      if (stretch[index] !== "." && stretch[index] !== "..") continue;
+      const prefix = spell(start, stretch.slice(0, index));
+      let isDirectory: boolean;
+      let realPrefix: string;
+      try {
+        realPrefix = await realpathWithTimeout(prefix);
+        isDirectory = (
+          await withFsTimeout(fs.stat(realPrefix), "stat", realPrefix)
+        ).isDirectory();
+      } catch {
+        return refuse();
+      }
+      if (!isDirectory) {
+        return isInside(realPrefix) ? notADirectory() : refuse();
+      }
+    }
+    return realInside(spell(start, stretch));
+  };
+
+  // currentPath holds no symlink, so one realpath gives its on-disk spelling.
+  const finish = async (tail: string[]): Promise<string> => {
+    const realPath = await realpathWithTimeout(currentPath);
+    if (!isInside(realPath)) refuse();
+    return path.join(realPath, ...tail);
+  };
+
+  while (pending.length > 0) {
+    const [part, ...rest] = pending;
+    pending = rest;
+
+    // A component after one that is not a directory fails as the OS fails
+    // it, `..` and `.` included. After a realpath the kind is asked only
+    // where it matters, before `..` or `.`; a name below a file fails its own
+    // lstat.
+    if (current !== "directory") {
+      let isDirectory = true;
+      if (current !== "unknown") {
+        isDirectory = current.isDirectory();
+      } else if (part.name === "." || part.name === "..") {
+        isDirectory = (
+          await withFsTimeout(fs.stat(currentPath), "stat", currentPath)
+        ).isDirectory();
+      }
+      if (!isDirectory) notADirectory();
+      current = "directory";
+    }
+
+    // A symlink's target is walked component by component, as the OS does,
+    // so `..` steps up from where the components before it actually led
+    // (currentPath, which is real), never from where they are spelled.
+    if (part.name === ".") continue;
+    if (part.name === "..") {
+      /* v8 ignore next -- a requested path is resolved lexically before the walk, so only a symlink's target holds `..` */
+      if (!part.origin) refuse();
+      currentPath = path.dirname(currentPath);
+      if (!isInside(currentPath)) {
+        // The target climbed out: the rest of this symlink's own target is
+        // resolved by the OS, as the fixed string the symlink spells.
+        const ownRest: string[] = [];
+        while (pending.length > 0 && pending[0].origin === part.origin) {
+          ownRest.push(pending[0].name);
+          pending = pending.slice(1);
+        }
+        currentPath = await realInsideAsTheOS(currentPath, ownRest);
+        current = "unknown";
+      }
+      continue;
+    }
+
+    // The name as requested goes to the OS first. On a case-insensitive file
+    // system (macOS and Windows by default) it can name an existing entry
+    // spelled with other letter case, which is then walked like any other.
+    let name = part.name;
+    let stats = await lstatEntry(path.join(currentPath, name));
+    if (!stats) {
+      const respelled = await respellMissingEntry(currentPath, name);
+      if (respelled !== undefined) {
+        name = respelled;
+        stats = await lstatEntry(path.join(currentPath, name));
+      }
+    }
+    if (!stats) {
+      if (part.via !== undefined) {
+        // Named as the symlink it is, with the ENOENT as its cause: a bare
+        // ENOENT reaches validatePath's catch, which would report its parent,
+        // a directory that plainly exists, as missing (#5191).
         throw new Error(
-          `Broken symlink: ${candidate} points to a target that does not exist`,
-          { cause: error },
+          `Broken symlink: ${part.via} points to a target that does not exist`,
+          {
+            cause: Object.assign(new Error(`ENOENT: ${part.via}`), {
+              code: "ENOENT",
+            }),
+          },
         );
       }
-      throw error;
+      // Nothing below this point exists yet, so there are no symlinks left to
+      // resolve.
+      return finish([name, ...pending.map((next) => next.name)]);
     }
-    if (
-      !isPathWithinAllowedDirectories(
-        normalizePathFormat(currentPath),
-        allowedDirectories,
-      )
-    ) {
-      throw new Error(
-        `Access denied - symlink target outside allowed directories: ${currentPath} not in ${allowedDirectories.join(", ")}`,
+
+    const candidate = path.join(currentPath, name);
+    if (!stats.isSymbolicLink()) {
+      currentPath = candidate;
+      current = stats;
+      continue;
+    }
+
+    hops += 1;
+    if (hops > MAX_SYMLINK_HOPS) {
+      throw Object.assign(
+        new Error(
+          `ELOOP: too many symbolic links encountered, realpath '${absolutePath}'`,
+        ),
+        { code: "ELOOP" },
       );
     }
+    const via = part.via ?? candidate;
+    const origin: Origin = { link: candidate };
+    let rawTarget = await withFsTimeout(
+      fs.readlink(candidate),
+      "readlink",
+      candidate,
+    );
+    if (path.sep === "\\") {
+      if (/^[A-Za-z]:(?![\\/])/.test(rawTarget)) {
+        // Drive-relative (`C:foo`): the OS places it by that drive's own
+        // current directory, so only the OS can, as the fixed string it is.
+        currentPath = await realInside(rawTarget);
+        current = "unknown";
+        continue;
+      }
+      if (/^[\\/](?![\\/])/.test(rawTarget)) {
+        // Rooted on the current drive (`\foo`): the drive of the symlink's
+        // own directory, as the OS resolves it.
+        rawTarget =
+          path.parse(currentPath).root.replace(/[\\/]+$/, "") + rawTarget;
+      }
+    }
+    const root = path.parse(rawTarget).root;
+    const separators = path.sep === "\\" ? /[\\/]+/ : /\/+/;
+    const components = rawTarget
+      .slice(root.length)
+      .split(separators)
+      .filter(Boolean);
+    // A trailing separator (`f.txt/`) requires a directory there, as a
+    // final `.` does.
+    const trailing =
+      components.length > 0 &&
+      new RegExp(`(?:${separators.source})$`).test(rawTarget)
+        ? ["."]
+        : [];
+    const expand = (names: string[]): Pending[] =>
+      names.map((next) => ({ name: next, via, origin }));
+
+    if (!path.isAbsolute(rawTarget)) {
+      // Relative to the directory holding the symlink, which is currentPath.
+      pending = [...expand([...components, ...trailing]), ...pending];
+      continue;
+    }
+
+    // An absolute target is placed by the part of it before any `..`, which
+    // names a location as spelled; the rest is walked from there.
+    const firstUp = components.indexOf("..");
+    const spelledPart =
+      firstUp === -1 ? components : components.slice(0, firstUp);
+    const targetAnchor = await anchorInAllowedDirectory(
+      path.join(root, ...spelledPart),
+      allowedDirectories,
+      absolutePath,
+    );
+    if (targetAnchor) {
+      currentPath = targetAnchor.realDirectory;
+      current = "directory";
+      pending = [
+        ...expand([
+          ...targetAnchor.parts,
+          ...(firstUp === -1 ? [] : components.slice(firstUp)),
+          ...trailing,
+        ]),
+        ...pending,
+      ];
+      continue;
+    }
+    currentPath = await realInsideAsTheOS(root, [...components, ...trailing]);
+    current = "unknown";
   }
 
-  return currentPath;
+  return finish([]);
 }
 
 // The allow-list is passed in rather than read from module state, so each
@@ -514,17 +779,21 @@ export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
   access: "write" | "move",
-  readOnlyDirectories: readonly string[],
+  readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
   access: "read" | "write" | "move",
-  readOnlyDirectories: readonly string[] = [],
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
+  // A path that is not valid UTF-8 text may name a different entry from the
+  // one meant, as requested or once realpath has decoded it: refuse both.
+  assertRepresentableRequestPath(requestedPath);
   const resolved = await resolveAllowedPath(requestedPath, allowedDirectories);
+  assertRepresentableRequestPath(resolved);
   if (access !== "read") {
-    assertWritable(resolved, readOnlyDirectories, access);
+    await assertWritable(resolved, readOnlyDirectories, access);
   }
   return resolved;
 }
@@ -581,39 +850,25 @@ async function resolveAllowedPath(
     allowedDirectories,
   );
   if (!isAllowed) {
-    throw new Error(
-      allowedDirectories.length === 0
-        ? `Access denied - no allowed directories: the client exposes no valid roots (${absolute})`
-        : `Access denied - path outside allowed directories: ${absolute} not in ${allowedDirectories.join(", ")}`,
-    );
+    throw allowedDirectories.length === 0
+      ? new Error(
+          `Access denied - no allowed directories: the client exposes no valid roots (${absolute})`,
+        )
+      : new OutsideAllowedDirectoriesError(absolute, allowedDirectories);
   }
 
-  // Security: Handle symlinks by checking their real path to prevent symlink attacks
-  // This prevents attackers from creating symlinks that point outside allowed directories
+  // Security: the path is resolved by a walk that checks every symlink on it
+  // and refuses one that leaves, so a symlink inside an allowed directory
+  // cannot reach outside it (see resolveUnicodeEquivalentPath).
   try {
-    const realPath = await realpathWithTimeout(absolute);
-    const normalizedReal = normalizePathFormat(realPath);
-    if (!isPathWithinAllowedDirectories(normalizedReal, allowedDirectories)) {
-      throw new Error(
-        `Access denied - symlink target outside allowed directories: ${realPath} not in ${allowedDirectories.join(", ")}`,
-      );
-    }
-    return realPath;
+    return await resolveUnicodeEquivalentPath(absolute, allowedDirectories);
   } catch (error) {
-    // Security: For new files that don't exist yet, verify parent directory
-    // This ensures we can't create files in unauthorized locations
+    // The allowed directory itself is gone, so no parent of the path exists.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      try {
-        return await resolveUnicodeEquivalentPath(absolute, allowedDirectories);
-      } catch (resolutionError) {
-        if ((resolutionError as NodeJS.ErrnoException).code === "ENOENT") {
-          throw new Error(
-            `Parent directory does not exist: ${path.dirname(absolute)}`,
-            { cause: resolutionError },
-          );
-        }
-        throw resolutionError;
-      }
+      throw new Error(
+        `Parent directory does not exist: ${path.dirname(absolute)}`,
+        { cause: error },
+      );
     }
     throw error;
   }

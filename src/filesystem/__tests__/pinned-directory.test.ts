@@ -100,21 +100,17 @@ describe("isSameDirectory", () => {
 });
 
 describe("isChildDirectory", () => {
-  it("compares the parent exactly and the last component in NFC", () => {
-    expect(isChildDirectory("/p/cafe\u0301", "/p", "caf\u00e9", "darwin")).toBe(
-      true,
-    );
-    expect(isChildDirectory("/q/caf\u00e9", "/p", "caf\u00e9", "darwin")).toBe(
+  it("compares the parent exactly and not the last component", () => {
+    expect(isChildDirectory("/p/cafe\u0301", "/p", "darwin")).toBe(true);
+    expect(isChildDirectory("/q/caf\u00e9", "/p", "darwin")).toBe(false);
+    expect(isChildDirectory("/caf\u00e9/x", "/cafe\u0301", "linux")).toBe(
       false,
     );
-    expect(isChildDirectory("/caf\u00e9/x", "/cafe\u0301", "x", "linux")).toBe(
-      false,
-    );
-    expect(isChildDirectory("/p/y", "/p", "x", "linux")).toBe(false);
+    expect(isChildDirectory("/p/y", "/p", "linux")).toBe(true);
   });
 
   it("reads the platform from the process by default", () => {
-    expect(isChildDirectory("/p/x", "/p", "x")).toBe(true);
+    expect(isChildDirectory("/p/x", "/p")).toBe(true);
   });
 });
 
@@ -1257,6 +1253,65 @@ describe("createDirectoryInPlace", () => {
     vi.spyOn(process, "chdir").mockImplementation((directory) => {
       if (directory === "a") throw errno("EACCES");
       realChdir(directory);
+    });
+    expect(() => createDirectoryInPlace(path.join(dir, "a"))).toThrow("EACCES");
+  });
+
+  it.skipIf(!symlinks)(
+    "refuses a link swapped in for the new directory",
+    () => {
+      const realMkdir = fs.mkdirSync.bind(fs);
+      vi.spyOn(fs, "mkdirSync").mockImplementationOnce(((name: fs.PathLike) => {
+        realMkdir(name);
+        fs.rmdirSync(name);
+        fs.symlinkSync(outside, name);
+      }) as typeof fs.mkdirSync);
+      expect(() => createDirectoryInPlace(path.join(dir, "a", "b"))).toThrow(
+        "Access denied - a directory on the path changed",
+      );
+      expect(fs.readdirSync(outside)).toEqual([]);
+    },
+  );
+
+  it.skipIf(!symlinks)(
+    "refuses a step down swapped for a link between its lstat and its chdir",
+    () => {
+      const realLstat = fs.lstatSync.bind(fs);
+      vi.spyOn(fs, "lstatSync").mockImplementationOnce(((
+        name: fs.PathLike,
+        options?: fs.StatSyncOptions,
+      ) => {
+        const found = realLstat(name, options);
+        fs.renameSync(String(name), "elsewhere");
+        fs.symlinkSync(outside, String(name));
+        return found;
+      }) as typeof fs.lstatSync);
+      expect(() => createDirectoryInPlace(path.join(dir, "a", "b"))).toThrow(
+        "Access denied - a directory on the path changed",
+      );
+      expect(fs.readdirSync(outside)).toEqual([]);
+    },
+  );
+
+  it("refuses a step down whose new directory is gone", () => {
+    vi.spyOn(fs, "mkdirSync").mockImplementationOnce(() => undefined);
+    expect(() => createDirectoryInPlace(path.join(dir, "a"))).toThrow(
+      "Access denied - a directory on the path changed",
+    );
+  });
+
+  it("refuses a file put in place of the new directory", () => {
+    vi.spyOn(fs, "mkdirSync").mockImplementationOnce(((name: fs.PathLike) => {
+      fs.writeFileSync(name, "");
+    }) as typeof fs.mkdirSync);
+    expect(() => createDirectoryInPlace(path.join(dir, "a"))).toThrow(
+      "Access denied - a directory on the path changed",
+    );
+  });
+
+  it("reports an lstat failure other than a missing entry as is", () => {
+    vi.spyOn(fs, "lstatSync").mockImplementationOnce(() => {
+      throw errno("EACCES");
     });
     expect(() => createDirectoryInPlace(path.join(dir, "a"))).toThrow("EACCES");
   });

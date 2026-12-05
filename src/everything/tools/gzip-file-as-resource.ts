@@ -498,7 +498,11 @@ async function fetchSafely(
 
     // Read the fetched data from the response body
     const reader = response.body.getReader();
-    const chunks = [];
+    // Each chunk is copied into one buffer as it arrives, rather than kept
+    // until the end, so what is held tracks the bytes received and not the
+    // number of chunks they came in. The buffer doubles as it fills, never
+    // past maxBytes.
+    let buffer = new Uint8Array(0);
     let totalSize = 0;
 
     // Read chunks until done
@@ -521,21 +525,24 @@ async function fetchSafely(
           throw new Error(`Response from ${url} exceeds ${maxBytes} bytes`);
         }
 
-        chunks.push(value);
+        if (totalSize > buffer.length) {
+          const grown = new Uint8Array(
+            Math.min(maxBytes, Math.max(totalSize, buffer.length * 2)),
+          );
+          grown.set(buffer.subarray(0, totalSize - value.length));
+          buffer = grown;
+        }
+        buffer.set(value, totalSize - value.length);
       }
     } finally {
       reader.releaseLock();
     }
 
-    // Combine chunks into a single buffer
-    const buffer = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const chunk of chunks) {
-      buffer.set(chunk, offset);
-      offset += chunk.length;
-    }
-
-    return buffer.buffer;
+    // `buffer` is always a fresh Uint8Array(n), so its ArrayBuffer is exactly
+    // n bytes: when it is full, hand it over as it is rather than copy it.
+    return totalSize === buffer.length
+      ? buffer.buffer
+      : buffer.buffer.slice(0, totalSize);
   } finally {
     clearTimeout(timeout);
   }

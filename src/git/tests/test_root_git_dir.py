@@ -45,11 +45,12 @@ async def show(root: Path, repo_path: Path, revision: str) -> dict[str, Any]:
 
 
 def refused(result: dict[str, Any], used: Path) -> bool:
+    """The refusal of a git directory outside, which never names `used`."""
     text = result["content"][0]["text"]
     return (
         result["isError"] is True
-        and f"uses '{used}'" in text
-        and "which is outside the allowed repository" in text
+        and "uses a git directory outside the allowed repository" in text
+        and str(used) not in text
         and OUTSIDE_TEXT not in text
     )
 
@@ -303,4 +304,55 @@ def test_a_root_named_like_an_environment_variable_is_recorded_as_itself(
             assert opened.odb.info(opened.head.commit.binsha).type == b"commit"
             assert opened.head.commit.hexsha == main.head.commit.hexsha
     finally:
+        main.close()
+
+
+def track_an_include(repo: git.Repo, root: Path) -> None:
+    """Make the configuration include `inc.cfg`, a file the root tracks."""
+    (root / "inc.cfg").write_text("[x]\n\ty = 1\n")
+    repo.git.add("inc.cfg")
+    repo.git.commit("-m", "inc")
+    repo.git.config("include.path", str((root / "inc.cfg").resolve()))
+
+
+async def test_a_root_whose_configuration_is_refused_logs_the_refusal(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path / "root"
+    repo = make_repo(root)
+    track_an_include(repo, root)
+    git_server._ROOT_GIT_DIRS.pop(root, None)
+    try:
+        with caplog.at_level("WARNING", logger="mcp_server_git.server"):
+            create_server(root)
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("configuration includes" in m for m in messages), messages
+        assert not any("is not a linked worktree's" in m for m in messages)
+        assert root not in git_server._ROOT_GIT_DIRS
+    finally:
+        repo.close()
+
+
+async def test_a_linked_worktree_root_is_served_once_its_configuration_is_fixed(
+    tmp_path: Path,
+) -> None:
+    # Its git directory lies outside it, so each call needs it recorded; a
+    # refusal when the server starts records nothing that outlives the fix.
+    main = make_repo(tmp_path / "main")
+    worktree = tmp_path / "linked"
+    main.git.worktree("add", str(worktree))
+    linked = git.Repo(worktree)
+    track_an_include(linked, worktree)
+    git_server._ROOT_GIT_DIRS.pop(worktree, None)
+    try:
+        async with connect(worktree) as session:
+            arguments = {"repo_path": str(worktree), "revision": "HEAD:test.txt"}
+            before = wire(await session.call_tool("git_show", arguments))
+            assert before["isError"] is True, before
+            assert "configuration includes" in before["content"][0]["text"]
+            linked.git.config("--unset", "include.path")
+            after = wire(await session.call_tool("git_show", arguments))
+            assert after["isError"] is False, after
+    finally:
+        linked.close()
         main.close()

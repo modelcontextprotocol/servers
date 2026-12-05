@@ -193,7 +193,9 @@ of these is disallowed, so
 `//private`, `/x/../private`, `/x%5C..%5Cprivate` or `/x/..;/private` cannot get past `Disallow: /private`.
 Matching stays case-sensitive, as RFC 9309 specifies. If the robots.txt request fails to connect, or is answered
 with 401, 403 or a server error (5xx), the tool refuses the fetch rather than reading the response as rules (RFC 9309
-treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. This can be disabled by adding the
+treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. A byte order mark at the start of
+a robots.txt is skipped. A robots.txt whose groups would make the parser store more than 500,000 user agent and rule
+pairs is not parsed, and the fetch is refused as for an unreachable one. This can be disabled by adding the
 argument `--ignore-robots-txt` to the `args` list in the configuration.
 
 ### Customization - Private addresses
@@ -290,7 +292,8 @@ The timeout can be set at three levels, the most specific winning:
 The server-wide value also applies to the `fetch` prompt, and is the default the tool advertises for `timeout_ms`.
 Every level takes a whole number of milliseconds from 100 to 600000 (10 minutes); the server refuses to start with a
 value outside that range, and the tool refuses such a `timeout_ms`. This is the HTTP request timeout only: the
-robots.txt check before an autonomous fetch keeps its own 5-second timeout, and HTML extraction is not covered.
+robots.txt check before an autonomous fetch keeps its own 5-second timeout, and HTML extraction has limits of its own
+(see [Customization - HTML extraction](#customization---html-extraction)).
 
 ### Customization - Proxy
 
@@ -310,6 +313,19 @@ targets. The subprocess runs off the server's event loop, so other requests are 
 30 second timeout: a Node.js that hangs is killed, together with anything it started, and that page is extracted with
 the pure-Python extractor instead. If Readability.js fails in any other way, the same fallback is used. Every reason
 for a fallback is written to stderr (the server's log), never to stdout, which carries the protocol.
+
+The rest of the work (the pure-Python extractor, the conversion to Markdown and the page title) runs in a separate
+Python process under a 30 second time limit. If it takes longer, that process is stopped and the tool returns
+`<error>Page failed to be simplified from HTML</error>` for the page; it returns the same when the process fails. On
+Linux that process is also limited to 2 GiB of address space. The Markdown is capped at 10 MiB (twice the HTML the
+server reads); longer Markdown is cut there and ends with a note saying so. Table cells' `colspan` values are limited
+before conversion, so that a table's Markdown stays proportional to its HTML: across a page, cells may span at most as
+many extra columns as the page has cells, or 1000 if that is more. Readability.js's result is read up to 20 MiB; a
+larger one counts as a failure, and that page is extracted with the pure-Python extractor.
+
+The page is passed to that process over a pipe, so the pure-Python extractor writes no files and works on a read-only
+filesystem. Readability.js reads and writes its input and output in a temporary directory; when none can be created,
+the page is extracted with the pure-Python extractor.
 
 **Readability.js's dependencies are installed with npm on first use, which reaches the npm registry.** readabilipy
 ships only the `package.json` for its JavaScript (`@mozilla/readability`, `jsdom`, `minimist`). The first time the

@@ -28,14 +28,18 @@ import { fileURLToPath } from "node:url";
 import {
   DIR_ENV,
   SKIP_ENV,
+  SLOTS_ENV,
   STALE_MS,
+  VITEST_WORKERS_ENV,
   countAhead,
   describeHolder,
   describeQueue,
   describeWait,
   exitCodeFor,
   formatDuration,
+  gateEnv,
   isSkipped,
+  isSlotHeld,
   isTicketLive,
   joinQueue,
   leaseDir,
@@ -43,12 +47,14 @@ import {
   leaseTarget,
   lockPathOf,
   main,
+  parseSlots,
   queueDirOf,
   readHolder,
   refreshTicket,
   runUnderLease,
   spawnSpec,
   ticketName,
+  workerShare,
 } from "./gate-lease.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./gate-lease.mjs", import.meta.url));
@@ -79,7 +85,11 @@ function collectLog() {
   return { lines, log: (line) => lines.push(line) };
 }
 
-/** Run `node -e <source>` under the lease with quiet stdio and fast knobs. */
+/**
+ * Run `node -e <source>` under the lease with quiet stdio and fast knobs. One
+ * slot unless a test says otherwise: the gate runs these tests, so a slot
+ * count or worker cap exported for the gate itself must not reach them.
+ */
 function runNode(source, opts = {}) {
   return runUnderLease({
     command: process.execPath,
@@ -87,6 +97,7 @@ function runNode(source, opts = {}) {
     stdio: "ignore",
     pollMs: 25,
     progressMs: 60_000,
+    env: slotEnv(1),
     ...opts,
   });
 }
@@ -417,7 +428,7 @@ test("a waiter reports progress while it waits", async () => {
 test(`${SKIP_ENV}=1 runs without touching the lease`, async () => {
   const dir = freshDir();
   const { lines, log } = collectLog();
-  const env = { ...process.env, [SKIP_ENV]: "1" };
+  const env = slotEnv(1, { [SKIP_ENV]: "1" });
   assert.equal(await runNode("", { dir, log, env }), 0);
   assert.match(lines.join("\n"), new RegExp(`${SKIP_ENV} is set`));
   assert.ok(!existsSync(lockPathOf(dir)));
@@ -643,6 +654,247 @@ test("a queue that cannot be joined still takes the lease, out of turn", async (
   );
 });
 
+// --- Lease slots and the Vitest worker share (#5757) ---
+
+/**
+ * `process.env` with the slot count set and every lease variable the gate
+ * itself may have been run with removed (a skip, a lease directory, a worker
+ * cap), unless `extra` sets it: the gate runs these tests, and an inherited
+ * `SERVERS_SKIP_GATE_LEASE=1` or slot count would change what they test.
+ */
+function slotEnv(slots, extra = {}) {
+  const env = { ...process.env };
+  for (const name of [SKIP_ENV, DIR_ENV, SLOTS_ENV, VITEST_WORKERS_ENV]) {
+    delete env[name];
+  }
+  return { ...env, [SLOTS_ENV]: String(slots), ...extra };
+}
+
+/** Plant a live holder's lock (fresh, so not stale) and its record in `slot`. */
+function plantHolder(dir, slot, { pid, cwd }) {
+  mkdirSync(lockPathOf(dir, slot), { recursive: true });
+  writeFileSync(
+    leaseTarget(dir, slot),
+    JSON.stringify({ pid, cwd, startedAt: 1_000 }),
+  );
+}
+
+test("parseSlots: unset means one; only a whole number of at least 1 counts", () => {
+  for (const [value, expected] of [
+    [undefined, 1],
+    ["", 1],
+    ["1", 1],
+    ["3", 3],
+    ["12", 12],
+    ["0", null],
+    ["-2", null],
+    ["2.5", null],
+    ["two", null],
+    [" 2", null],
+  ]) {
+    assert.equal(parseSlots(value), expected, String(value));
+  }
+});
+
+test("workerShare/gateEnv: N slots share the cores; one slot or a set cap changes nothing", () => {
+  assert.equal(workerShare(3, 18), 6);
+  assert.equal(workerShare(4, 18), 4);
+  assert.equal(workerShare(3, 2), 1, "never fewer than one worker");
+  const base = { PATH: "/bin" };
+  assert.deepEqual(gateEnv(base, 1, 18), { env: base, workers: null });
+  assert.deepEqual(gateEnv(base, 3, 18), {
+    env: { PATH: "/bin", [VITEST_WORKERS_ENV]: "6" },
+    workers: 6,
+  });
+  assert.equal(base[VITEST_WORKERS_ENV], undefined, "the input is not mutated");
+  const preset = { [VITEST_WORKERS_ENV]: "2" };
+  assert.deepEqual(gateEnv(preset, 3, 18), { env: preset, workers: null });
+  assert.equal(
+    gateEnv({ [VITEST_WORKERS_ENV]: "" }, 3, 18).workers,
+    6,
+    "an empty cap is no cap",
+  );
+});
+
+test("leaseTarget/lockPathOf: slot 0 keeps the single lease's name; others are distinct", () => {
+  assert.equal(leaseTarget("/d", 0), leaseTarget("/d"));
+  assert.equal(leaseTarget("/d"), join("/d", "local-gate"));
+  assert.equal(leaseTarget("/d", 2), join("/d", "local-gate-2"));
+  assert.equal(lockPathOf("/d", 2), `${leaseTarget("/d", 2)}.lock`);
+});
+
+test("isSlotHeld: a fresh lock is held; a missing or stale one is free", () => {
+  const dir = freshDir();
+  assert.equal(isSlotHeld(dir, 0), false);
+  mkdirSync(lockPathOf(dir, 0));
+  mkdirSync(lockPathOf(dir, 2));
+  const dead = new Date(Date.now() - STALE_MS - 1_000);
+  utimesSync(lockPathOf(dir, 2), dead, dead);
+  assert.equal(isSlotHeld(dir, 0), true);
+  assert.equal(isSlotHeld(dir, 1), false);
+  assert.equal(
+    isSlotHeld(dir, 2),
+    false,
+    "a stale lock is taken over, so free",
+  );
+});
+
+test("with 2 slots, two runs overlap and a third waits for one of them", async () => {
+  const dir = freshDir();
+  const marks = join(dir, "marks.log");
+  const env = slotEnv(2);
+  const body = (label, ms) =>
+    `const fs=require("fs");const f=${JSON.stringify(marks)};` +
+    `fs.appendFileSync(f,"${label} start "+Date.now()+"\\n");` +
+    `setTimeout(()=>fs.appendFileSync(f,"${label} end "+Date.now()+"\\n"),${ms})`;
+  const { lines, log } = collectLog();
+  const a = runNode(body("a", 600), { dir, log, env });
+  await waitFor(() => existsSync(leaseTarget(dir, 0)));
+  const b = runNode(body("b", 600), { dir, log, env });
+  await waitFor(() => existsSync(leaseTarget(dir, 1)));
+  const c = runNode(body("c", 0), { dir, log, env });
+  assert.deepEqual(await Promise.all([a, b, c]), [0, 0, 0]);
+
+  const at = Object.fromEntries(
+    readFileSync(marks, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split(" "))
+      .map(([label, phase, t]) => [`${label} ${phase}`, Number(t)]),
+  );
+  assert.ok(at["b start"] < at["a end"], "b ran beside a, not after it");
+  assert.ok(
+    at["c start"] >= Math.min(at["a end"], at["b end"]),
+    "c waited for a slot to free",
+  );
+  const waiting = lines.find((l) => l.includes("waiting for its turn"));
+  assert.match(waiting, /all 2 gate lease slots are held \(pid \d+ in .+; pid/);
+  for (const slot of [0, 1]) {
+    assert.ok(!existsSync(lockPathOf(dir, slot)), `slot ${slot} released`);
+    assert.ok(!existsSync(leaseTarget(dir, slot)), `slot ${slot} record gone`);
+  }
+});
+
+test("a stale slot is taken over while another slot is held", async () => {
+  const dir = freshDir();
+  plantHolder(dir, 0, { pid: 424242, cwd: "/live" });
+  mkdirSync(lockPathOf(dir, 1));
+  const dead = new Date(Date.now() - STALE_MS - 1_000);
+  utimesSync(lockPathOf(dir, 1), dead, dead);
+  const { lines, log } = collectLog();
+  assert.equal(await runNode("", { dir, log, env: slotEnv(2) }), 0);
+  assert.doesNotMatch(lines.join("\n"), /waiting for its turn/);
+  assert.ok(
+    existsSync(lockPathOf(dir, 0)),
+    "the live holder's lock is untouched",
+  );
+  assert.ok(
+    !existsSync(lockPathOf(dir, 1)),
+    "the taken-over slot was released",
+  );
+});
+
+test("two waiters never take over the same stale slot together; they end up in different slots", async () => {
+  // `proper-lockfile`'s stale takeover is stat, then remove, then mkdir. Two
+  // waiters asking at once can both find slot 0 stale, and the second's
+  // remove then deletes the lock the first just made, so both run in slot 0
+  // and slot 1 stays free for a third. Only the head of the queue may ask.
+  for (let round = 0; round < 5; round += 1) {
+    const dir = freshDir();
+    mkdirSync(lockPathOf(dir, 0));
+    const dead = new Date(Date.now() - STALE_MS - 1_000);
+    utimesSync(lockPathOf(dir, 0), dead, dead);
+    const env = slotEnv(2);
+    const hold = "setTimeout(() => {}, 800)";
+    // The window made certain: each stale check's `stat` is taken at once,
+    // but its answer is held until a second waiter has asked too (or 300 ms
+    // have passed, for a waiter that asks alone). Then the first answer goes
+    // out, and the second 50 ms later, after the first waiter has removed
+    // the stale lock and made its own: the order in which the second
+    // waiter's remove deletes a live lock.
+    const pending = [];
+    const flush = () =>
+      pending.splice(0).forEach((answer, i) => setTimeout(answer, i * 50));
+    const lateStat = {
+      ...nodeFs,
+      stat: (p, cb) =>
+        nodeFs.stat(p, (err, st) => {
+          pending.push(() => cb(err, st));
+          if (pending.length >= 2) flush();
+          else setTimeout(flush, 300);
+        }),
+    };
+    const opts = { dir, log: () => {}, env, fs: lateStat };
+    const runs = [runNode(hold, opts), runNode(hold, opts)];
+    await waitFor(
+      () => existsSync(leaseTarget(dir, 0)) && existsSync(leaseTarget(dir, 1)),
+      3_000,
+    );
+    assert.deepEqual(await Promise.all(runs), [0, 0]);
+  }
+});
+
+test("with a slot free, a waiter behind a live ticket still waits its turn", async () => {
+  const dir = freshDir();
+  plantHolder(dir, 0, { pid: 424242, cwd: "/live" });
+  plantTicket(dir, { queuedAt: 1, pid: process.pid });
+  await assert.rejects(
+    runNode("", { dir, log: () => {}, env: slotEnv(2), maxWaitMs: 0 }),
+    /a lease slot is free, but 1 gate queued ahead of this one goes first/,
+  );
+  assert.ok(
+    !existsSync(lockPathOf(dir, 1)),
+    "it never asked for the free slot",
+  );
+});
+
+test("describeWait: with every slot held, it names each holder", () => {
+  const dir = freshDir();
+  plantHolder(dir, 0, { pid: 1, cwd: "/a" });
+  plantHolder(dir, 1, { pid: 2, cwd: "/b" });
+  assert.equal(
+    describeWait(dir, 1, { slots: 2, now: 96_000, withLockPath: true }),
+    `all 2 gate lease slots are held (pid 1 in /a, running for 1m35s (${lockPathOf(dir, 0)}); pid 2 in /b, running for 1m35s (${lockPathOf(dir, 1)})), with 1 more gate queued ahead of this one`,
+  );
+});
+
+test("the gate's Vitest share reaches the child, and is said once", async () => {
+  const dir = freshDir();
+  const out = join(dir, "workers");
+  const probe = `require("fs").writeFileSync(${JSON.stringify(out)}, String(process.env.${VITEST_WORKERS_ENV}))`;
+  const { lines, log } = collectLog();
+  assert.equal(
+    await runNode(probe, { dir, log, env: slotEnv(3), cpus: 18 }),
+    0,
+  );
+  assert.equal(readFileSync(out, "utf8"), "6");
+  assert.equal(
+    lines.filter((l) => l.includes(`${VITEST_WORKERS_ENV}`)).length,
+    1,
+  );
+  // A cap the developer set wins, and one slot sets none at all.
+  await runNode(probe, {
+    dir,
+    log: () => {},
+    env: slotEnv(3, { [VITEST_WORKERS_ENV]: "2" }),
+    cpus: 18,
+  });
+  assert.equal(readFileSync(out, "utf8"), "2");
+  await runNode(probe, { dir, log: () => {}, env: slotEnv(1), cpus: 18 });
+  assert.equal(readFileSync(out, "utf8"), "undefined");
+});
+
+test(`an invalid ${SLOTS_ENV} is reported and treated as one slot`, async () => {
+  const dir = freshDir();
+  const { lines, log } = collectLog();
+  assert.equal(await runNode("", { dir, log, env: slotEnv("two") }), 0);
+  assert.match(
+    lines.join("\n"),
+    new RegExp(`${SLOTS_ENV}=two is not a whole number of at least 1; using 1`),
+  );
+  assert.doesNotMatch(lines.join("\n"), new RegExp(VITEST_WORKERS_ENV));
+});
+
 test("main: no command is a usage error", async () => {
   const { error } = console;
   const lines = [];
@@ -686,7 +938,7 @@ for (const [signal, code] of [
         process.execPath,
         [SCRIPT, process.execPath, "-e", idle],
         {
-          env: { ...process.env, [DIR_ENV]: dir },
+          env: slotEnv(1, { [DIR_ENV]: dir }),
           stdio: ["ignore", "ignore", "pipe"],
         },
       );

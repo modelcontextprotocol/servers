@@ -11,15 +11,26 @@ directory (#5599, the follow-up to GHSA-9vjp-x34c-xg6v). Every tree-writing
 command goes through `_rewrite_tree`, which runs the check again before any
 other git command, and stops the call when the repository no longer passes.
 
-The tests drive the real server through a client and assert that a directory
-outside the allowed repository is left exactly as it was. They link
-`.git/config` to a tracked file, so they skip on Windows, where creating a
-symbolic link needs a privilege; the tests of `_rewrite_tree` itself run
-everywhere.
+A `.git/config` linked to a tracked file is now refused when the call opens
+the repository (`_refuse_config_git_writes`, before the confinement check's
+own refusal of a link that leads out of a git directory), so the tests that
+link it stop before
+any git command runs, and assert that a directory outside the allowed
+repository is left exactly as it was. They skip on Windows, where creating a
+symbolic link needs a privilege.
+
+The re-check after the write stays the last line of defence, so one test per
+tree-writing tool reaches it: the check passes when the call opens the
+repository and fails when `_rewrite_tree` runs it again
+(`fails_after_the_write`), standing in for a write that moves the
+repository. Each asserts the call stopped there and ran nothing after, which
+fails when a tool does not pass `--repository` on to `_rewrite_tree`.
 """
 
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -35,13 +46,44 @@ needs_symlinks = pytest.mark.skipif(
     sys.platform == "win32", reason="creating a symbolic link needs a privilege"
 )
 
+REFUSED = (
+    "Error executing tool {tool}: The repository at '{root}' keeps its "
+    "configuration in a file that is a link, has another name, or is tracked "
+    "in its working tree, where a Git command could rewrite it while it runs; "
+    "such a repository is not opened."
+)
+
+
+INJECTED = "the repository no longer passes (injected by the test)"
+
 STOPPED = (
     "Error executing tool {tool}: Stopped: after git {command} changed the "
     "working tree, the repository no longer passes the --repository check. The "
     "working tree was left as git {command} wrote it (a merge may still be in "
-    "progress), and no further git command was run: Repository path '{root}' "
-    "uses '{outside}', which is outside the allowed repository '{root}'"
+    "progress), and no further git command was run: " + INJECTED
 )
+
+
+@contextmanager
+def fails_after_the_write() -> Iterator[None]:
+    """`validate_opened_repo` passes at open and fails inside `_rewrite_tree`."""
+    real = server.validate_opened_repo
+
+    def check(repo: git.Repo, repo_path: Path, allowed: Path | None) -> None:
+        frame = sys._getframe(1)
+        while frame is not None:
+            if frame.f_code is server._rewrite_tree.__code__:
+                raise ValueError(INJECTED)
+            frame = frame.f_back
+        real(repo, repo_path, allowed)
+
+    with mock.patch.object(server, "validate_opened_repo", check):
+        yield
+
+
+def stopped(tool: str, command: str) -> dict[str, object]:
+    text = STOPPED.format(tool=tool, command=command)
+    return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
 def outside_dir(tmp_path: Path) -> Path:
@@ -74,7 +116,7 @@ def track_config(repo: git.Repo) -> None:
 def link_config(repo: git.Repo) -> None:
     """Make `.git/config` a link to the tracked `repo.cfg`.
 
-    The link stays inside the repository, so the check at open allows it.
+    The check at open refuses it (`_refuse_config_git_writes`).
     """
     config = Path(repo.git_dir) / "config"
     config.unlink()
@@ -100,12 +142,8 @@ async def call(repo: git.Repo, tool: str, **arguments: object) -> dict[str, obje
     return wire(result)
 
 
-def stopped(
-    repo: git.Repo, outside: Path, tool: str, command: str
-) -> dict[str, object]:
-    text = STOPPED.format(
-        tool=tool, command=command, root=root_of(repo), outside=outside.resolve()
-    )
+def refused(repo: git.Repo, tool: str) -> dict[str, object]:
+    text = REFUSED.format(tool=tool, root=root_of(repo))
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
@@ -129,12 +167,12 @@ async def test_a_conflicting_merge_that_moves_the_worktree_is_not_aborted_outsid
         repo, "git_merge", source_branch="feature", fast_forward_only=False
     )
 
-    # Without the second check, `git merge --abort` ran with the working tree
-    # at `outside`: it overwrote m.txt there and wrote repo.cfg beside it.
+    # Without a check, `git merge --abort` ran with the working tree at
+    # `outside`: it overwrote m.txt there and wrote repo.cfg beside it.
     assert contents(outside) == before
-    assert result == stopped(repo, outside, "git_merge", "merge")
-    # Neither `git diff` nor `git merge --abort` ran: the merge is as git left it.
-    assert (Path(repo.git_dir) / "MERGE_HEAD").exists()
+    assert result == refused(repo, "git_merge")
+    # No merge was started.
+    assert not (Path(repo.git_dir) / "MERGE_HEAD").exists()
     repo.close()
 
 
@@ -153,7 +191,7 @@ async def test_a_fast_forward_that_moves_the_worktree_is_reported(
     result = await call(repo, "git_merge", source_branch="feature")
 
     assert contents(outside) == before
-    assert result == stopped(repo, outside, "git_merge", "merge")
+    assert result == refused(repo, "git_merge")
     repo.close()
 
 
@@ -170,7 +208,7 @@ async def test_a_checkout_that_moves_the_worktree_is_reported(tmp_path: Path) ->
     result = await call(repo, "git_checkout", branch_name="feature")
 
     assert contents(outside) == before
-    assert result == stopped(repo, outside, "git_checkout", "checkout")
+    assert result == refused(repo, "git_checkout")
     repo.close()
 
 
@@ -199,7 +237,80 @@ async def test_an_autostash_that_moves_the_worktree_is_reported(tmp_path: Path) 
     result = await call(repo, "git_commit", message="merge feature")
 
     assert contents(outside) == before
-    assert result == stopped(repo, outside, "git_commit", "stash")
+    assert result == refused(repo, "git_commit")
+    # Nothing ran: the autostash was not applied or cleared.
+    assert autostash.exists()
+    repo.close()
+
+
+def feature_changes_m(repo: git.Repo) -> None:
+    """Branch `feature` changes m.txt (committed on `main` first)."""
+    root = root_of(repo)
+    (root / "m.txt").write_text("base\n")
+    repo.index.add(["m.txt"])
+    repo.index.commit("base")
+    repo.git.checkout("-b", "feature")
+    (root / "m.txt").write_text("theirs\n")
+    repo.index.add(["m.txt"])
+    repo.index.commit("theirs")
+    repo.git.checkout("main")
+
+
+@pytest.mark.anyio
+async def test_a_checkout_stops_when_the_check_fails_after_it(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    feature_changes_m(repo)
+    with fails_after_the_write():
+        result = await call(repo, "git_checkout", branch_name="feature")
+    assert result == stopped("git_checkout", "checkout")
+    repo.close()
+
+
+@pytest.mark.anyio
+async def test_a_fast_forward_stops_when_the_check_fails_after_it(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    feature_changes_m(repo)
+    with fails_after_the_write():
+        result = await call(repo, "git_merge", source_branch="feature")
+    assert result == stopped("git_merge", "merge")
+    repo.close()
+
+
+@pytest.mark.anyio
+async def test_a_conflicting_merge_is_not_aborted_when_the_check_fails_after_it(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    feature_changes_m(repo)
+    (root_of(repo) / "m.txt").write_text("ours\n")
+    repo.index.add(["m.txt"])
+    repo.index.commit("ours")
+    with fails_after_the_write():
+        result = await call(
+            repo, "git_merge", source_branch="feature", fast_forward_only=False
+        )
+    assert result == stopped("git_merge", "merge")
+    # `git merge --abort` did not run: the merge is as git left it.
+    assert (Path(repo.git_dir) / "MERGE_HEAD").exists()
+    repo.close()
+
+
+@pytest.mark.anyio
+async def test_an_autostash_stops_when_the_check_fails_after_it(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    root = root_of(repo)
+    feature_changes_m(repo)
+    (root / "test.txt").write_text("stashed\n")
+    repo.git.merge("--autostash", "--no-ff", "--no-commit", "feature")
+    autostash = Path(repo.git_dir) / "MERGE_AUTOSTASH"
+    assert autostash.exists()
+    with fails_after_the_write():
+        result = await call(repo, "git_commit", message="merge feature")
+    assert result == stopped("git_commit", "stash")
     # Nothing ran after `git stash apply`: the autostash was not cleared.
     assert autostash.exists()
     repo.close()

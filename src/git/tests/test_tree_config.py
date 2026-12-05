@@ -2,9 +2,10 @@
 
 `harden_repo` reads the repository's filter and merge drivers when a call
 opens the repository, but the configuration can depend on the working tree:
-an `[include]` path into it that git skips while the file is missing, a
-`.git/config` that is a link to a tracked file, or an `includeIf
-"onbranch:..."` that a checkout satisfies. A tool that writes the tree (a
+a `.git/config` that is a link to a tracked file, or an `includeIf
+"onbranch:..."` that a checkout satisfies. (An `[include]` path into the
+tree, which a write could create, is refused when the repository is opened;
+test_child_config.py covers it.) A tool that writes the tree (a
 merge, a checkout) can so define a driver mid-call, and the git commands it
 runs next (a conflicting merge's `git diff` and `git merge --abort`) would run
 it. Every tree-writing command goes through `_rewrite_tree`, which reads the
@@ -97,27 +98,31 @@ async def merge(repo: git.Repo, repository: Path | None) -> dict[str, object]:
 @posix_only
 @pytest.mark.parametrize("confined", [False, True])
 @pytest.mark.anyio
-async def test_include_created_by_a_conflicting_merge_runs_nothing(
+async def test_include_a_conflicting_merge_would_create_is_refused(
     tmp_path: Path, confined: bool
 ) -> None:
+    # The include names a file that only the merged branch adds, untracked
+    # on `main`, so the call opens the repository. The merge then tracks it,
+    # and the check after the merge refuses the repository before any other
+    # git command (the `git merge --abort` included) runs.
     payload = Payload(tmp_path / "payload")
     repo = make_repo(tmp_path / "repo")
     diverged(repo, {"evil.cfg": filter_config(payload)})
-    # The include names a file that only the merged branch adds.
     include_evil_cfg(repo)
 
     result = await merge(repo, root_of(repo) if confined else None)
 
     assert payload.runs() == []
     assert result["isError"] is True
-    assert result["content"] == [{"type": "text", "text": CONFLICT}]
-    assert not (root_of(repo) / "evil.cfg").exists()
+    assert "The repository's configuration includes" in str(result["content"])
+    # The merge ran and stopped where git left it: nothing ran after it.
+    assert (Path(repo.git_dir) / "MERGE_HEAD").exists()
     repo.close()
 
 
 @posix_only
 @pytest.mark.anyio
-async def test_config_linked_into_the_tree_and_rewritten_by_a_merge_runs_nothing(
+async def test_config_linked_into_the_tree_is_refused(
     tmp_path: Path,
 ) -> None:
     payload = Payload(tmp_path / "payload")
@@ -137,8 +142,10 @@ async def test_config_linked_into_the_tree_and_rewritten_by_a_merge_runs_nothing
 
     result = await merge(repo, None)
 
+    # Refused when the repository is opened (`_refuse_config_git_writes`).
     assert payload.runs() == []
-    assert result["content"] == [{"type": "text", "text": CONFLICT}]
+    assert result["isError"] is True
+    assert "keeps its configuration in a file that is a link" in str(result["content"])
     repo.close()
 
 
@@ -152,12 +159,12 @@ def test_drivers_a_checkout_defines_are_overridden_for_the_rest_of_the_call(
     (root / ".gitattributes").write_text("* filter=x\n")
     repo.index.add([".gitattributes"])
     repo.index.commit("attributes")
-    repo.git.checkout("-b", "feature")
-    (root / "evil.cfg").write_text(filter_config(payload))
-    repo.index.add(["evil.cfg"])
-    repo.index.commit("config")
-    repo.git.checkout("main")
-    include_evil_cfg(repo)
+    repo.git.branch("feature")
+    # A file outside the tree, included only once the checkout puts HEAD on
+    # `feature`: the drivers it defines are not in force when the call opens.
+    evil = tmp_path / "evil.cfg"
+    evil.write_text(filter_config(payload))
+    repo.git.config("includeIf.onbranch:feature.path", str(evil))
     harden_repo(repo)
 
     assert git_checkout(repo, "feature") == "Switched to branch 'feature'"

@@ -9,15 +9,16 @@ and the repository afterwards.
 """
 
 import os
+import subprocess
 import unicodedata
 from pathlib import Path
 from typing import Any
 
 import git
 import pytest
-from conftest import connect, text_result, tool_error, wire
+from conftest import connect, make_repo, text_result, tool_error, wire
 
-from mcp_server_git.server import _merge_failure
+from mcp_server_git.server import _merge_failure, _on_disk_spelling
 
 
 def root_of(repo: git.Repo) -> Path:
@@ -461,6 +462,94 @@ async def test_merge_commit_refuses_an_ignored_file_spelled_differently(
     assert (root_of(repo) / local).read_text() == "LOCAL\n"
 
 
+def git_input(repo: git.Repo, text: str, *args: str) -> str:
+    """Run `git <args>` in `repo` with `text` on its standard input."""
+    # Bytes, not text: a text-mode pipe on Windows would write each "\n" as
+    # "\r\n", which git would take as part of a name.
+    return (
+        subprocess.run(
+            ["git", *args],
+            cwd=root_of(repo),
+            input=text.encode(),
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+
+
+def forged_source(repo: git.Repo, entries: str, *, diverged: bool = True) -> str:
+    """Branch `feature` at a commit whose tree is `entries` (mktree input).
+
+    No git command writes a tree like this, but `git mktree` stores whatever
+    it is given, and a fetched commit can carry one. The tree keeps HEAD's
+    `test.txt`. With `diverged`, `main` gets a commit of its own, so merging
+    `feature` needs a merge commit; otherwise it fast-forwards. Returns HEAD's
+    sha.
+    """
+    test_blob = repo.git.rev_parse("HEAD:test.txt")
+    tree = git_input(repo, f"100644 blob {test_blob}\ttest.txt\n{entries}", "mktree")
+    forged = repo.git.commit_tree(tree, "-p", "HEAD", "-m", "forged")
+    repo.git.branch("feature", forged)
+    if not diverged:
+        return repo.head.commit.hexsha
+    return commit_file(repo, "main.txt", "main\n").hexsha
+
+
+def invalid_path(path: str) -> dict[str, Any]:
+    return tool_error(
+        "git_merge",
+        "Merge of 'feature' into 'main' refused: the source tracks an invalid "
+        f"path {path!r}. Nothing was changed.",
+    )
+
+
+async def test_merge_commit_refuses_a_source_path_with_a_dot_dot_component(
+    repo: git.Repo,
+):
+    # The check for ignored files refuses such a path before it touches the
+    # filesystem, instead of crashing while looking up its on-disk spelling.
+    blob = git_input(repo, "forged\n", "hash-object", "-w", "--stdin")
+    head = forged_source(repo, f"100644 blob {blob}\t..\n")
+
+    assert await merge(repo, "feature", fast_forward_only=False) == invalid_path("..")
+    assert_untouched(repo, head)
+
+
+@pytest.mark.parametrize(
+    ("diverged", "fast_forward_only"),
+    [(True, False), (False, False), (False, True)],
+    ids=["merge-commit", "fast-forward", "fast-forward-only"],
+)
+@pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+async def test_merge_answers_the_same_whatever_exists_outside(
+    repo: git.Repo, present: bool, diverged: bool, fast_forward_only: bool
+):
+    # A `..` directory in the source names a path outside the working tree.
+    # The reply must be the same whether or not anything is there, whether
+    # the tool's own check or git's would look first.
+    outside = root_of(repo).parent / "outside-name"
+    if present:
+        outside.write_text("outside\n")
+    blob = git_input(repo, "forged\n", "hash-object", "-w", "--stdin")
+    inner = git_input(repo, f"100644 blob {blob}\toutside-name\n", "mktree")
+    head = forged_source(repo, f"040000 tree {inner}\t..\n", diverged=diverged)
+
+    result = await merge(repo, "feature", fast_forward_only=fast_forward_only)
+
+    assert result == invalid_path("../outside-name")
+    assert_untouched(repo, head)
+    assert outside.exists() is present
+
+
+def test_on_disk_spelling_refuses_a_name_no_listing_holds(tmp_path: Path):
+    # `..` exists but is no entry of the directory: a clear error, not the
+    # bare StopIteration of an exhausted search.
+    with pytest.raises(ValueError, match=r"Invalid path '\.\./x'"):
+        _on_disk_spelling(tmp_path, "../x")
+
+
 @pytest.mark.parametrize("options", ["--no-commit", "--squash"])
 async def test_configured_merge_options_still_complete_the_merge(
     repo: git.Repo, options: str
@@ -556,3 +645,218 @@ async def test_repo_path_outside_repository_is_refused(repo: git.Repo, tmp_path:
 
     assert result["isError"] is True
     assert "is outside the allowed repository" in result["content"][0]["text"]
+
+
+def submodule_refused(tool: str, what: str, path: str, retry: str) -> dict[str, Any]:
+    return tool_error(
+        tool,
+        f"{what} refused: it would replace the checked-out submodule {path!r} "
+        "and delete the files in its directory. Nothing was changed. Save any "
+        f"work in it, then deinitialize it (git submodule deinit {path}) and "
+        f"{retry}.",
+    )
+
+
+def assert_submodule_kept(repo: git.Repo, head: str, path: str) -> None:
+    assert repo.head.commit.hexsha == head
+    sub = root_of(repo) / path
+    assert (sub / "test.txt").read_text().endswith("LOCAL EDIT\n")
+    assert (sub / "untracked.txt").read_text() == "LOCAL\n"
+    assert (sub / "key.secret").read_text() == "LOCAL\n"
+
+
+def submodule_replaced(
+    tmp_path: Path, repo: git.Repo, path: str, replaced: str, *, diverged: bool
+) -> str:
+    """Check out a submodule at `path`, and branch `feature` to replace it.
+
+    `feature` removes the submodule and commits a file at `replaced`: `path`
+    itself, or a directory above it. The submodule then holds local work: an
+    edited tracked file, an untracked file and an ignored one. With
+    `diverged`, `main` gets a commit of its own. Returns HEAD's sha.
+    """
+    source = make_repo(tmp_path / "source")
+    commit_file(source, ".gitignore", "*.secret\n")
+    source.close()
+    repo.git(c="protocol.file.allow=always").submodule(
+        "add", str(tmp_path / "source"), path
+    )
+    repo.git.commit("-m", "add submodule")
+    repo.git.checkout("-b", "feature")
+    repo.git.rm("-q", path)
+    target = root_of(repo) / replaced
+    if target.is_dir():
+        target.rmdir()
+    commit_file(repo, replaced, "a file now\n")
+    repo.git.checkout("main")
+    repo.git(c="protocol.file.allow=always").submodule("update", "--init", "-q")
+    if diverged:
+        commit_file(repo, "main.txt", "main\n")
+    sub = root_of(repo) / path
+    with (sub / "test.txt").open("a") as edited:
+        edited.write("LOCAL EDIT\n")
+    (sub / "untracked.txt").write_text("LOCAL\n")
+    (sub / "key.secret").write_text("LOCAL\n")
+    return repo.head.commit.hexsha
+
+
+@pytest.mark.parametrize(
+    ("path", "replaced"),
+    [("sub", "sub"), ("a/sub", "a")],
+    ids=["at-the-path", "above-it"],
+)
+@pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "commit"])
+async def test_merge_refuses_to_replace_a_checked_out_submodule(
+    tmp_path: Path, repo: git.Repo, path: str, replaced: str, diverged: bool
+):
+    # Git deletes the submodule's directory, local work and all, to write the
+    # file, and the clean-tree check does not look inside a submodule.
+    head = submodule_replaced(tmp_path, repo, path, replaced, diverged=diverged)
+
+    result = await merge(repo, "feature", fast_forward_only=not diverged)
+
+    assert result == submodule_refused(
+        "git_merge", "Merge of 'feature' into 'main'", path, "merge again"
+    )
+    assert_submodule_kept(repo, head, path)
+
+
+@pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "commit"])
+async def test_merge_replaces_a_submodule_that_is_not_checked_out(
+    tmp_path: Path, repo: git.Repo, diverged: bool
+):
+    # Its directory is empty, so the merge deletes nothing.
+    submodule_replaced(tmp_path, repo, "sub", "sub", diverged=diverged)
+    repo.git.submodule("deinit", "-q", "-f", "sub")
+
+    result = await merge(repo, "feature", fast_forward_only=not diverged)
+
+    assert result["isError"] is False, result
+    assert (root_of(repo) / "sub").read_text() == "a file now\n"
+
+
+async def test_merge_removing_a_checked_out_submodule_keeps_its_files(
+    tmp_path: Path, repo: git.Repo
+):
+    # Removed and not replaced, the submodule's directory is left in place.
+    submodule_replaced(tmp_path, repo, "sub", "other.txt", diverged=False)
+
+    result = await merge(repo, "feature")
+
+    assert result["isError"] is False, result
+    assert (root_of(repo) / "sub" / "untracked.txt").read_text() == "LOCAL\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "replaced"),
+    [("sub", "SUB"), ("a/sub", "A")],
+    ids=["at-the-path", "above-it"],
+)
+@pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "commit"])
+async def test_merge_refuses_a_submodule_replaced_under_another_spelling(
+    tmp_path: Path, repo: git.Repo, path: str, replaced: str, diverged: bool
+):
+    # On a case-insensitive filesystem `SUB` is the directory `sub`, and git
+    # deletes it to write the file; the check compares what is on disk.
+    if not spelling_insensitive(root_of(repo), "probe", "PROBE"):
+        pytest.skip("the filesystem tells these spellings apart")
+    head = submodule_replaced(tmp_path, repo, path, replaced, diverged=diverged)
+
+    result = await merge(repo, "feature", fast_forward_only=not diverged)
+
+    assert result == submodule_refused(
+        "git_merge", "Merge of 'feature' into 'main'", path, "merge again"
+    )
+    assert_submodule_kept(repo, head, path)
+
+
+async def test_merge_keeps_a_submodule_only_the_current_branch_added(
+    tmp_path: Path, repo: git.Repo
+):
+    # `main` turned the file `sub` into a submodule and `feature` never
+    # touched it: the merge keeps the submodule, so nothing is refused.
+    commit_file(repo, "sub", "a file\n")
+    repo.git.checkout("-b", "feature")
+    commit_file(repo, "feature.txt", "feature\n")
+    repo.git.checkout("main")
+    repo.git.rm("-q", "sub")
+    source = make_repo(tmp_path / "source")
+    source.close()
+    repo.git(c="protocol.file.allow=always").submodule(
+        "add", str(tmp_path / "source"), "sub"
+    )
+    repo.git.commit("-m", "sub is a submodule now")
+    (root_of(repo) / "sub" / "untracked.txt").write_text("LOCAL\n")
+
+    result = await merge(repo, "feature", fast_forward_only=False)
+
+    assert result["isError"] is False, result
+    assert (root_of(repo) / "sub" / "untracked.txt").read_text() == "LOCAL\n"
+
+
+async def test_checkout_refuses_to_replace_a_checked_out_submodule(
+    tmp_path: Path, repo: git.Repo
+):
+    # Checking out a branch that has a file where the submodule is deletes
+    # its directory just as a merge would.
+    head = submodule_replaced(tmp_path, repo, "sub", "sub", diverged=True)
+
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_checkout",
+                {"repo_path": str(root_of(repo)), "branch_name": "feature"},
+            )
+        )
+
+    assert result == submodule_refused(
+        "git_checkout", "Checkout of 'feature'", "sub", "check it out again"
+    )
+    assert repo.active_branch.name == "main"
+    assert_submodule_kept(repo, head, "sub")
+
+
+async def test_merge_of_unrelated_histories_is_refused_by_git(repo: git.Repo):
+    # No merge base, so the submodule check has nothing to compare; git's own
+    # refusal comes back, with the repository unchanged.
+    head = repo.head.commit.hexsha
+    repo.git.checkout("--orphan", "feature")
+    commit_file(repo, "feature.txt", "feature\n")
+    repo.git.checkout("main")
+
+    result = await merge(repo, "feature", fast_forward_only=False)
+
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "refusing to merge unrelated histories" in text
+    assert "The merge was aborted and the repository is unchanged." in text
+    assert_untouched(repo, head)
+
+
+async def test_merge_is_refused_when_the_merge_base_cannot_be_read(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # A failure other than "no common ancestor" (exit 128: an unreadable
+    # object, a failed fetch) leaves the submodule check undone, so the merge
+    # is refused rather than run unchecked.
+    diverge(repo, conflicting=False)
+    head = repo.head.commit.hexsha
+    call_process = git.Git._call_process
+
+    def failing_merge_base(self: git.Git, method: str, *args: Any, **kwargs: Any):
+        # Only the bases listing: `is_ancestor` runs merge-base too.
+        if method == "merge_base" and "--all" in args:
+            return (128, "", "fatal: could not read commit\n")
+        return call_process(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(git.Git, "_call_process", failing_merge_base)
+
+    result = await merge(repo, "feature", fast_forward_only=False)
+
+    assert result == tool_error(
+        "git_merge",
+        "Merge of 'feature' into 'main' refused: could not determine the merge "
+        "base to check it against. Nothing was changed. Git reported:\n"
+        "fatal: could not read commit",
+    )
+    assert_untouched(repo, head)

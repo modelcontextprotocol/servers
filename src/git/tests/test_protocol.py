@@ -1421,13 +1421,28 @@ async def test_restricted_server_rejects_symlink_escape(tmp_path: Path, repo: gi
         other.close()
 
 
-def uses_outside(result: dict[str, Any], used: Path, allowed: Path) -> bool:
-    """The result is the error for a repository git opened outside `allowed`."""
+def uses_outside(
+    result: dict[str, Any], used: Path, allowed: Path, kind: str = "git directory"
+) -> bool:
+    """The error for a repository git opened outside `allowed`.
+
+    It names the kind of directory, never `used`, where git resolved it.
+    """
     text = result["content"][0]["text"]
     return (
         result["isError"] is True
-        and f"uses '{used}'" in text
-        and f"which is outside the allowed repository '{allowed}'" in text
+        and f"uses a {kind} outside the allowed repository '{allowed}'" in text
+        and str(used) not in text
+        and str(used.resolve()) not in text
+    )
+
+
+def refuses_entry(result: dict[str, Any], entry: Path) -> bool:
+    """The result is the refusal of `entry`, a link in a git directory."""
+    text = result["content"][0]["text"]
+    return (
+        result["isError"] is True
+        and f"has '{entry}' in its git directory, which leads outside it" in text
     )
 
 
@@ -1497,7 +1512,7 @@ async def test_restricted_server_rejects_worktree_config_pointing_outside(
         config.set_value("core", "worktree", str(elsewhere))
     nested.close()
     result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert uses_outside(result, elsewhere, root)
+    assert uses_outside(result, elsewhere, root, "working tree")
 
 
 async def test_restricted_server_serves_a_linked_worktree(tmp_path: Path):
@@ -1526,7 +1541,9 @@ async def test_restricted_server_rejects_alternate_object_stores(
     nested = make_repo(root / "nested")
     alternates = Path(nested.git_dir) / "objects" / "info" / name
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text(f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n")
+    alternates.write_text(
+        f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n", newline="\n"
+    )
     nested.close()
     try:
         shown = await call(
@@ -1546,7 +1563,7 @@ async def test_restricted_server_accepts_empty_alternates(repo: git.Repo):
     root = root_of(repo)
     alternates = Path(repo.git_dir) / "objects" / "info" / "alternates"
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text("# no alternates\n\n")
+    alternates.write_text("# no alternates\n\n", newline="\n")
     result = await call(root, "git_status", {"repo_path": str(root)})
     assert result["isError"] is False
 
@@ -1584,9 +1601,10 @@ async def test_restricted_server_rejects_git_dir_symlink_pointing_outside(
             result = await call(
                 root, tool, {"repo_path": str(root / "nested"), **arguments}
             )
-            assert uses_outside(
-                result, (Path(other.git_dir) / entry).resolve(), root
-            ), (tool, result)
+            assert refuses_entry(result, nested_git.resolve() / entry), (
+                tool,
+                result,
+            )
         assert (Path(other.git_dir) / "index").read_bytes() == index_before
     finally:
         other.close()
@@ -1595,15 +1613,15 @@ async def test_restricted_server_rejects_git_dir_symlink_pointing_outside(
 async def test_restricted_server_follows_an_allowed_git_dir_symlink(
     tmp_path: Path, repo: git.Repo
 ):
-    # A link that stays inside the allowed repository is followed by git, so
-    # what it leads to is checked too: here `.git/objects` names an object
-    # store in the working tree holding a link outside.
+    # A link that stays inside the git directory is followed by git, so what
+    # it leads to is checked too: here `.git/objects` names an object store
+    # elsewhere in the git directory, holding a link outside.
     root = root_of(repo)
     other = make_repo(tmp_path / "other")
     nested = make_repo(root / "nested")
-    nested_git = Path(nested.git_dir)
+    nested_git = Path(nested.git_dir).resolve()
     nested.close()
-    store = root / "store"
+    store = nested_git / "store"
     shutil.copytree(nested_git / "objects", store, symlinks=True)
     rmtree(nested_git / "objects")
     (nested_git / "objects").symlink_to(store, target_is_directory=True)
@@ -1613,21 +1631,35 @@ async def test_restricted_server_follows_an_allowed_git_dir_symlink(
     (store / "loop").symlink_to(store, target_is_directory=True)
     try:
         result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-        assert uses_outside(result, escape.resolve(), root), result
+        assert refuses_entry(result, store / "elsewhere"), result
     finally:
         other.close()
 
 
 async def test_restricted_server_accepts_git_dir_symlinks_that_stay_inside(
-    tmp_path: Path, repo: git.Repo
+    repo: git.Repo,
 ):
-    # A link within the git directory, or to elsewhere in the allowed
-    # repository, leads nowhere new; nor does a hooks directory linked to a
-    # shared one outside, since no hook runs.
+    # A link within the git directory leads nowhere new.
     root = root_of(repo)
     git_dir = Path(repo.git_dir)
     (git_dir / "head-link").symlink_to(git_dir / "HEAD")
-    (git_dir / "readme-link").symlink_to(root / "test.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert result["isError"] is False
+
+
+async def test_restricted_server_rejects_git_dir_symlinks_into_the_working_tree(
+    tmp_path: Path, repo: git.Repo
+):
+    # A link into the working tree, or a hooks directory linked anywhere
+    # outside the git directory, is refused: git writes through either, and a
+    # checkout can replace what a working-tree path holds before it does.
+    root = root_of(repo)
+    git_dir = Path(repo.git_dir).resolve()
+    readme = git_dir / "readme-link"
+    readme.symlink_to(root / "test.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert refuses_entry(result, readme), result
+    readme.unlink()
     shared_hooks = tmp_path / "shared-hooks"
     shared_hooks.mkdir()
     hooks = git_dir / "hooks"
@@ -1635,7 +1667,7 @@ async def test_restricted_server_accepts_git_dir_symlinks_that_stay_inside(
         rmtree(hooks)
     hooks.symlink_to(shared_hooks, target_is_directory=True)
     result = await call(root, "git_status", {"repo_path": str(root)})
-    assert result["isError"] is False
+    assert refuses_entry(result, hooks), result
 
 
 async def test_restricted_server_rejects_nested_gitdir_naming_main_of_worktree(
