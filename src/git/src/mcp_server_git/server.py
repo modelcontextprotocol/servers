@@ -1576,17 +1576,9 @@ def validate_opened_repo(
             raise outside("git directory")
 
     if bare != "true" and any(
-        p.resolve().is_relative_to(allowed)
-        and not any(
-            part.lower() == ".git" for part in p.resolve().relative_to(allowed).parts
-        )
-        for p in git_dirs + common_dirs
+        _in_working_tree_path(p.resolve(), allowed) for p in git_dirs + common_dirs
     ):
-        raise ValueError(
-            f"Repository path '{repo_path}' uses a git directory that is not under "
-            "a .git directory, where a checkout can write into it: not allowed "
-            "with --repository"
-        )
+        raise _not_under_dot_git(repo_path)
 
     admitted = {p.resolve() for p in git_dirs + common_dirs}
     for directory in admitted:
@@ -1596,6 +1588,112 @@ def validate_opened_repo(
 
     if bare != "true":
         _check_index_entries(repo, repo_path, Path(working_trees[0]))
+        _check_submodule_git_dirs(repo, repo_path, allowed, outside)
+
+
+def _in_working_tree_path(directory: Path, allowed: Path) -> bool:
+    """Whether `directory`, resolved, is inside `allowed` but under no `.git`."""
+    return directory.is_relative_to(allowed) and not any(
+        part.lower() == ".git" for part in directory.relative_to(allowed).parts
+    )
+
+
+def _not_under_dot_git(repo_path: Path) -> ValueError:
+    return ValueError(
+        f"Repository path '{repo_path}' uses a git directory that is not under "
+        "a .git directory, where a checkout can write into it: not allowed "
+        "with --repository"
+    )
+
+
+def _check_submodule_git_dirs(
+    repo: git.Repo,
+    repo_path: Path,
+    allowed: Path,
+    outside: Callable[[str], ValueError],
+) -> None:
+    """Hold each checked-out submodule's git directories to the allowed repository.
+
+    Git uses a checked-out submodule's git directory as well as the opened
+    repository's own, so it is held to the same boundary. A submodule whose
+    `.git` is a directory in the working tree, or a file naming a git
+    directory elsewhere, lies outside the directories `validate_opened_repo`
+    has walked.
+
+    A submodule is found at each gitlink in the index, then inside it at each
+    of its own, the way git descends, and opened as the nested git opens it,
+    with `GIT_DIR=.git` in its directory. Its git directory and common
+    directory must lie inside the allowed repository, or under `modules/` in
+    the opened repository's own git directory, where git absorbs a
+    submodule's (a submodule root's and a linked worktree's git directory lie
+    outside the root), and one inside the allowed repository must lie under
+    a `.git` component of its path too. Only once both pass do
+    `_check_git_dir_contents` and `_check_shared_files` hold what they
+    contain to the same rules as the opened repository's own, with the
+    submodule's own git directories admitted. Its working tree must be its
+    own directory, where git checks it out and where an absorbed one's
+    `core.worktree` points, since git descends into the submodules its
+    working tree holds. A submodule git cannot open, or with no working
+    tree, is not descended into: the nested git cannot look inside it either.
+    """
+    absorbed = Path(repo.git_dir).resolve() / "modules"
+    # Called only for a repository with a working tree, which `working_dir` is.
+    pending = [(Path(repo.working_dir), repo.git)]
+    seen: set[Path] = set()
+    while pending:
+        top, top_git = pending.pop()
+        try:
+            # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
+            listing = top_git.ls_files("-z", "--stage")
+        except git.GitCommandError:
+            continue  # an index git cannot read, nor can the nested git
+        for entry in listing.split("\0"):
+            info, _, path = entry.partition("\t")
+            if not info.startswith("160000 "):
+                continue
+            submodule = top / path
+            if not (submodule / ".git").exists():
+                continue  # not checked out: git does not look inside
+            resolved = submodule.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            sub_git = git.Git(submodule)
+            sub_git.update_environment(**repo.git.environment(), GIT_DIR=".git")
+            try:
+                used = sub_git.rev_parse(
+                    "--path-format=absolute", "--git-dir", "--git-common-dir"
+                ).splitlines()
+            except git.GitCommandError:
+                continue  # not a repository git can open
+            # Every directory passes the boundary before either is walked, as
+            # in `validate_opened_repo`: a walk follows links into any
+            # admitted directory.
+            sub_admitted = list(dict.fromkeys(Path(p).resolve() for p in used))
+            for directory in sub_admitted:
+                if not (
+                    directory.is_relative_to(allowed)
+                    or directory.is_relative_to(absorbed)
+                ):
+                    raise outside("git directory")
+                if _in_working_tree_path(directory, allowed):
+                    raise _not_under_dot_git(repo_path)
+            for directory in sub_admitted:
+                _check_git_dir_contents(repo_path, directory, sub_admitted)
+            _check_shared_files(repo_path, sub_admitted)
+            try:
+                # Separate from the call above, which a submodule with no
+                # working tree still answers.
+                toplevel = Path(sub_git.rev_parse("--show-toplevel")).resolve()
+            except git.GitCommandError:
+                continue  # no working tree to look inside
+            if toplevel != resolved:
+                raise ValueError(
+                    f"Repository path '{repo_path}' uses a submodule whose "
+                    "working tree is not its own directory: not allowed with "
+                    "--repository"
+                )
+            pending.append((submodule, sub_git))
 
 
 def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
