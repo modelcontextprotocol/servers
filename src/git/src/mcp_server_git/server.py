@@ -28,6 +28,7 @@ import stat
 import sys
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -178,6 +179,13 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 #   That hook cannot be emptied like a driver: it is multi-valued, and an
 #   empty override adds a value rather than replacing the repository's.
 #
+# - `pull.twohead` picks the strategy git_merge's `git merge` of one branch
+#   runs. `resolve` is a script that starts further git processes after
+#   writing the tree (`checkout-index`, `update-index`), each reading the
+#   configuration afresh; `ort` does the merge in one process. `pull.octopus`
+#   is pinned to git's own default so the repository cannot choose another
+#   strategy there either (git_merge never merges more than one branch).
+#
 # External diff programs and textconv filters are turned off per command
 # (`_DIFF_FLAGS`), and filter and merge drivers per repository (`_LISTED_KEYS`).
 HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
@@ -198,6 +206,8 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
     ("diff.submodule", "short"),
     ("maintenance.auto", "false"),
     ("gc.auto", "0"),
+    ("pull.twohead", "ort"),
+    ("pull.octopus", "octopus"),
 )
 
 # A filter driver (`filter.<name>.clean`/`smudge`/`process`, applied by
@@ -500,6 +510,255 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     return drivers
 
 
+# The include directives (`include.path`, `includeIf.<condition>.path`) in a
+# repository's configuration, listed whatever their condition.
+_INCLUDE_KEYS = r"^include(if\..*)?\.path$"
+
+
+def _within(directory: Path, roots: set[tuple[int, int]]) -> bool | None:
+    """Whether `directory` is a root, or inside one: True if strictly inside,
+    False if a root itself, None if neither. Judged by file identity (device
+    and inode), so letter case and links make no difference."""
+    for depth, ancestor in enumerate((directory, *directory.parents)):
+        try:
+            found = ancestor.stat()
+        except OSError:
+            continue
+        if (found.st_dev, found.st_ino) in roots:
+            return depth > 0
+    return None
+
+
+def _follow(target: Path, roots: set[tuple[int, int]]) -> Path | None:
+    """The path reading `target` reads; None when what it reads can change
+    with what git writes.
+
+    `roots` are the working tree and the Git directories. The path is
+    followed the way the system follows it, link by link, and None is
+    returned when it:
+
+    - follows a link that lies inside a root, which a write can change
+      (one named `.git` excepted);
+    - takes a `..` from a directory strictly inside a root, which a write
+      can replace with a link (a root itself cannot be replaced, nor a
+      `.git` strictly inside a root or a directory under one);
+    - has a `..` after a part that does not exist yet, which could land
+      anywhere once something is written there.
+
+    The path returned is the existing part, links resolved, joined with the
+    part that does not exist yet.
+    """
+    current = Path(target.anchor)
+    parts = list(target.parts[1:])
+    links = 0
+    while parts:
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            # A `.git` strictly inside a root, and what is under it, git never writes
+            # over.
+            if _within(current, roots) and not any(
+                ancestor.name.casefold() == ".git" and _within(ancestor, roots)
+                for ancestor in (current, *current.parents)
+            ):
+                return None
+            current = current.parent
+            continue
+        step = current / name
+        if step.is_symlink():
+            links += 1
+            # git writes no path named `.git`, so a link by that name stays.
+            if links > 40 or (
+                _within(current, roots) is not None and name.casefold() != ".git"
+            ):
+                return None
+            linked = Path(os.readlink(step))
+            parts = (
+                list(linked.parts[1:] if linked.is_absolute() else linked.parts) + parts
+            )
+            if linked.is_absolute():
+                current = Path(linked.anchor)
+            continue
+        if not step.exists():
+            if ".." in parts:
+                return None
+            return current.joinpath(name, *parts)
+        current = step
+    return current
+
+
+def _identity(path: str | os.PathLike[str]) -> tuple[int, int]:
+    found = os.stat(path)
+    return (found.st_dev, found.st_ino)
+
+
+class _Tracked:
+    """The paths the repository's index tracks, read once when first asked.
+
+    Compared case-folded and NFC-normalized, so a filesystem that ignores
+    case or normalization cannot make a tracked path look untracked.
+    """
+
+    def __init__(self, repo: git.Repo) -> None:
+        self._repo = repo
+        self._paths: set[str] | None = None
+        assert repo.working_tree_dir is not None
+        self.tree = _identity(repo.working_tree_dir)
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return unicodedata.normalize("NFC", path).casefold()
+
+    def __contains__(self, path: Path) -> bool:
+        """Whether `path` is a tracked path of the working tree."""
+        for ancestor in (path, *path.parents):
+            try:
+                if _identity(ancestor) != self.tree:
+                    continue
+            except OSError:
+                continue
+            relative = path.relative_to(ancestor)
+            if not relative.parts or any(
+                part.casefold() == ".git" for part in relative.parts
+            ):
+                return False  # git writes no path with a `.git` component
+            relative = relative.as_posix()
+            if self._paths is None:
+                listed = self._repo.git.ls_files("-z", "--full-name")
+                self._paths = {self._key(p) for p in listed.split("\0") if p}
+            return self._key(relative) in self._paths
+        return False
+
+
+def _refuse_config_git_writes(repo: git.Repo, tracked: _Tracked) -> None:
+    """Refuse a repository whose own configuration file its content can rewrite.
+
+    A configuration file that is a path the index tracks is rewritten by a
+    checkout or a merge, and the git processes such a command starts read it
+    afresh, before `_rewrite_tree` can read the drivers again; a link, or the
+    same file under another name (a hard link), can be pointed at one. So
+    the repository's configuration files (`config` and `config.worktree`, in
+    its Git directory and, for a linked worktree, its common directory) must
+    not be links, must have no other name, must not be reached through a
+    link inside the working tree (other than `.git`), and must not be tracked.
+    """
+    for directory in {Path(repo.git_dir), Path(repo.common_dir)}:
+        for name in ("config", "config.worktree"):
+            config = directory / name
+            if not os.path.lexists(config):
+                continue
+            # Links above the working tree are the user's; one inside it
+            # (`_follow`) is one a checkout can change.
+            followed = _follow(config, {tracked.tree})
+            if (
+                config.is_symlink()
+                or config.stat().st_nlink > 1
+                or followed is None
+                or followed in tracked
+            ):
+                raise git.GitError(
+                    f"The repository at '{repo.working_tree_dir}' keeps its "
+                    "configuration in a file that is a link, has another "
+                    "name, or is tracked in its working tree, where a Git "
+                    "command could rewrite it while it runs; such a "
+                    "repository is not opened."
+                )
+
+
+def _refuse_includes_git_writes(repo: git.Repo, tracked: _Tracked | None) -> None:
+    """Refuse a repository whose configuration includes a file git writes.
+
+    The overrides are read once, before a command runs, and only the drivers
+    named then are emptied. A command can write a file the repository's
+    configuration includes (git skips an include whose file is missing): a
+    checkout or a merge writes each path the index tracks, and git writes
+    `MERGE_MSG` and others in the Git directory. The git processes that
+    command starts itself read the configuration afresh, before
+    `_rewrite_tree` can read the drivers again. So an include from the
+    repository's own configuration is refused before anything runs when it
+    names a file in the Git directory, a path the index tracks, a file with
+    another name (a hard link), or a link to a file in the working tree,
+    or when what it names can change with a write
+    (`_follow`); and so is one in a file it includes, at any depth and
+    whatever the conditions on the way. A file in the working tree that the
+    index does not track is read as it is: a branch that starts tracking it
+    is caught by `_rewrite_tree`'s re-check. Includes from the user's global
+    or system configuration are the user's.
+    """
+    git_dirs = {_identity(repo.git_dir), _identity(repo.common_dir)}
+    roots = git_dirs | ({tracked.tree} if tracked is not None else set())
+    try:
+        listed = repo.git.config(
+            "--show-scope", "--show-origin", "-z", "--get-regexp", _INCLUDE_KEYS
+        )
+    except git.GitCommandError as e:
+        if e.status != 1:  # 1 is "nothing matched"
+            raise
+        return
+    # -z prints `<scope>\0file:<origin>\0<key>\n<value>\0` for each entry,
+    # the origin relative to the directory git ran in.
+    fields = listed.split("\0")
+    pending = [
+        (entry.partition("\n")[2], Path(repo.working_dir) / origin[len("file:") :])
+        for scope, origin, entry in zip(fields[0::3], fields[1::3], fields[2::3])
+        if scope not in _TRUSTED_SCOPES
+    ]
+    seen: set[tuple[int, int]] = set()  # files listed, by identity
+    while pending:
+        value, including = pending.pop()
+        target = Path(os.path.expanduser(value))
+        if not target.is_absolute():
+            target = including.parent / target
+        followed = _follow(target, roots)
+        if (
+            followed is None
+            or _within(followed, git_dirs) is not None
+            or (target.is_file() and target.stat().st_nlink > 1)
+            or (
+                tracked is not None
+                and (
+                    followed in tracked
+                    or (
+                        target.is_symlink()
+                        and _within(Path(os.path.realpath(target)), {tracked.tree})
+                        is not None
+                    )
+                )
+            )
+        ):
+            raise git.GitError(
+                f"The repository's configuration includes '{value}', a file "
+                "in its Git directory, a link, or a file its working tree "
+                "tracks, which a Git command could write while it runs; such "
+                "a repository is not opened. Move the included file "
+                "elsewhere, or remove the include."
+            )
+        # Its own includes, which git reads only when a condition holds.
+        if not target.is_file():
+            continue
+        found = _identity(target)
+        if found in seen:
+            continue  # a file that includes itself, under another spelling
+        seen.add(found)
+        try:
+            nested = repo.git.config(
+                "--no-includes",
+                "--file",
+                str(target),
+                "-z",
+                "--get-regexp",
+                _INCLUDE_KEYS,
+            )
+        except git.GitCommandError as e:
+            if e.status != 1:
+                raise
+            continue
+        pending += [
+            (entry.partition("\n")[2], target) for entry in nested.split("\0") if entry
+        ]
+
+
 def harden_repo(repo: git.Repo) -> None:
     """Keep every git command run for `repo` from running a program it names.
 
@@ -513,9 +772,12 @@ def harden_repo(repo: git.Repo) -> None:
     applied the overrides: git older than 2.31 ignores GIT_CONFIG_COUNT, and
     is refused rather than run unprotected; so is git older than 2.33 for a
     repository with a checked-out submodule (`_submodule_drivers`). Lazy
-    fetching is turned off (GIT_NO_LAZY_FETCH), and a repository with a
-    promisor remote, or a checked-out submodule with one, is refused on a git
-    too old to honor that (`_PROMISOR_KEYS`).
+    fetching is turned off (GIT_NO_LAZY_FETCH). A repository whose own
+    configuration includes a file a git command can write is refused
+    (`_refuse_includes_git_writes`), as is one whose configuration file is a
+    link or a tracked path (`_refuse_config_git_writes`), and a repository
+    with a promisor remote, or a checked-out submodule with one, is refused
+    on a git too old to honor that (`_PROMISOR_KEYS`).
     """
     entries = list(HARDENED_CONFIG)
     repo.git.update_environment(
@@ -545,6 +807,10 @@ def harden_repo(repo: git.Repo) -> None:
             "overrides that keep a repository's own configuration from running "
             "programs"
         )
+    tracked = _Tracked(repo) if repo.working_tree_dir is not None else None
+    if tracked is not None:
+        _refuse_config_git_writes(repo, tracked)
+    _refuse_includes_git_writes(repo, tracked)
     drivers |= _submodule_drivers(repo)
     if drivers:
         entries += sorted({_override(key) for key in drivers})
@@ -708,6 +974,12 @@ def git_commit(
     return f"Changes committed successfully with hash {commit.hexsha}{autostash_note}"
 
 
+_AUTOSTASH_KEPT = (
+    "\nThe merge's autostash record is not a commit id; it was not applied, "
+    "and is left in .git/MERGE_AUTOSTASH."
+)
+
+
 def _apply_merge_autostash(
     repo: git.Repo, allowed_repository: Path | None = None
 ) -> str:
@@ -720,12 +992,41 @@ def _apply_merge_autostash(
     autostash = Path(repo.git_dir) / "MERGE_AUTOSTASH"
     if not autostash.exists():
         return ""
-    stash_oid = autostash.read_text().strip()
+    recorded = autostash.read_text().strip()
+    # git reads an all-digit argument to `git stash apply` as `stash@{N}`, so
+    # only a full object id is taken, resolved once, and the same id is both
+    # checked and applied. Any other record is left in place, unapplied, for
+    # the user to look at.
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded):
+        return _AUTOSTASH_KEPT
+    stash_oid = repo.git.rev_parse(
+        "--verify", "--end-of-options", f"{recorded}^{{commit}}"
+    )
+    if stash_oid != recorded:
+        return _AUTOSTASH_KEPT
+    # A third parent holds untracked files, which `git stash apply` restores
+    # with further git processes (`read-tree`, `checkout-index`) that read the
+    # configuration afresh. `git merge --autostash` never records one, so
+    # such a stash is kept in the stash list rather than applied.
+    if len(repo.git.rev_list("--parents", "-n", "1", stash_oid).split()) > 3:
+        repo.git.stash("store", "-m", "autostash", "-q", stash_oid)
+        autostash.unlink()
+        return (
+            "\nThe autostash holds untracked files and was not applied. It is "
+            'in the stash; run "git stash pop" or "git stash drop" at any time.'
+        )
     try:
         # Through _rewrite_tree although nothing after it runs a driver today
         # (`git stash store` runs none): any later git command must be safe.
+        # -q: without it, `git stash apply` ends by running `git status`,
+        # a second process that reads the configuration afresh.
         _rewrite_tree(
-            repo, "stash", "apply", stash_oid, allowed_repository=allowed_repository
+            repo,
+            "stash",
+            "apply",
+            "-q",
+            stash_oid,
+            allowed_repository=allowed_repository,
         )
         note = "\nApplied autostash."
     except git.GitCommandError:
@@ -910,13 +1211,17 @@ def _rewrite_tree(
 
     `harden_repo` reads the repository's configuration when the call opens
     the repository, but that configuration can depend on the working tree: an
-    `[include]` or `[includeIf]` path into it (git skips one whose file is
-    missing), a `.git/config` that is a link into it, or an `includeIf
-    "onbranch:..."` that a branch switch satisfies. A command that writes the
-    tree can so create or change configuration. Git reads configuration once
-    per process, at start, so the command itself runs under what was read,
-    but every git command after it in the same call reads afresh, and would
-    find filter or merge drivers that were never overridden. Every command
+    `includeIf "onbranch:..."` that a branch switch satisfies, or an include
+    of an untracked path that the write starts tracking. (An include of a
+    tracked path or a file in the Git directory, and a configuration file
+    that is a link or a tracked path, are refused at open; this re-check
+    refuses them once a write makes them so.) A
+    command that writes the tree can so create or change configuration. Git
+    reads configuration once per process, at start, so the command itself
+    runs under what was read, provided it starts no further git process
+    after its write (the strategy and the autostash are pinned so that none
+    does), but every git command after it in the same call reads afresh,
+    and would find filter or merge drivers that were never overridden. Every command
     that writes the tree therefore goes through here, and the drivers are
     read again before any other git command runs, whether or not it failed:
     a failed merge has written files too, and its cleanup runs git next.
@@ -1597,12 +1902,25 @@ def record_root_git_dirs(allowed_repository: Path) -> tuple[Path, Path] | None:
     repository, a `commondir` outside, `git init --separate-git-dir`) is not
     the root's own, since nothing outside the root confirms it: None is
     recorded, and every call that would use it is refused.
+
+    A root `harden_repo` refuses records nothing: the refusal is logged, and
+    the next use records the root again, so a root put right is served
+    without a restart.
     """
     allowed = fixed_root(allowed_repository)
     own: tuple[Path, Path] | None = None
     try:
         with _RootRepo(allowed, expand_vars=False) as repo:
-            harden_repo(repo)
+            try:
+                harden_repo(repo)
+            except git.GitError as refused:
+                # Its refusals are plain GitErrors; a failing git command
+                # (a subclass) is recorded as before.
+                if type(refused) is not git.GitError:
+                    raise
+                logging.getLogger(__name__).warning(f"{allowed_repository}: {refused}")
+                _ROOT_GIT_DIRS.pop(allowed_repository, None)
+                return None
             git_dir, common_dir = (
                 Path(p).resolve()
                 for p in repo.git.rev_parse(
@@ -3088,7 +3406,12 @@ def create_server(repository: Path | None) -> MCPServer:
 
     # The git directories the root may use outside itself are fixed now, not
     # read again from the root on each call.
-    if repository is not None and record_root_git_dirs(repository) is None:
+    if (
+        repository is not None
+        and record_root_git_dirs(repository) is None
+        # Not recorded when the root was refused, which is logged.
+        and repository in _ROOT_GIT_DIRS
+    ):
         logging.getLogger(__name__).warning(
             f"{repository}: its Git directory is outside it and is not a "
             "linked worktree's or a submodule's, so tool calls that use it "
