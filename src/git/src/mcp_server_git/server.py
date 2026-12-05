@@ -888,14 +888,46 @@ def _on_disk_spelling(root: Path, path: str) -> str:
         names = os.listdir(parent)
         if name not in names:
             wanted = os.lstat(parent / name)
-            name = next(
-                entry
-                for entry in names
-                if os.path.samestat(os.lstat(parent / entry), wanted)
+            listed = next(
+                (
+                    entry
+                    for entry in names
+                    if os.path.samestat(os.lstat(parent / entry), wanted)
+                ),
+                None,
             )
+            if listed is None:
+                # `name` exists but is no entry of `parent` (`..` or `.`);
+                # the caller refuses such paths first, so this is a backstop.
+                raise ValueError(f"Invalid path {path!r} in the working tree")
+            name = listed
         spelled.append(name)
         parent = parent / name
     return "/".join(spelled)
+
+
+def _unsafe_source_path(repo: git.Repo, head: str, source: str) -> str | None:
+    """The first path a merge of `source` would write that git refuses, if any.
+
+    A source's tree can name what git never writes itself (an entry `..`,
+    `.git`, or on Windows `x:`), and git refuses it only once the merge runs,
+    after it has looked on disk for an untracked file in its way: git's reply,
+    and the tool's own checks (`_ignored_files_overwritten`), would then tell
+    the caller whether something exists outside the working tree. So every
+    path the source adds or changes is checked first, by name alone, the way
+    `_unsafe_index_entry` checks an index entry.
+    """
+    changed = repo.git.diff_tree(
+        "-r", "-z", "--no-renames", "--name-only", "--diff-filter=d", head, source
+    ).split("\0")
+    return next(
+        (
+            path
+            for path in sorted(changed)
+            if path and _unsafe_index_entry(os.fsencode(path))
+        ),
+        None,
+    )
 
 
 def _ignored_files_overwritten(repo: git.Repo, head: str, source: str) -> list[str]:
@@ -941,6 +973,8 @@ def _ignored_files_overwritten(repo: git.Repo, head: str, source: str) -> list[s
                 written.add(f"{prefix}~HEAD")
         if path in deleted_dirs:
             written.add(f"{path}~{source}")
+    # `git_merge` refused any added path that leaves the working tree
+    # (`_unsafe_source_path`), so none reaches the lookups below.
     in_the_way: set[str] = set()
     for path in written:
         parts = path.split("/")
@@ -1041,6 +1075,15 @@ def git_merge(
     # names what the caller asked for.
     mode = "--ff-only" if fast_forward_only else "--ff"
     what = f"Merge of '{source_branch}' into '{target}'"
+    invalid = _unsafe_source_path(repo, head.hexsha, source.hexsha)
+    if invalid is not None:
+        # Fast-forward or not, before git or any check looks on disk. repr:
+        # escaped, the source's own name carries no line breaks or control
+        # sequences into the result.
+        raise ValueError(
+            f"{what} refused: the source tracks an invalid path {invalid!r}. "
+            "Nothing was changed."
+        )
     if not fast_forward:
         ignored = _ignored_files_overwritten(repo, head.hexsha, source.hexsha)
         if ignored:
