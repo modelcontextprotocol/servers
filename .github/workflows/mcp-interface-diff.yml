@@ -67,7 +67,10 @@ on:
     branches: [main, v2/main]
   # No branch filter: PRs to v2/main and to main both run, and so does a PR
   # stacked on another PR's branch. The base is the PR's own base either way.
+  # A draft PR is skipped (#5759, the `if:` on `changes`); `ready_for_review`
+  # runs it once it is marked ready, and every later push runs it too.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # A published Release (a milestone, tagged vX.Y.Z on main; see RELEASING.md)
   # surfaces the cumulative interface delta since the previous Release, for
   # each server that changed in between. This replaces #3260's
@@ -99,6 +102,9 @@ concurrency:
 jobs:
   changes:
     name: Choose the servers to diff
+    # Every other job here needs this one, so skipping it on a draft skips
+    # the whole run.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:

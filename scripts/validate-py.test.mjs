@@ -13,6 +13,7 @@ import { after, describe, it } from "node:test";
 import {
   STEPS,
   discoverServers,
+  parseArgs,
   runCommand,
   selectServers,
   summarize,
@@ -43,6 +44,28 @@ describe("STEPS", () => {
     for (const step of STEPS.filter((s) => s.argv[1] === "run")) {
       assert.equal(step.argv[2], "--frozen", step.name);
     }
+  });
+});
+
+describe("parseArgs", () => {
+  it("passes names through and keeps every step by default", () => {
+    assert.deepEqual(parseArgs(["fetch", "git"]), {
+      names: ["fetch", "git"],
+      steps: STEPS,
+    });
+  });
+
+  it("drops only pytest with --no-pytest, wherever the flag sits (#5759)", () => {
+    const parsed = parseArgs(["fetch", "--no-pytest"]);
+    assert.deepEqual(parsed.names, ["fetch"]);
+    assert.deepEqual(
+      parsed.steps.map((s) => s.name),
+      STEPS.map((s) => s.name).filter((n) => n !== "pytest"),
+    );
+  });
+
+  it("refuses an unknown flag rather than reading it as a server", () => {
+    assert.match(parseArgs(["--no-pytests", "fetch"]).error, /--no-pytests/);
   });
 });
 

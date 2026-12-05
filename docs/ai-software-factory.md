@@ -140,7 +140,10 @@ the verdict. It runs the fresh-install check, the DCO check, the root guards,
 each TypeScript workspace's format, lint, typecheck, build and tests, each
 Python server's locked sync, ruff, pyright, pytest and build, both languages'
 per-file coverage gates, the pinned skills validator, and a boot smoke of
-every server over each transport it implements. Among its rules:
+each server over each transport it implements. The per-server stages run for
+the servers a change touches, and for every server when it touches anything
+outside a server directory; each suite runs once, under coverage. Among its
+rules:
 
 - **Per-file coverage of at least 90**: on all four dimensions in TypeScript,
   and on lines and branches in Python. A genuinely unreachable branch is

@@ -53,7 +53,7 @@ servers/
 ├── .claude/skills/            On-demand procedures (see the Skills index above)
 ├── .claude/settings.json     The SessionStart hook that checks this session's instructions are current
 ├── .changeset/               Pending changesets for the TypeScript servers, and the changesets config
-├── scripts/                  The pre-push gate (gate-lease, smoke-servers, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
+├── scripts/                  The pre-push gate (gate-lease, gate-servers, smoke-servers, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
 │                             the skills tooling, release tooling (npm-publish-guard, prepare-python-release,
 │                             pack-and-verify, release-manifest, mcp-registry-entries, release-notes), and the issue-filing sweeps
 │                             (dependency-refresh, dependabot-alerts, sdk-watch), and the session-start
@@ -133,19 +133,36 @@ npm run local:gate
 **Run `npm run local:gate` before every push, and push only when it exits 0.**
 It runs every check CI runs, for both languages, in one command:
 `verify:install-fresh`, `verify:dco` (every commit since `origin/v2/main` is
-signed off), the root `validate` (the guards, then each TypeScript
-workspace's format check, lint, typecheck, build and tests), `coverage` (each
-TypeScript workspace's per-file coverage gate), `validate:py`
-(each Python server's locked sync, `ruff check`, `ruff format --check`,
-pyright, pytest and build), `coverage:py` (each Python server's per-file
-coverage gate), `verify:skills:cli`, `smoke` (every server booted over each
-transport it implements), `interface-diff` (the MCP interface of each
-server the change touches, diffed against the base it branched from), and
-`image-smoke` (the Docker image of each server the change touches, built,
-booted and stopped; it needs a running Docker daemon when a change touches
-one). The stage-by-stage
+signed off), `validate:guards` (the root guards), then for each server the
+change touches each TypeScript workspace's `check` (format check, lint,
+typecheck, build) and `coverage` (its tests, under the per-file coverage
+gate), each Python server's `validate:py` without pytest (locked sync,
+`ruff check`, `ruff format --check`, pyright, build) and `coverage:py` (its
+tests, under the per-file coverage gate), and `smoke` (the server booted over
+each transport it implements); then `verify:skills:cli`, `interface-diff`
+(the MCP interface of each server the change touches, diffed against the base
+it branched from), and `image-smoke` (the Docker image of each server the
+change touches, built, booted and stopped; it needs a running Docker daemon
+when a change touches one). The stage-by-stage
 reference, and what CI runs where, is [`docs/quality-gate.md`](./docs/quality-gate.md);
 diagnosing a red stage is the `pre-push-gate` skill.
+
+- **A change confined to `src/<server>/` directories gates those servers
+  only; any file outside one gates every server** (#5759). The root guards
+  always run. The gate prints which servers it chose and why, and
+  `GATE_BASE=<ref>` scopes against another base (a stacked branch's parent).
+  The rule is in `scripts/lib/gate-scope.mjs`; never narrow it to a list of
+  repository-wide files.
+- **Each test suite runs once per gate, under coverage.** The coverage run
+  fails on any failed test, so a plain pass beside it adds time and catches
+  nothing. A workspace's `validate` is `check` and then `test`; the gate and
+  CI's non-draft runs use `check` and `coverage`.
+- **A draft PR needs less until it is marked ready.** While it is a draft, a
+  push needs `npm run local:gate:draft` (exit 0): `verify:dco` and the touched
+  servers' full `validate` / `validate:py`. **Marking it ready for review
+  needs a full `npm run local:gate` (exit 0) first**, and every push after
+  that needs the full gate. In CI a draft skips coverage, the boot smoke, the
+  interface diff and the image smoke; `ready_for_review` runs them.
 
 - **`npm run validate` and the per-package commands above are the inner loop,
   not a substitute.** They skip the other language, the pinned skills validator,
@@ -674,7 +691,9 @@ here.
   TypeScript server) and `npm run coverage:py` (`-- <server>` for one) run the
   suites instrumented and enforce the gate; `test`, `validate` and
   `uv run pytest` stay fast and do not. CI and `npm run local:gate` run each
-  as a stage of its own.
+  as a stage of its own, and it is the only run of the suite there: neither
+  runs the plain suite beside it (#5759), except CI on a draft PR, which
+  skips coverage and runs the plain suite instead.
 - **Test at the protocol level where you can**: drive the server through an MCP
   client over an in-memory transport and assert on what comes back, rather than
   only calling internal functions.

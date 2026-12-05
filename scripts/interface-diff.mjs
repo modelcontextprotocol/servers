@@ -56,6 +56,7 @@
 // Usage:
 //   npm run interface-diff                         # base: merge-base with origin/v2/main
 //   npm run interface-diff -- --base <ref>         # any commit, tag or branch
+//   GATE_BASE=<ref> npm run interface-diff         # the same, as the gate passes it
 //   npm run interface-diff -- --server <name>      # this server, changed or not (repeatable)
 //   npm run interface-diff -- --all                # every server, changed or not
 //   npm run interface-diff -- --list               # print the selected servers as JSON; diff nothing
@@ -326,10 +327,17 @@ function run(command, args, cwd, env) {
 const git = (...args) => run("git", args, repoRoot).trim();
 
 /**
- * The commit to compare against, as a full SHA. Exported for the image smoke
- * (`scripts/image-smoke.mjs`), which selects from the same change.
+ * The commit to compare against, as a full SHA: `base` (`--base`) if given,
+ * else `GATE_BASE` from the environment, else the merge base with
+ * `origin/v2/main`. Exported for the image smoke (`scripts/image-smoke.mjs`)
+ * and the gate's per-server stages (`scripts/gate-servers.mjs`), which select
+ * from the same change. `GATE_BASE` is read here, not by each caller, so that
+ * one `GATE_BASE=<ref> npm run local:gate` scopes every stage against the same
+ * base (#5759): a stage that scoped against `origin/v2/main` instead could
+ * select a server the per-server stages never set up.
  */
-export function resolveBase(base) {
+export function resolveBase(base, env = process.env) {
+  base ||= env.GATE_BASE || null;
   if (base) return git("rev-parse", "--verify", `${base}^{commit}`);
   try {
     git("rev-parse", "--verify", DEFAULT_BASE_BRANCH);
