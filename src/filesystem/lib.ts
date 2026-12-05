@@ -6,7 +6,11 @@ import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
 import { normalizePathFormat, expandHome } from "./path-utils.js";
 import { isPathWithinAllowedDirectories } from "./path-validation.js";
-import { assertWritable } from "./read-only-directories.js";
+import {
+  assertWritable,
+  NO_READ_ONLY_DIRECTORIES,
+  type ReadOnlyDirectories,
+} from "./read-only-directories.js";
 import {
   appendFileInDirectory,
   createDirectoryInPlace,
@@ -514,17 +518,17 @@ export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
   access: "write" | "move",
-  readOnlyDirectories: readonly string[],
+  readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
   access: "read" | "write" | "move",
-  readOnlyDirectories: readonly string[] = [],
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   const resolved = await resolveAllowedPath(requestedPath, allowedDirectories);
   if (access !== "read") {
-    assertWritable(resolved, readOnlyDirectories, access);
+    await assertWritable(resolved, readOnlyDirectories, access);
   }
   return resolved;
 }

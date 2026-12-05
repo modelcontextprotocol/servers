@@ -164,23 +164,19 @@ export function isSameDirectory(
 }
 
 /**
- * Whether `cwd` is the directory `name` inside `parent`, entered by a
- * relative chdir(name) from `parent`, the anchor already verified. The parent
- * compares exactly (isSameDirectory); the last component compares in NFC,
- * because a volume may store the name mkdir was given decomposed (HFS+). A
- * relative chdir resolves against the verified anchor, so the most a fold
- * there can admit is a twin inside that same directory.
+ * Whether `cwd` is a directory directly inside `parent`, the anchor already
+ * verified, as a relative chdir(name) from `parent` lands. The parent
+ * compares exactly (isSameDirectory). The last component is not compared by
+ * name, since a volume may store the name mkdir was given in another form
+ * (HFS+ decomposes it); the caller proves which entry it entered by identity
+ * instead (createDirectoryInPlace).
  */
 export function isChildDirectory(
   cwd: string,
   parent: string,
-  name: string,
   platform: string = process.platform,
 ): boolean {
-  return (
-    isSameDirectory(path.dirname(cwd), parent, platform) &&
-    path.basename(cwd).normalize("NFC") === name.normalize("NFC")
-  );
+  return isSameDirectory(path.dirname(cwd), parent, platform);
 }
 
 /**
@@ -1017,8 +1013,9 @@ export function statInDirectory(filePath: string): fs.Stats {
  * Create `directory` and any missing parents, like mkdir -p: anchor at the
  * deepest ancestor that exists, then step down one component at a time,
  * creating it relative to the anchor, entering it relative to the anchor, and
- * checking where the process landed. Anything other than a directory in the
- * way fails with EEXIST, as mkdir -p reports it.
+ * checking where the process landed: in the anchor's child, and in the very
+ * directory an lstat of the name found there, never through a link. Anything
+ * other than a directory in the way fails with EEXIST, as mkdir -p reports it.
  */
 export function createDirectoryInPlace(directory: string): void {
   const root = path.parse(directory).root;
@@ -1048,28 +1045,46 @@ export function createDirectoryInPlace(directory: string): void {
         }
         inTheWay = error;
       }
-      try {
-        process.chdir(name);
-      } catch (error) {
-        // A file in the way: POSIX reports ENOTDIR, Windows ENOENT.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (inTheWay && (code === "ENOTDIR" || code === "ENOENT")) {
-          throw inTheWay;
-        }
-        throw error;
+      // What the step down must enter: the entry now at `name` in the
+      // anchor, which must be a real directory. A link there, or nothing,
+      // means the path changed since validation; a file is in the way.
+      const step = path.join(current, name);
+      const expected = lstatIfPresent(name);
+      if (expected === undefined || expected.isSymbolicLink()) {
+        throw directoryChangedError(step);
+      }
+      if (!expected.isDirectory()) {
+        throw inTheWay ?? directoryChangedError(step);
+      }
+      process.chdir(name);
+      // The directory entered must be the one lstat found, so a swap between
+      // the two (a link put in its place) cannot lead the step elsewhere.
+      const entered = fs.statSync(".", { bigint: true });
+      if (entered.dev !== expected.dev || entered.ino !== expected.ino) {
+        throw directoryChangedError(step);
       }
       if (!onWindows()) {
-        const entered = process.cwd();
-        if (!isChildDirectory(entered, current, name)) {
-          throw directoryChangedError(path.join(current, name));
+        const cwd = process.cwd();
+        if (!isChildDirectory(cwd, current)) {
+          throw directoryChangedError(step);
         }
         // The next step's parent, in the spelling the volume stored.
-        current = entered;
+        current = cwd;
       } else {
-        current = path.join(current, name);
+        current = step;
       }
     }
   });
+}
+
+/** The lstat of `name`, or undefined when nothing is there. */
+function lstatIfPresent(name: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(name, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 /**

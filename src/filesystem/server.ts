@@ -33,7 +33,11 @@ import {
   createEntryBudget,
 } from "./lib.js";
 import { registerFileResources } from "./file-resources.js";
-import { describeReadOnlyDirectories } from "./read-only-directories.js";
+import {
+  describeReadOnlyDirectories,
+  NO_READ_ONLY_DIRECTORIES,
+  type ReadOnlyDirectories,
+} from "./read-only-directories.js";
 import { SERVER_VERSION } from "./version.js";
 
 // The JSON Schema dialect every advertised tool schema declares (#4841). The
@@ -266,7 +270,7 @@ export interface ServerOptions {
    * so a client's Roots never lift the marking. The write tools stay listed,
    * since the other directories are writable.
    */
-  readOnlyDirectories?: readonly string[];
+  readOnlyDirectories?: ReadOnlyDirectories;
 }
 
 /**
@@ -279,7 +283,8 @@ export function createServer(
   options: ServerOptions = {},
 ): McpServer {
   let allowedDirectories = [...initialAllowedDirectories];
-  const readOnlyDirectories = [...(options.readOnlyDirectories ?? [])];
+  const readOnlyDirectories =
+    options.readOnlyDirectories ?? NO_READ_ONLY_DIRECTORIES;
   // True once the client's roots have replaced the command-line directories.
   // From then on a roots update replaces them even with none, so a client that
   // withdraws its roots withdraws the server's access too (#5094). Until then an
@@ -1161,8 +1166,8 @@ export function createServer(
       // only when there are any, so a client can tell before it writes.
       const text =
         `Allowed directories:\n${allowedDirectories.join("\n")}` +
-        (readOnlyDirectories.length > 0
-          ? `\n\n${describeReadOnlyDirectories(readOnlyDirectories)}`
+        (readOnlyDirectories.directories.length > 0
+          ? `\n\n${describeReadOnlyDirectories(readOnlyDirectories.directories)}`
           : "");
       return {
         content: [{ type: "text" as const, text }],

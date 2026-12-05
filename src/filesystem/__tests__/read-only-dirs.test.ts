@@ -25,7 +25,8 @@ import {
   assertWritable,
   describeReadOnlyDirectories,
   findReadOnlyDirectory,
-  resolveReadOnlyDirectories,
+  resolveReadOnlyDirectories as resolveRecord,
+  type ReadOnlyDirectories,
 } from "../read-only-directories.js";
 import { createServer } from "../server.js";
 import { call, makeTempDir, quietStderr, textOf } from "./helpers.js";
@@ -44,6 +45,15 @@ let protectedDir: string;
 let stderr: ReturnType<typeof quietStderr>;
 let closers: Array<() => Promise<void>>;
 
+/** Resolve the read-only directories, releasing what they hold after the test. */
+async function resolveReadOnlyDirectories(
+  directories: readonly string[],
+): Promise<ReadOnlyDirectories> {
+  const record = await resolveRecord(directories);
+  closers.push(() => record.close());
+  return record;
+}
+
 beforeEach(async () => {
   stderr = quietStderr();
   writable = await makeTempDir("mcp-fs-rw-");
@@ -60,12 +70,26 @@ afterEach(async () => {
   await fs.rm(protectedDir, { recursive: true, force: true });
 });
 
+/** Read-only directories compared by spelling alone, for the pure checks. */
+function spelled(...directories: string[]): ReadOnlyDirectories {
+  return {
+    directories,
+    spellings: directories,
+    identities: new Map(),
+    ancestors: new Map(),
+    close: async () => {},
+  };
+}
+
 /** A client for a server allowing `directories`, with `readOnly` marked. */
 async function connect(
   mode: "auto" | "legacy",
   directories: string[] = [writable, protectedDir],
-  readOnlyDirectories: string[] = [protectedDir],
+  readOnly: string[] | ReadOnlyDirectories = [protectedDir],
 ): Promise<Client> {
+  const readOnlyDirectories = Array.isArray(readOnly)
+    ? await resolveReadOnlyDirectories(readOnly)
+    : readOnly;
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
   const handle = serveStdio(
@@ -255,7 +279,8 @@ describe.each([
   it("refuses to move a directory to where a read-only one would be inside it", async () => {
     const later = path.join(writable, "dest", "vault");
     await fs.mkdir(path.join(writable, "src", "vault"), { recursive: true });
-    const client = await connect(mode, [writable], [later]);
+    // A marking that does not exist yet, compared by spelling alone.
+    const client = await connect(mode, [writable], spelled(later));
     const moved = await call(client, "move_file", {
       source: path.join(writable, "src"),
       destination: path.join(writable, "dest"),
@@ -280,7 +305,7 @@ describe("--read-only-dir with a 2025-era client's Roots", () => {
 
   it("keeps the marking when Roots replace the command-line directories", async () => {
     const server = createServer([writable, protectedDir], {
-      readOnlyDirectories: [protectedDir],
+      readOnlyDirectories: await resolveReadOnlyDirectories([protectedDir]),
     });
     const client = new Client(
       { name: "fs-read-only-dirs-roots", version: "0.0.0" },
@@ -316,25 +341,24 @@ describe("--read-only-dir with a 2025-era client's Roots", () => {
 describe("validatePath's access mode", () => {
   it("admits a read and refuses a write inside a read-only directory", async () => {
     const allowed = [writable, protectedDir];
+    const readOnly = await resolveReadOnlyDirectories([protectedDir]);
     await expect(validatePath(keep(), allowed, "read")).resolves.toBe(keep());
     await expect(
-      validatePath(keep(), allowed, "write", [protectedDir]),
+      validatePath(keep(), allowed, "write", readOnly),
     ).rejects.toThrow("Access denied - read-only directory");
     await expect(
-      validatePath(path.join(writable, "a.txt"), allowed, "write", [
-        protectedDir,
-      ]),
+      validatePath(path.join(writable, "a.txt"), allowed, "write", readOnly),
     ).resolves.toBe(path.join(writable, "a.txt"));
   });
 
-  it("does not treat a sibling sharing a prefix as read-only", () => {
+  it("does not treat a sibling sharing a prefix as read-only", async () => {
     expect(findReadOnlyDirectory("/data/ro-other/x", ["/data/ro"])).toBe(
       undefined,
     );
     expect(findReadOnlyDirectory("/data/ro/x", ["/data/ro"])).toBe("/data/ro");
-    expect(() =>
-      assertWritable("/data/ro-other/x", ["/data/ro"]),
-    ).not.toThrow();
+    await expect(
+      assertWritable("/data/ro-other/x", spelled("/data/ro")),
+    ).resolves.toBeUndefined();
   });
 });
 
@@ -345,48 +369,47 @@ describe("the macOS Data-volume spelling", () => {
   it.each([
     ["the aliased path, firmlinked marking", `${aliased}/notes.txt`, vault],
     ["the firmlinked path, aliased marking", `${vault}/notes.txt`, aliased],
-  ])("refuses a write through %s on darwin", (_label, target, marking) => {
-    expect(() => assertWritable(target, [marking], "write", "darwin")).toThrow(
-      "Access denied - read-only directory",
-    );
-  });
+  ])(
+    "refuses a write through %s on darwin",
+    async (_label, target, marking) => {
+      await expect(
+        assertWritable(target, spelled(marking), "write", "darwin"),
+      ).rejects.toThrow("Access denied - read-only directory");
+    },
+  );
 
   it.each([
     ["the aliased parent", "/System/Volumes/Data/Users/me", vault],
     ["the firmlinked parent", "/Users/me", aliased],
   ])(
     "refuses moving %s of a read-only directory on darwin",
-    (_label, source, marking) => {
-      expect(() => assertWritable(source, [marking], "move", "darwin")).toThrow(
-        `contains ${marking}`,
-      );
+    async (_label, source, marking) => {
+      await expect(
+        assertWritable(source, spelled(marking), "move", "darwin"),
+      ).rejects.toThrow(`contains ${marking}`);
     },
   );
 
-  it("protects every path under a marking of the Data volume root itself", () => {
+  it("protects every path under a marking of the Data volume root itself", async () => {
+    const marking = spelled("/System/Volumes/Data");
     for (const target of [
       "/System/Volumes/Data/Users/me/file.txt",
       "/Users/me/file.txt",
       "/System/Volumes/Data",
     ]) {
-      expect(() =>
-        assertWritable(target, ["/System/Volumes/Data"], "write", "darwin"),
-      ).toThrow("Access denied - read-only directory");
+      await expect(
+        assertWritable(target, marking, "write", "darwin"),
+      ).rejects.toThrow("Access denied - read-only directory");
     }
-    expect(() =>
-      assertWritable(
-        "/System/Volumes",
-        ["/System/Volumes/Data"],
-        "move",
-        "darwin",
-      ),
-    ).toThrow("Access denied - read-only directory");
+    await expect(
+      assertWritable("/System/Volumes", marking, "move", "darwin"),
+    ).rejects.toThrow("Access denied - read-only directory");
   });
 
-  it("keeps the two spellings apart off darwin", () => {
-    expect(() =>
-      assertWritable(`${aliased}/notes.txt`, [vault], "move", "linux"),
-    ).not.toThrow();
+  it("keeps the two spellings apart off darwin", async () => {
+    await expect(
+      assertWritable(`${aliased}/notes.txt`, spelled(vault), "move", "linux"),
+    ).resolves.toBeUndefined();
   });
 
   it.runIf(process.platform === "darwin")(
@@ -410,7 +433,7 @@ describe("resolveReadOnlyDirectories", () => {
   it("keeps both spellings of a symlinked directory", async () => {
     const link = path.join(writable, "alias");
     await fs.symlink(protectedDir, link);
-    expect(await resolveReadOnlyDirectories([link])).toEqual([
+    expect((await resolveReadOnlyDirectories([link])).directories).toEqual([
       link,
       protectedDir,
     ]);
@@ -418,7 +441,8 @@ describe("resolveReadOnlyDirectories", () => {
 
   it("lists a directory once", async () => {
     expect(
-      await resolveReadOnlyDirectories([protectedDir, protectedDir]),
+      (await resolveReadOnlyDirectories([protectedDir, protectedDir]))
+        .directories,
     ).toEqual([protectedDir]);
   });
 
@@ -458,7 +482,7 @@ describe("resolveReadOnlyDirectories", () => {
     if (resolved instanceof Error) {
       expect(resolved.message).toContain("is not an existing directory");
     } else {
-      expect(resolved).toContain(await fs.realpath(nfd));
+      expect(resolved.directories).toContain(await fs.realpath(nfd));
     }
   });
 });
