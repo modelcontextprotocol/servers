@@ -709,7 +709,7 @@ wheels = [
 
 [[package]]
 name = "mcp-server-time"
-version = "2026.11.27"
+version = "2026.12.5"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
