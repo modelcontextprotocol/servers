@@ -1405,7 +1405,7 @@ def validate_opened_repo(
     _check_shared_files(repo_path, {p.resolve() for p in git_dirs + common_dirs})
 
     if bare != "true":
-        _check_index_entries(repo, repo_path)
+        _check_index_entries(repo, repo_path, Path(working_trees[0]))
 
 
 def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
@@ -1429,25 +1429,89 @@ def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
     return False
 
 
-def _check_index_entries(repo: git.Repo, repo_path: Path) -> None:
+# A directory junction's reparse tag. `stat` defines the name only on Windows,
+# the one platform whose `lstat` reports `st_reparse_tag`.
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+def _linked_component(path: bytes) -> bool | None:
+    """What a leading component of an index entry is in the working tree.
+
+    True for a symbolic link, or on Windows a directory junction (which
+    `lstat` does not follow either, and reports by its reparse tag); False for
+    an ordinary directory, below which the entry's next component is checked;
+    None for anything else, missing included, below which git reads nothing.
+    """
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(status.st_mode)
+        or getattr(status, "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+    ):
+        return True
+    return False if stat.S_ISDIR(status.st_mode) else None
+
+
+def _behind_a_link(
+    working_tree: bytes, entry: bytes, checked: dict[bytes, bool | None]
+) -> bool:
+    """Whether a leading component of `entry` is a link in `working_tree`.
+
+    `checked` holds each prefix already looked at, so an index with many
+    entries in one directory costs one `lstat` per directory, not per entry.
+    """
+    prefix = b""
+    for component in entry.split(b"/")[:-1]:
+        prefix = prefix + b"/" + component if prefix else component
+        if prefix not in checked:
+            checked[prefix] = _linked_component(os.path.join(working_tree, prefix))
+        linked = checked[prefix]
+        if linked is not False:
+            return bool(linked)
+    return False
+
+
+def _check_index_entries(repo: git.Repo, repo_path: Path, working_tree: Path) -> None:
     """Refuse an index naming a path outside the working tree.
 
     The index is read through `git ls-files`, so a split index's shared part
     and a sparse index's collapsed directories are listed as git uses them.
     `:(top)` lists the whole index wherever GitPython runs git from.
+
+    Every entry is judged by its spelling (`_unsafe_index_entry`). An unmerged
+    entry (stage 1, 2 or 3) is also refused when a leading component of it is
+    a symbolic link in the working tree: git's combined diff of an entry with
+    stages 2 and 3 reads its file through the link, wherever that points. A
+    stage-0 entry behind a link is left alone. Git checks the path before it
+    reads one (it shows the entry as deleted), and a repository that replaced
+    a tracked directory with a link holds such entries until it commits. Git
+    makes no unmerged entry behind a link itself: a merge that meets one moves
+    the link aside.
     """
     listed = repo.git.ls_files(
-        "-z", "--full-name", "--", ":(top)", stdout_as_string=False
+        "-z", "--stage", "--full-name", "--", ":(top)", stdout_as_string=False
     )
-    for entry in listed.split(b"\0"):
-        if entry and _unsafe_index_entry(entry):
-            # repr: the name is the repository's own, and escaped it carries
-            # no line breaks or terminal control sequences into the result.
-            name = entry.decode("utf-8", errors="replace")
-            raise ValueError(
-                f"Repository path '{repo_path}' has an index entry {name!r} "
-                "that git would read outside the working tree"
-            )
+    root = os.fsencode(working_tree)
+    checked: dict[bytes, bool | None] = {}
+    for record in listed.split(b"\0"):
+        if not record:
+            continue
+        # `<mode> <object> <stage>\t<path>`: the path is everything after the tab.
+        info, _, entry = record.partition(b"\t")
+        if _unsafe_index_entry(entry):
+            reason = "that git would read outside the working tree"
+        elif not info.endswith(b" 0") and _behind_a_link(root, entry, checked):
+            reason = "that git would read through a symbolic link in the working tree"
+        else:
+            continue
+        # repr: the name is the repository's own, and escaped it carries
+        # no line breaks or terminal control sequences into the result.
+        name = entry.decode("utf-8", errors="replace")
+        raise ValueError(
+            f"Repository path '{repo_path}' has an index entry {name!r} {reason}"
+        )
 
 
 def _check_shared_files(repo_path: Path, admitted: Collection[Path]) -> None:
