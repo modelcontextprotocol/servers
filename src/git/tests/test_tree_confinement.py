@@ -12,8 +12,9 @@ command goes through `_rewrite_tree`, which runs the check again before any
 other git command, and stops the call when the repository no longer passes.
 
 A `.git/config` linked to a tracked file is now refused when the call opens
-the repository, since a link in a git directory may lead only into a git
-directory (`_check_git_dir_contents`), so the tests that link it stop before
+the repository (`_refuse_config_git_writes`, before the confinement check's
+own refusal of a link that leads out of a git directory), so the tests that
+link it stop before
 any git command runs, and assert that a directory outside the allowed
 repository is left exactly as it was. They skip on Windows, where creating a
 symbolic link needs a privilege.
@@ -46,8 +47,10 @@ needs_symlinks = pytest.mark.skipif(
 )
 
 REFUSED = (
-    "Error executing tool {tool}: Repository path '{root}' has '{config}' in its "
-    "git directory, which leads outside it: not allowed with --repository"
+    "Error executing tool {tool}: The repository at '{root}' keeps its "
+    "configuration in a file that is a link, has another name, or is tracked "
+    "in its working tree, where a Git command could rewrite it while it runs; "
+    "such a repository is not opened."
 )
 
 
@@ -113,7 +116,7 @@ def track_config(repo: git.Repo) -> None:
 def link_config(repo: git.Repo) -> None:
     """Make `.git/config` a link to the tracked `repo.cfg`.
 
-    The link leads out of the git directory, so the check at open refuses it.
+    The check at open refuses it (`_refuse_config_git_writes`).
     """
     config = Path(repo.git_dir) / "config"
     config.unlink()
@@ -140,8 +143,7 @@ async def call(repo: git.Repo, tool: str, **arguments: object) -> dict[str, obje
 
 
 def refused(repo: git.Repo, tool: str) -> dict[str, object]:
-    config = Path(repo.git_dir).resolve() / "config"
-    text = REFUSED.format(tool=tool, root=root_of(repo), config=config)
+    text = REFUSED.format(tool=tool, root=root_of(repo))
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 

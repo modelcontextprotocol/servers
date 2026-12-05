@@ -26,6 +26,7 @@ import git
 import pytest
 from conftest import connect, make_repo, wire
 
+from mcp_server_git import server
 from mcp_server_git.server import (
     _expand_config_path,
     _submodule_git_dirs,
@@ -137,7 +138,9 @@ async def test_setting_from_an_included_file_is_refused(
 ):
     root = tmp_path / "repo"
     repo = make_repo(root)
-    included = Path(repo.git_dir) / "included.cfg"
+    # Untracked in the working tree: one in the Git directory is refused
+    # sooner, as a file git writes.
+    included = root / "included.cfg"
     included.write_text(f"[core]\n\texcludesFile = {outside.as_posix()}\n")
     repo.git.config(key, str(included))
     result = await status(root)
@@ -486,6 +489,33 @@ async def test_a_submodules_outside_include_is_refused(tmp_path: Path, outside: 
 async def test_an_include_a_checkout_writes_is_refused_before_it_is_read(
     tmp_path: Path, outside: Path
 ):
+    root = tmp_path / "repo"
+    repo = make_repo(root)
+    (root / "inc.cfg").write_text("[x]\n\ty = 1\n")
+    repo.index.add(["inc.cfg"])
+    repo.index.commit("inc")
+    repo.git.checkout("-q", "-b", "other")
+    (root / "inc.cfg").write_text(f"[include]\n\tpath = {outside.as_posix()}\n")
+    repo.index.add(["inc.cfg"])
+    repo.index.commit("other")
+    repo.git.checkout("-q", "main")
+    repo.git.config("include.path", "../inc.cfg")
+    result = await call(root, "git_checkout", branch_name="other")
+    assert result["isError"] is True
+    # A tracked file the configuration includes is refused when the call
+    # opens the repository, before the checkout can rewrite it.
+    assert "The repository's configuration includes '../inc.cfg'" in text_of(result)
+    assert repo.active_branch.name == "main"
+    assert "bad config line" not in text_of(result)
+    assert str(outside) not in text_of(result)
+
+
+async def test_the_check_after_a_checkout_refuses_an_include_it_writes(
+    tmp_path: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # The same checkout, with the refusal at open of a tracked include
+    # turned off, so the check after the write is what stops the call.
+    monkeypatch.setattr(server, "_refuse_includes_git_writes", lambda *_: None)
     root = tmp_path / "repo"
     repo = make_repo(root)
     (root / "inc.cfg").write_text("[x]\n\ty = 1\n")
