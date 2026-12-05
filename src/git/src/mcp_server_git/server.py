@@ -22,6 +22,7 @@
 import logging
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -1125,6 +1126,49 @@ def git_show(repo: git.Repo, revision: str) -> str:
     return "".join(output)
 
 
+# Each `--repository` root as it was when its server was created: the path it
+# resolved to, and the identity (device, inode) of the directory there. Keyed
+# by the configured path. Resolving the configured path again on each call
+# would follow the root renamed away and a link, or another directory, put in
+# its place, and serve whatever repository then sits there.
+_ROOTS: dict[Path, tuple[Path, tuple[int, int]]] = {}
+
+
+def record_root(allowed_repository: Path) -> Path:
+    """Fix the `--repository` root: resolve it and record its identity."""
+    resolved = allowed_repository.resolve()
+    st = os.stat(resolved)
+    _ROOTS[allowed_repository] = (resolved, (st.st_dev, st.st_ino))
+    return resolved
+
+
+def fixed_root(allowed_repository: Path) -> Path:
+    """The `--repository` root as fixed at startup, still the same directory.
+
+    Raises ValueError when the path the root resolved to is no longer the
+    directory that was there (a link now, or another directory), so that a
+    call made after the root was replaced does not reach what replaced it. A
+    replacement that races a call already past this check is not caught: the
+    call goes on to use the path by name. A root not yet recorded (a check called
+    with no server created) is recorded now.
+    """
+    if allowed_repository not in _ROOTS:
+        return record_root(allowed_repository)
+    resolved, identity = _ROOTS[allowed_repository]
+    try:
+        st = os.lstat(resolved)
+        same = not stat.S_ISLNK(st.st_mode) and (st.st_dev, st.st_ino) == identity
+    except OSError:
+        same = False
+    if not same:
+        raise ValueError(
+            f"The allowed repository '{resolved}' is no longer the directory "
+            "the server started with; restart the server to use the directory "
+            "now at this path"
+        )
+    return resolved
+
+
 def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None:
     """Validate that repo_path is within the allowed repository path.
 
@@ -1136,10 +1180,11 @@ def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None
     if allowed_repository is None:
         return  # No restriction configured
 
-    # Resolve both paths to handle symlinks and relative paths
+    # The root as fixed at startup, never the configured path resolved again.
+    resolved_allowed = fixed_root(allowed_repository)
+    # Resolve repo_path to handle symlinks and relative paths
     try:
         resolved_repo = repo_path.resolve()
-        resolved_allowed = allowed_repository.resolve()
     except (OSError, RuntimeError):
         raise ValueError(f"Invalid path: {repo_path}")
 
@@ -1201,7 +1246,7 @@ def record_root_git_dirs(allowed_repository: Path) -> tuple[Path, Path] | None:
     the root's own, since nothing outside the root confirms it: None is
     recorded, and every call that would use it is refused.
     """
-    allowed = allowed_repository.resolve()
+    allowed = fixed_root(allowed_repository)
     own: tuple[Path, Path] | None = None
     try:
         with _RootRepo(allowed, expand_vars=False) as repo:
@@ -1299,7 +1344,7 @@ def validate_opened_repo(
     if allowed_repository is None:
         return
 
-    allowed = allowed_repository.resolve()
+    allowed = fixed_root(allowed_repository)
 
     def outside(kind: str) -> ValueError:
         return ValueError(
@@ -2121,13 +2166,14 @@ def server_instructions(repository: Path | None) -> str | None:
     Confined by `--repository`, the server tells the model the one
     `repo_path` it accepts before the model's first call, so it does not have
     to guess one and read the allowed repository back from a refusal (#5610).
-    The path named is the one `validate_repo_path` compares against (resolved),
-    so the exact string passes. Unconfined, any repository is in scope and
-    there is nothing to name, so the server sends none.
+    The path named is the one `validate_repo_path` compares against (the root
+    as fixed at startup, `fixed_root`), so the exact string passes. Unconfined,
+    any repository is in scope and there is nothing to name, so the server
+    sends none.
     """
     if repository is None:
         return None
-    root = repository.resolve()
+    root = fixed_root(repository)
     return (
         f"This server is confined to the Git repository at {root}. Pass "
         "exactly that path as repo_path to every tool and prompt: a path "
@@ -2154,6 +2200,11 @@ def create_server(repository: Path | None) -> MCPServer:
             }:
                 raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
         return await call_next(ctx)
+
+    # The root is fixed now, its path and the directory there; each call
+    # checks against this, never the configured path resolved again.
+    if repository is not None:
+        record_root(repository)
 
     server = MCPServer(
         "mcp-git",
