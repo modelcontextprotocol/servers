@@ -9,6 +9,7 @@ and the repository afterwards.
 """
 
 import os
+import subprocess
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ import git
 import pytest
 from conftest import connect, text_result, tool_error, wire
 
-from mcp_server_git.server import _merge_failure
+from mcp_server_git.server import _merge_failure, _on_disk_spelling
 
 
 def root_of(repo: git.Repo) -> Path:
@@ -459,6 +460,94 @@ async def test_merge_commit_refuses_an_ignored_file_spelled_differently(
     )
     assert repo.head.commit.hexsha == head
     assert (root_of(repo) / local).read_text() == "LOCAL\n"
+
+
+def git_input(repo: git.Repo, text: str, *args: str) -> str:
+    """Run `git <args>` in `repo` with `text` on its standard input."""
+    # Bytes, not text: a text-mode pipe on Windows would write each "\n" as
+    # "\r\n", which git would take as part of a name.
+    return (
+        subprocess.run(
+            ["git", *args],
+            cwd=root_of(repo),
+            input=text.encode(),
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+
+
+def forged_source(repo: git.Repo, entries: str, *, diverged: bool = True) -> str:
+    """Branch `feature` at a commit whose tree is `entries` (mktree input).
+
+    No git command writes a tree like this, but `git mktree` stores whatever
+    it is given, and a fetched commit can carry one. The tree keeps HEAD's
+    `test.txt`. With `diverged`, `main` gets a commit of its own, so merging
+    `feature` needs a merge commit; otherwise it fast-forwards. Returns HEAD's
+    sha.
+    """
+    test_blob = repo.git.rev_parse("HEAD:test.txt")
+    tree = git_input(repo, f"100644 blob {test_blob}\ttest.txt\n{entries}", "mktree")
+    forged = repo.git.commit_tree(tree, "-p", "HEAD", "-m", "forged")
+    repo.git.branch("feature", forged)
+    if not diverged:
+        return repo.head.commit.hexsha
+    return commit_file(repo, "main.txt", "main\n").hexsha
+
+
+def invalid_path(path: str) -> dict[str, Any]:
+    return tool_error(
+        "git_merge",
+        "Merge of 'feature' into 'main' refused: the source tracks an invalid "
+        f"path {path!r}. Nothing was changed.",
+    )
+
+
+async def test_merge_commit_refuses_a_source_path_with_a_dot_dot_component(
+    repo: git.Repo,
+):
+    # The check for ignored files refuses such a path before it touches the
+    # filesystem, instead of crashing while looking up its on-disk spelling.
+    blob = git_input(repo, "forged\n", "hash-object", "-w", "--stdin")
+    head = forged_source(repo, f"100644 blob {blob}\t..\n")
+
+    assert await merge(repo, "feature", fast_forward_only=False) == invalid_path("..")
+    assert_untouched(repo, head)
+
+
+@pytest.mark.parametrize(
+    ("diverged", "fast_forward_only"),
+    [(True, False), (False, False), (False, True)],
+    ids=["merge-commit", "fast-forward", "fast-forward-only"],
+)
+@pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+async def test_merge_answers_the_same_whatever_exists_outside(
+    repo: git.Repo, present: bool, diverged: bool, fast_forward_only: bool
+):
+    # A `..` directory in the source names a path outside the working tree.
+    # The reply must be the same whether or not anything is there, whether
+    # the tool's own check or git's would look first.
+    outside = root_of(repo).parent / "outside-name"
+    if present:
+        outside.write_text("outside\n")
+    blob = git_input(repo, "forged\n", "hash-object", "-w", "--stdin")
+    inner = git_input(repo, f"100644 blob {blob}\toutside-name\n", "mktree")
+    head = forged_source(repo, f"040000 tree {inner}\t..\n", diverged=diverged)
+
+    result = await merge(repo, "feature", fast_forward_only=fast_forward_only)
+
+    assert result == invalid_path("../outside-name")
+    assert_untouched(repo, head)
+    assert outside.exists() is present
+
+
+def test_on_disk_spelling_refuses_a_name_no_listing_holds(tmp_path: Path):
+    # `..` exists but is no entry of the directory: a clear error, not the
+    # bare StopIteration of an exhausted search.
+    with pytest.raises(ValueError, match=r"Invalid path '\.\./x'"):
+        _on_disk_spelling(tmp_path, "../x")
 
 
 @pytest.mark.parametrize("options", ["--no-commit", "--squash"])
