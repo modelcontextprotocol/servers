@@ -809,7 +809,75 @@ async function releaseLock(
 // stale while its holder is alive. Returns false once the lock holds another
 // token: it changed hands, and keeping it fresh would stop a crashed new
 // owner's lock from ever going stale.
-async function refreshLock(lockPath: string, token: string): Promise<boolean> {
+//
+// POSIX refreshes through one O_NOFOLLOW handle so the path is resolved once
+// (see below). Windows refreshes by name as the base implementation did, since
+// it does not honor a no-follow open. Exported for tests.
+export async function refreshLock(
+  lockPath: string,
+  token: string,
+): Promise<boolean> {
+  const noFollow = (fs.constants as { O_NOFOLLOW?: number }).O_NOFOLLOW;
+  // Windows does not honor a no-follow open: fs.constants.O_NOFOLLOW may be
+  // defined there (Node 24/26 expose it), but the open ignores it, and futimes
+  // on a read-only handle fails, so the single-handle path cannot work. Refresh
+  // by name there. Also fall back if the flag is absent, so the open below is
+  // never handed an undefined flag.
+  if (process.platform === "win32" || noFollow === undefined) {
+    return refreshLockByName(lockPath, token);
+  }
+
+  // The token is read and the timestamp set (futimes) through one open handle,
+  // so the path is resolved exactly once and there is no window to swap what
+  // the path names between the check and the touch. The directory holding the
+  // lock may be writable by other local users, so the path can be anything by
+  // the time a heartbeat fires:
+  //   - O_NOFOLLOW refuses a symlink (the open fails with ELOOP) rather than
+  //     following it to another file and stamping that file's times.
+  //   - O_NONBLOCK means a FIFO at the path opens at once instead of blocking
+  //     the heartbeat until someone writes the other end; the fstat below then
+  //     rejects it.
+  //   - The fstat rejects anything that is not a regular file (a FIFO, a
+  //     device, a directory): the lock this process created is a regular file.
+  const nonBlock = (fs.constants as { O_NONBLOCK?: number }).O_NONBLOCK ?? 0;
+  const openFlags = fs.constants.O_RDONLY | noFollow | nonBlock;
+
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(lockPath, openFlags);
+  } catch {
+    // ELOOP (a symlink), ENOENT (gone), or any other open failure: not a lock
+    // this process can safely refresh. A false return tells the caller the
+    // lock is no longer ours to keep fresh.
+    return false;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) {
+      return false;
+    }
+    if ((await handle.readFile("utf-8")) !== token) {
+      return false;
+    }
+    const now = new Date();
+    await handle.utimes(now, now);
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Refresh the lock by path: read the token, and if it still matches, stamp the
+// timestamp — in separate calls, as the base implementation did. Used on
+// Windows, which does not honor a no-follow open, so the single-handle
+// no-follow refresh cannot work there; holding one handle open across the
+// refresh would also block the rename and unlink the lock hand-off relies on.
+// Creating a symlink on Windows needs privilege, so the shared-directory swap
+// the no-follow path guards against does not arise the same way. Exported for
+// tests.
+export async function refreshLockByName(
+  lockPath: string,
+  token: string,
+): Promise<boolean> {
   if ((await fs.readFile(lockPath, "utf-8")) !== token) {
     return false;
   }

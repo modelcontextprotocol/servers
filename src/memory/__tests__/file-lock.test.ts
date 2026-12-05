@@ -337,23 +337,35 @@ describe("withFileLock", () => {
     let finish = () => {};
     const running: Promise<void>[] = [];
     try {
-      const realOpen = fs.open;
+      // The heartbeat refreshes through one open handle on POSIX (futimes on
+      // the handle) and by name on Windows (fs.utimes by path), so a refresh is
+      // observed on both: the wrapped handle's utimes and fs.utimes(lockPath).
+      // A judgment is still an isLockStale open with the "r" flag; the refresh
+      // open passes a numeric flag.
+      const realOpen = fs.open.bind(fs);
       let judgments = 0;
+      let refreshes = 0;
       vi.spyOn(fs, "open").mockImplementation((async (
         ...args: Parameters<typeof fs.open>
       ) => {
+        const handle = await realOpen(...args);
         if (args[0] === lockPath && args[1] === "r") {
           judgments++;
+        } else if (args[0] === lockPath && typeof args[1] === "number") {
+          const realUtimes = handle.utimes.bind(handle);
+          handle.utimes = (async (...a: Parameters<typeof handle.utimes>) => {
+            refreshes++;
+            return realUtimes(...a);
+          }) as typeof handle.utimes;
         }
-        return realOpen(...args);
+        return handle;
       }) as typeof fs.open);
-      const realUtimes = fs.utimes;
-      let refreshes = 0;
+      const realFsUtimes = fs.utimes.bind(fs);
       vi.spyOn(fs, "utimes").mockImplementation(async (...args) => {
-        await realUtimes(...args);
         if (args[0] === lockPath) {
           refreshes++;
         }
+        return realFsUtimes(...args);
       });
       const until = async (what: string, done: () => boolean) => {
         // performance.now is not faked, so this bound is real time.
@@ -431,26 +443,67 @@ describe("withFileLock", () => {
     // before the next beat; the operation outlives several beats.
     const opts = { staleMs: 200, timeoutMs: 5_000, retryMs: 5 };
     const old = new Date(Date.now() - 60_000);
-    const realUtimes = fs.utimes;
     let replaced!: () => void;
     const replacement = new Promise<void>((resolve) => (replaced = resolve));
-    const readFile = vi.spyOn(fs, "readFile");
-    const lockReads = () =>
-      readFile.mock.calls.filter(([file]) => file === lockPath).length;
+    // The heartbeat refreshes through one open handle on POSIX (handle.readFile
+    // + handle.utimes) and by name on Windows (fs.readFile + fs.utimes by
+    // path), so both are observed. lockReads counts the token read a refresh
+    // makes; refreshes counts the touch it makes. The retake is injected on the
+    // first refresh, whichever path makes it.
+    let lockReads = 0;
+    let refreshes = 0;
+    let retaken = false;
+    const realFsUtimes = fs.utimes.bind(fs);
     // Our first heartbeat refreshes our own lock; right after it, another
     // process breaks the lock as stale and re-takes it with its own token.
-    // Reads are counted from just before it, inside the heartbeat, not from when
-    // the operation resumes: on a slow runner the next beat can read the lock
-    // before then, and clearing later would wipe that read (#5634).
-    const utimes = vi
-      .spyOn(fs, "utimes")
-      .mockImplementationOnce(async (...args) => {
-        await realUtimes(...args);
-        readFile.mockClear();
+    // Reads are counted from just after that refresh (reset below), so the
+    // next beat's read of the new token is what the wait sees (#5634).
+    const onRefresh = async () => {
+      refreshes++;
+      if (!retaken) {
+        retaken = true;
+        lockReads = 0;
         await fs.writeFile(lockPath, "someone else");
-        await realUtimes(lockPath, old, old);
+        await realFsUtimes(lockPath, old, old);
         replaced();
-      });
+      }
+    };
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, "open").mockImplementation((async (
+      ...args: Parameters<typeof fs.open>
+    ) => {
+      const handle = await realOpen(...args);
+      if (args[0] === lockPath && typeof args[1] === "number") {
+        const realRead = handle.readFile.bind(handle);
+        handle.readFile = (async (...a: Parameters<typeof handle.readFile>) => {
+          lockReads++;
+          return realRead(...a);
+        }) as typeof handle.readFile;
+        const realUtimes = handle.utimes.bind(handle);
+        handle.utimes = (async (...a: Parameters<typeof handle.utimes>) => {
+          await realUtimes(...a);
+          await onRefresh();
+        }) as typeof handle.utimes;
+      }
+      return handle;
+    }) as typeof fs.open);
+    const realFsReadFile = fs.readFile.bind(fs);
+    vi.spyOn(fs, "readFile").mockImplementation((async (
+      ...args: Parameters<typeof fs.readFile>
+    ) => {
+      if (args[0] === lockPath) {
+        lockReads++;
+      }
+      return realFsReadFile(...args);
+    }) as typeof fs.readFile);
+    vi.spyOn(fs, "utimes").mockImplementation(async (...args) => {
+      if (args[0] === lockPath) {
+        await realFsUtimes(...args);
+        await onRefresh();
+        return;
+      }
+      return realFsUtimes(...args);
+    });
 
     await withFileLock(
       lockPath,
@@ -458,21 +511,21 @@ describe("withFileLock", () => {
         await replacement;
         // Only the first heartbeat, on our own lock, refreshes the file: the
         // next one reads the new owner's token and stops the interval, so the
-        // beats after it do not even read the file. The next beat is waited
+        // beats after it do not even reach the touch. The next beat is waited
         // for rather than timed, so a slow runner only makes this take longer.
-        await vi.waitFor(() => expect(lockReads()).toBeGreaterThan(0), {
+        await vi.waitFor(() => expect(lockReads).toBeGreaterThan(0), {
           timeout: 5_000,
           interval: 10,
         });
-        expect(utimes).toHaveBeenCalledTimes(1);
-        const reads = lockReads();
+        expect(refreshes).toBe(1);
+        const reads = lockReads;
         await new Promise((resolve) => setTimeout(resolve, 350));
-        expect(lockReads()).toBe(reads);
+        expect(lockReads).toBe(reads);
       },
       opts,
     );
 
-    expect(utimes).toHaveBeenCalledTimes(1);
+    expect(refreshes).toBe(1);
     expect(await fs.readFile(lockPath, "utf-8")).toBe("someone else");
     const { mtimeMs } = await fs.stat(lockPath);
     expect(mtimeMs).toBeLessThan(Date.now() - 30_000);
