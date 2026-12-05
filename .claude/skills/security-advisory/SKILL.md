@@ -258,6 +258,110 @@ reviewed there is the diff that lands. It is where the review happens; it is
 **not merged**. The same branch is pushed to this repository and merged
 through a public PR (step 5), and the fork's PR is then closed.
 
+#### One advisory per branch, cut from `origin/v2/main`
+
+⚠️ **Each private fork is visible to its own advisory's collaborators**, which
+normally include that advisory's reporter, and to no one else on another
+advisory. Whatever a fork holds is disclosed to everyone who can see it:
+
+- **Every fix branch is cut from `origin/v2/main`**, never from another
+  advisory's fix branch, and it never merges one. A branch stacked on another
+  fix makes its fork PR show that fix too, to a reporter who is not on that
+  other advisory.
+- **A fork PR's diff, body and commit messages hold only its own advisory's
+  fix and name no other advisory**, not even to say how the fixes relate. A PR
+  body's edit history keeps text you later remove.
+- **A combined fix for several advisories is allowed only when they share the
+  same reporters.** Compare each advisory's reporter credits (`type`
+  `reporter` only, since other credit types are not reporters), and combine
+  only when the lists match; otherwise each advisory gets its own branch, even
+  when the fixes overlap:
+
+  ```sh
+  for GHSA in <GHSA_ID> <GHSA_ID>; do
+    gh api repos/modelcontextprotocol/servers/security-advisories/$GHSA \
+      --jq '[.credits_detailed[] | select(.type == "reporter") | .user.login]
+            | unique | join(",")'
+  done
+  ```
+
+#### Cut the branch, and push it only to its fork
+
+```sh
+GHSA=<GHSA_ID>
+ID=$(tr '[:upper:]' '[:lower:]' <<<"$GHSA")        # ghsa-xxxx-yyyy-zzzz
+BRANCH="v2/fix/$ID"
+git fetch origin v2/main
+git worktree add --no-track "../$(basename "$PWD")-$ID" -b "$BRANCH" origin/v2/main
+```
+
+- ⚠️ **`--no-track` is part of the step.** Without it the branch tracks
+  `origin`, so a `git push -u` or a `git push origin HEAD` publishes the fix to
+  this public repository. On a branch made without it, run
+  `git branch --unset-upstream "$BRANCH"`. An explicit `git push origin <ref>`
+  still works with no upstream, so this is a backstop; the rule is the push
+  below.
+- ⚠️ **Push to a fork by its full URL, never through a named remote.** Every
+  worktree of a checkout shares one git config, so a remote added in one is
+  visible in all of them, and a generic name pointing at one advisory's fork
+  can carry another advisory's fix into it. Add no remotes for forks; remove
+  any that exist (`git remote -v`, then `git remote remove <name>`).
+
+Before **every** push, check that the id in the branch name, the fork and the
+advisory the commits fix are the same one, and read the commits you are about
+to push:
+
+```sh
+GHSA=<GHSA_ID>
+ID=$(tr '[:upper:]' '[:lower:]' <<<"$GHSA")
+BRANCH="v2/fix/$ID"
+FORK=$(gh api repos/modelcontextprotocol/servers/security-advisories/$GHSA \
+  --jq '.private_fork.full_name // empty') || FORK=
+git log --oneline origin/v2/main..HEAD    # only this advisory's fix, no other's
+if [ "$FORK" = "modelcontextprotocol/servers-$ID" ] \
+  && [ "$(git branch --show-current)" = "$BRANCH" ]; then
+  git push "https://github.com/$FORK.git" "HEAD:refs/heads/$BRANCH"
+else
+  echo "branch, fork and advisory do not match; nothing pushed" >&2
+fi
+```
+
+#### Fixes that touch the same code: order them without stacking
+
+When several advisories need changes to the same code, the order they land in
+is enforced in two places, neither of which stacks one branch on another:
+
+1. **A local rollup branch, never pushed.** In a detached worktree from
+   `origin/v2/main`, merge the fix branches in the order they will land, and
+   run the gate on the result:
+
+   ```sh
+   git fetch origin v2/main
+   git worktree add --detach "../$(basename "$PWD")-rollup-<server>" origin/v2/main
+   cd "../$(basename "$PWD")-rollup-<server>"
+   git merge --no-edit v2/fix/<first-id>
+   git merge --no-edit v2/fix/<second-id>        # … in landing order
+   npm install && npm run local:gate
+   ```
+
+   Detached, it has no branch that a push could publish. **Never fix anything
+   in the rollup**: a failure or a conflict is fixed in the branch it came
+   from, in its fork. A conflict between two fixes marks a pair that must land
+   in order, and the later one resolves it when it catches up (below).
+2. **The order the public PRs land in** (step 5). Each later PR merges
+   `origin/v2/main` into its branch once its predecessor has merged, and runs
+   the gate again before it is pushed.
+
+#### If a branch was pushed stacked, or to the wrong fork
+
+Force-pushing a rebuilt branch and editing the PR body do not undo it: the
+earlier commit stays reachable by its SHA and in the PR's timeline, and the
+body keeps its edit history. The clean recovery is for an **admin to delete
+that temporary fork** (it needs the `delete_repo` scope, below) and for a new
+one to be created (the POST above), into which the rebuilt branch is pushed.
+Tell a maintainer which advisories the exposure reached; whether to accept it
+instead is their decision.
+
 ⚠️ **Move the card as the work moves.** `In Progress` when the fix is started,
 `In Review` when the fork's PR is open. The fork is invisible to everyone not on
 the advisory, so this card is the only place the rest of the team can see the
@@ -531,6 +635,7 @@ shipped:
 | Listing | `GET repos/{owner}/{repo}/security-advisories`, 30 per page, so always `--paginate` |
 | Private fork | `POST …/security-advisories/{ghsa_id}/forks` → `202`, a private repo `servers-ghsa-xxxx-yyyy-zzzz` (lowercase) in the org; exact name in `.private_fork.full_name` |
 | Fork idempotency | Read `.private_fork` first; the POST creates, it does not probe |
+| Fork visibility | Each fork is visible to its own advisory's collaborators only, so a fix branch is cut from `origin/v2/main`, never stacked on another advisory's, and pushed by the fork's full URL (step 4) |
 | Fork deletion | Needs the `delete_repo` OAuth scope, which a default `gh` token lacks. **Publishing deletes the fork** on its own: the repo returns `404` and `.private_fork` reads `null` |
 | Publishing blocked | An open PR in the private fork disables **Publish advisory**; close it once its head is on `v2/main` (step 5) |
 | Comments | **No API at all**, REST or GraphQL; UI-only |
