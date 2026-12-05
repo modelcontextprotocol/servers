@@ -19,9 +19,11 @@
 # the session or calls back to the client (roots, sampling, elicitation,
 # logging), so nothing differs between them.
 
+import atexit
 import logging
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -30,7 +32,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from functools import wraps
+from functools import cache, wraps
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, Any, ParamSpec
@@ -770,11 +772,12 @@ def _rewrite_tree(
 
     The same holds for where git operates (#5599). `open_repo` checked the
     directories git uses against `allowed_repository` (`--repository`) before
-    the write, and the write can move them: a `.git/config` that is a link to
-    a tracked file gains a `core.worktree` naming a directory outside, and
-    the next git command that writes the tree (the `git merge --abort` after
-    a conflict) writes there instead. So `validate_opened_repo` runs again
-    too, after the drivers are read, as at open. A repository that no longer
+    the write, and the write can change the configuration that decides them
+    (above). `_pin_git_locations` keeps configuration read later from moving
+    them, but the write can also change what the git directory and the index
+    hold. So
+    `validate_opened_repo` runs again too, after the drivers are read, as at
+    open (it sees the pinned directories). A repository that no longer
     passes stops the call the same way: no git command can be trusted to
     stay inside, the cleanup included, so the tree stays as written.
     """
@@ -1494,6 +1497,20 @@ def _is_submodule_of(
     return (git_dir / named).resolve() == allowed
 
 
+@cache
+def _no_work_tree() -> Path:
+    """A working tree for a bare repository, which git reports but never uses.
+
+    Git refuses every command that needs a working tree when `GIT_WORK_TREE`
+    is not a directory, as it does in a bare repository. The path is a name
+    nothing creates, in a directory of the server's own (0700, made once and
+    removed at exit), so that no other user can make it a directory.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="mcp-git-no-work-tree-"))
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return directory.resolve() / "none"
+
+
 def validate_opened_repo(
     repo: git.Repo, repo_path: Path, allowed_repository: Path | None
 ) -> None:
@@ -1548,7 +1565,17 @@ def validate_opened_repo(
         "--git-common-dir",
         "--is-bare-repository",
     ).splitlines()
-    working_trees = [] if bare == "true" else [repo.git.rev_parse("--show-toplevel")]
+    toplevel = None if bare == "true" else repo.git.rev_parse("--show-toplevel")
+    no_work_tree = _no_work_tree()
+    if (
+        toplevel is not None
+        and Path(toplevel).resolve() == no_work_tree
+        and not no_work_tree.is_dir()
+    ):
+        # A bare repository under `_pin_git_locations`: git reports the
+        # pinned path as its working tree, but uses none.
+        bare, toplevel = "true", None
+    working_trees = [] if toplevel is None else [toplevel]
     if repo.working_tree_dir is not None:
         working_trees.append(str(repo.working_tree_dir))
     for working_tree in map(Path, working_trees):
@@ -2498,6 +2525,24 @@ class _LiteralGit(git.Git):
 
     def __init__(self, working_dir: str | os.PathLike[str] | None = None) -> None:
         super().__init__(None if working_dir is None else Path(working_dir))
+        self._pinned: frozenset[str] = frozenset()
+
+    def pin(self, **variables: str) -> None:
+        """Set `variables` for every git command this runs, for good.
+
+        They describe where this repository is (`_pin_git_locations`), so
+        they are not reported by `environment()`: a git run for another
+        repository built from it (`_submodule_drivers`) must not inherit them.
+        """
+        self.update_environment(**variables)
+        self._pinned |= frozenset(variables)
+
+    def environment(self) -> dict[str, str]:
+        return {
+            name: value
+            for name, value in super().environment().items()
+            if name not in self._pinned
+        }
 
 
 class _LiteralRepo(git.Repo):
@@ -2510,6 +2555,43 @@ class _LiteralRepo(git.Repo):
     """
 
     GitCommandWrapperType = _LiteralGit
+
+
+def _pin_git_locations(repo: git.Repo, allowed_repository: Path | None) -> None:
+    """Fix where git works for the rest of the call, before it is checked.
+
+    The git directory, common directory and working tree git resolves when
+    the call opens the repository are pinned for every git command of the
+    call (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, which outrank the
+    configuration and the `.git` and `commondir` files), so configuration
+    read later cannot move them. `validate_opened_repo`, run next, checks
+    exactly what is pinned. A bare repository has no working tree to pin,
+    and no git setting keeps one from being configured later, so its working
+    tree is pinned to `_no_work_tree()`, where git refuses a command that
+    needs one, as in any bare repository. Git clears all three for the git it
+    runs inside a submodule, which finds the submodule's own repository as
+    before.
+
+    Only under `--repository`, where there is a boundary to keep.
+    """
+    if allowed_repository is None:
+        return
+    git_dir, common_dir, bare = repo.git.rev_parse(
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--is-bare-repository",
+    ).splitlines()
+    work_tree = (
+        _no_work_tree() if bare == "true" else repo.git.rev_parse("--show-toplevel")
+    )
+    # open_repo opens every repository as a _LiteralRepo.
+    assert isinstance(repo.git, _LiteralGit)
+    repo.git.pin(
+        GIT_DIR=str(Path(git_dir).resolve()),
+        GIT_COMMON_DIR=str(Path(common_dir).resolve()),
+        GIT_WORK_TREE=str(Path(work_tree).resolve()),
+    )
 
 
 def server_instructions(repository: Path | None) -> str | None:
@@ -2590,6 +2672,7 @@ def create_server(repository: Path | None) -> MCPServer:
             # First, so that no git command run for the repository, the
             # confinement checks' included, runs a program it names.
             harden_repo(repo)
+            _pin_git_locations(repo, repository)
             validate_opened_repo(repo, path, repository)
             if repository is not None:
                 # Last, once the directories it links to have been checked.
