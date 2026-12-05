@@ -16,6 +16,7 @@ on Windows; the tests of `harden_repo` itself run everywhere.
 import os
 import shlex
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -340,6 +341,139 @@ async def test_signing_program_never_runs(repo: git.Repo, payload: Payload):
             "source_branch": "feature",
             "fast_forward_only": False,
         },
+    )
+
+    assert result["isError"] is False, result
+    assert payload.runs() == []
+
+
+def signed_tag_of(repo: git.Repo, revision: str, armor: str) -> None:
+    """A tag carrying a fake `armor` signature, stored at `refs/tags/<sha>`.
+
+    git_merge hands git the merged commit's sha, which git also reads as a
+    ref name: with `merge.log`, the merge message lists the tag found there
+    and verifies its signature.
+    """
+    sha = repo.git.rev_parse(revision)
+    tag = git_input(
+        repo,
+        f"object {sha}\ntype commit\ntag t\ntagger T <t@example.com> 0 +0000\n"
+        f"\nmessage\n-----BEGIN {armor}-----\nAAAA\n-----END {armor}-----\n",
+        "mktag",
+    )
+    repo.git.update_ref(f"refs/tags/{sha}", tag)
+
+
+def git_input(repo: git.Repo, text: str, *args: str) -> str:
+    """Run `git <args>` in `repo` with `text` on its standard input."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=root_of(repo),
+        input=text,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("armor", "program_key"),
+    [
+        ("PGP SIGNATURE", "gpg.program"),
+        ("PGP SIGNATURE", "gpg.openpgp.program"),
+        ("SIGNED MESSAGE", "gpg.x509.program"),
+        ("SSH SIGNATURE", "gpg.ssh.program"),
+    ],
+)
+@pytest.mark.parametrize("fast_forward_only", [True, False])
+async def test_merge_log_never_runs_the_signing_program(
+    repo: git.Repo,
+    payload: Payload,
+    armor: str,
+    program_key: str,
+    fast_forward_only: bool,
+):
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    repo.git.checkout("-b", "feature")
+    commit_file(repo, "feature.txt", "feature\n")
+    repo.git.checkout("main")
+    if not fast_forward_only:
+        commit_file(repo, "main.txt", "main\n")
+    signed_tag_of(repo, "feature", armor)
+    repo.git.config("merge.log", "true")
+    repo.git.config(program_key, str(gpg))
+    allowed = payload.script.parent / "allowed_signers"
+    allowed.write_text("")
+    repo.git.config("gpg.ssh.allowedSignersFile", str(allowed))
+
+    result = await call(
+        "git_merge",
+        {
+            "repo_path": str(root_of(repo)),
+            "source_branch": "feature",
+            "fast_forward_only": fast_forward_only,
+        },
+    )
+
+    assert result["isError"] is False, result
+    assert payload.runs() == []
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("armor", "program_key"),
+    [
+        ("PGP SIGNATURE", "gpg.program"),
+        ("PGP SIGNATURE", "gpg.openpgp.program"),
+        ("SIGNED MESSAGE", "gpg.x509.program"),
+        ("SSH SIGNATURE", "gpg.ssh.program"),
+    ],
+)
+def test_no_verification_runs_the_repositorys_signing_program(
+    repo: git.Repo, payload: Payload, armor: str, program_key: str
+):
+    # Whatever makes git verify a signature (here `git verify-tag`, which no
+    # tool runs), the program is the null device, not the repository's.
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    signed_tag_of(repo, "HEAD", armor)
+    repo.git.config(program_key, str(gpg))
+    allowed = payload.script.parent / "allowed_signers"
+    allowed.write_text("")
+    repo.git.config("gpg.ssh.allowedSignersFile", str(allowed))
+    harden_repo(repo)
+
+    with pytest.raises(git.GitCommandError):
+        repo.git.verify_tag(f"refs/tags/{repo.head.commit.hexsha}")
+
+    assert payload.runs() == []
+
+
+@posix_only
+async def test_branch_sorted_by_signature_never_runs_the_signing_program(
+    repo: git.Repo, payload: Payload
+):
+    gpg = payload.script.parent / "gpg.sh"
+    gpg.write_text(f"#!/bin/sh\n{payload.command('gpg')}\nexit 1\n")
+    gpg.chmod(gpg.stat().st_mode | stat.S_IEXEC)
+    # A branch whose tip carries a fake signature header.
+    head = repo.git.cat_file("commit", "HEAD")
+    tree, rest = head.split("\n", 1)
+    signed = (
+        f"{tree}\n{rest.split(chr(10) + chr(10), 1)[0]}\n"
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n AAAA\n -----END PGP SIGNATURE-----\n"
+        "\nsigned\n"
+    )
+    sha = git_input(repo, signed, "hash-object", "-t", "commit", "-w", "--stdin")
+    repo.git.branch("signed", sha)
+    set_config(repo, branch__sort="signature", gpg__program=str(gpg))
+
+    result = await call(
+        "git_branch", {"repo_path": str(root_of(repo)), "branch_type": "all"}
     )
 
     assert result["isError"] is False, result
