@@ -45,11 +45,12 @@ async def show(root: Path, repo_path: Path, revision: str) -> dict[str, Any]:
 
 
 def refused(result: dict[str, Any], used: Path) -> bool:
+    """The refusal of a git directory outside, which never names `used`."""
     text = result["content"][0]["text"]
     return (
         result["isError"] is True
-        and f"uses '{used}'" in text
-        and "which is outside the allowed repository" in text
+        and "uses a git directory outside the allowed repository" in text
+        and str(used) not in text
         and OUTSIDE_TEXT not in text
     )
 

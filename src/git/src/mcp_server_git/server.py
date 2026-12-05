@@ -25,7 +25,7 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -1280,19 +1280,31 @@ def validate_opened_repo(
     GitPython's (which some tools read directly) are checked: GitPython does
     not apply `core.worktree`, so the two can differ.
 
+    A git directory or common directory inside the allowed repository must
+    lie under a `.git` component of its path (`.git`, `.git/worktrees/<name>`,
+    `.git/modules/<name>`), which git never checks out into. Anywhere else it
+    is a working-tree path, and a checkout can put a link there (a tracked
+    `store/logs/HEAD`) before git writes through it in the same command. A
+    bare repository has no working tree, so its own directory is allowed.
+
     Git also reaches past those directories from inside them, so
-    `_check_git_dir_contents` holds what they contain to the same boundary,
-    and `_check_index_entries` the paths the index names in the working tree.
+    `_check_git_dir_contents` holds the links they contain to those git
+    directories themselves, and `_check_index_entries` the paths the index
+    names in the working tree.
+
+    A refusal names only `repo_path` and what kind of directory was refused,
+    never where git resolved it: that would tell the client where a link it
+    cannot read leads.
     """
     if allowed_repository is None:
         return
 
     allowed = allowed_repository.resolve()
 
-    def outside(used: Path) -> ValueError:
+    def outside(kind: str) -> ValueError:
         return ValueError(
-            f"Repository path '{repo_path}' uses '{used}', which is outside the "
-            f"allowed repository '{allowed_repository}'"
+            f"Repository path '{repo_path}' uses a {kind} outside the allowed "
+            f"repository '{allowed_repository}'"
         )
 
     git_dir, common_dir, bare = repo.git.rev_parse(
@@ -1306,7 +1318,7 @@ def validate_opened_repo(
         working_trees.append(str(repo.working_tree_dir))
     for working_tree in map(Path, working_trees):
         if not working_tree.resolve().is_relative_to(allowed):
-            raise outside(working_tree)
+            raise outside("working tree")
 
     git_dirs = [Path(git_dir), Path(repo.git_dir)]
     common_dirs = [Path(common_dir), Path(repo.common_dir)]
@@ -1326,10 +1338,24 @@ def validate_opened_repo(
             and all(p.resolve() == own[1] for p in common_dirs)
         )
         if not is_own:
-            raise outside(escaped[0])
+            raise outside("git directory")
 
-    for directory in {p.resolve() for p in git_dirs + common_dirs}:
-        _check_git_dir_contents(repo_path, directory, allowed, outside)
+    if bare != "true" and any(
+        p.resolve().is_relative_to(allowed)
+        and not any(
+            part.lower() == ".git" for part in p.resolve().relative_to(allowed).parts
+        )
+        for p in git_dirs + common_dirs
+    ):
+        raise ValueError(
+            f"Repository path '{repo_path}' uses a git directory that is not under "
+            "a .git directory, where a checkout can write into it: not allowed "
+            "with --repository"
+        )
+
+    admitted = {p.resolve() for p in git_dirs + common_dirs}
+    for directory in admitted:
+        _check_git_dir_contents(repo_path, directory, admitted)
 
     if bare != "true":
         _check_index_entries(repo, repo_path)
@@ -1484,20 +1510,23 @@ def _read_own_objects_for_call(repo: git.Repo) -> None:
 
 
 def _check_git_dir_contents(
-    repo_path: Path,
-    directory: Path,
-    allowed: Path,
-    outside: Callable[[Path], ValueError],
+    repo_path: Path, directory: Path, admitted: Collection[Path]
 ) -> None:
-    """Refuse what in a git directory leads git outside the allowed repository.
+    """Refuse what in a git directory leads git outside it.
+
+    `admitted` holds the git directories `validate_opened_repo` accepted for
+    the repository (its git directory and common directory, resolved);
+    `directory` is one of them.
 
     - An alternate object store (`objects/info/alternates`, and
       `http-alternates`), of any kind: under `--repository`, a repository
       reads only its own objects.
-    - A symbolic link that resolves outside both the allowed repository and
-      `directory` itself: a link at `objects`, `refs`, `index`, `HEAD` or
-      anything else in a git directory is followed by git, for reading and
-      for writing (a linked `index` takes git_add's writes elsewhere).
+    - A symbolic link that resolves outside every admitted git directory: a
+      link at `objects`, `refs`, `logs`, `index`, `HEAD`, `hooks` or anything
+      else in a git directory is followed by git, for reading and for writing.
+      Leading into the working tree is not enough: a checkout can put a link
+      to anywhere at that spot before git writes through it in the same
+      command (a reflog appended through `logs` into the working tree).
     - A directory that resolves outside them, which is what a Windows
       directory junction is: `is_symlink()` is false for one and `is_dir()`
       true, and git follows it as it follows a link. Every directory is
@@ -1505,13 +1534,18 @@ def _check_git_dir_contents(
       (`is_junction()` exists only from Python 3.12): an ordinary directory
       resolves to itself, inside the directory being walked, and passes.
 
+    `hooks` gets no exemption: no hook runs (`HARDENED_CONFIG`), but git
+    writes through a `hooks` link like any other (a reflog, when `logs`
+    leads back into the git directory and a branch is named `hooks`).
+
     A link or directory that is allowed is walked where it resolves, since
     git follows it there and on into any link inside it; each directory is
     walked once, so a cycle of links ends, and one whose target is gone
     (a dangling link or junction) is not walked.
 
-    `hooks` is not walked: no hook runs (`HARDENED_CONFIG`), so a hooks
-    directory linked to a shared one elsewhere is harmless.
+    A refusal names the entry found in the git directory, never where it
+    resolves: resolving follows every link on the way, including ones that
+    are not the repository's, and the server would report where they lead.
     """
     for name in _ALTERNATES:
         alternates = directory / "objects" / "info" / name
@@ -1528,20 +1562,28 @@ def _check_git_dir_contents(
     visited = {directory}
     while pending:
         current = pending.pop()
-        with os.scandir(current) as entries:
-            for entry in entries:
-                if current == directory and entry.name == "hooks":
-                    continue
-                if not (entry.is_symlink() or entry.is_dir()):
-                    continue
-                target = Path(entry.path).resolve()
-                if not (
-                    target.is_relative_to(allowed) or target.is_relative_to(directory)
-                ):
-                    raise outside(target)
-                if target.is_dir() and target not in visited:
-                    visited.add(target)
-                    pending.append(target)
+        try:
+            with os.scandir(current) as scan:
+                entries = list(scan)
+        except OSError as err:
+            raise ValueError(
+                f"Repository path '{repo_path}' has '{current}' in its git "
+                f"directory, which cannot be read ({err.strerror}): not allowed "
+                "with --repository"
+            ) from err
+        for entry in entries:
+            if not (entry.is_symlink() or entry.is_dir()):
+                continue
+            target = Path(entry.path).resolve()
+            if not any(target.is_relative_to(d) for d in admitted):
+                raise ValueError(
+                    f"Repository path '{repo_path}' has '{entry.path}' in its "
+                    "git directory, which leads outside it: not allowed "
+                    "with --repository"
+                )
+            if target.is_dir() and target not in visited:
+                visited.add(target)
+                pending.append(target)
 
 
 def git_branch(
