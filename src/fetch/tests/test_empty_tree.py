@@ -42,8 +42,12 @@ ARTICLE = """<html><head><title>Article</title></head><body><article>
 
 
 @pytest.fixture
-def bs4_413_append(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``Tag.append`` index the elements it inserted, as beautifulsoup4 4.13 does."""
+def bs4_413_append(monkeypatch: pytest.MonkeyPatch, in_process_worker: None) -> None:
+    """Make ``Tag.append`` index the elements it inserted, as beautifulsoup4 4.13 does.
+
+    The extractor runs in the simplification worker, so the worker's job runs
+    in-process, where the patch applies.
+    """
     original = Tag.append
 
     def append(self: Tag, tag: Any) -> Any:

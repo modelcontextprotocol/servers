@@ -38,9 +38,6 @@ from typing import Annotated, Any
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 
 import httpx
-import markdownify
-import readabilipy.simple_json
-from bs4 import BeautifulSoup, Tag
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult, ServerMiddleware
 from mcp.server.mcpserver.exceptions import ToolError
@@ -49,6 +46,7 @@ from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
 from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
+from . import simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
 from .pinning import pin_direct_connections
 from .readability_js import extract_article
@@ -58,7 +56,6 @@ from .timeout import (
     MIN_TIMEOUT_MS,
     timeout_ms_from_env,
 )
-from .title import with_page_title
 from .transport import run
 
 # The version this server reports in serverInfo, read from the installed
@@ -229,120 +226,8 @@ def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
             )
 
 
-def _readability_content(html: str) -> str:
-    """readabilipy's pure-Python simplified HTML for ``html``, or "" when it has none.
-
-    Readability.js is not run through readabilipy (see `readability_js`), so
-    this only ever asks it for its pure-Python extractor, which starts no process.
-    """
-    try:
-        ret = readabilipy.simple_json.simple_json_from_html_string(
-            html, use_readability=False
-        )
-    except IndexError:
-        # readabilipy's pure-Python extractor wraps its simplified tree with
-        # `Tag.append`, which beautifulsoup4 4.13 implements as
-        # `self.insert(...)[0]`. A page that simplifies to nothing (an SPA
-        # shell, an empty body) inserts nothing, so that index raises (#5158).
-        # Under beautifulsoup4 <= 4.12 the same page comes back as an empty
-        # tree, reported by the caller as this same failure.
-        return ""
-    return ret["content"] or ""
-
-
-def _hiding_declaration(declaration: str) -> bool:
-    """Whether one inline-style declaration is one Readability.js treats as hidden."""
-    prop, _, value = declaration.partition(":")
-    # Lowercased first: CSS keywords, `!important` included, ignore case.
-    value = value.lower().replace("!important", "").strip()
-    return (prop.strip().lower(), value) in {
-        ("display", "none"),
-        ("visibility", "hidden"),
-    }
-
-
-def _is_hidden(tag: Tag) -> bool:
-    """Whether Readability.js drops ``tag`` as invisible (its `_isProbablyVisible`)."""
-    if tag.has_attr("hidden") or tag.get("aria-hidden") == "true":
-        return True
-    return any(_hiding_declaration(d) for d in str(tag.get("style", "")).split(";"))
-
-
-# Hidden page furniture that is expected to stay hidden (a collapsed menu, a
-# closed dialog): never a hydration container, so never unhidden.
-_PAGE_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "menu", "dialog"})
-_PAGE_CHROME_ROLES = frozenset(
-    {
-        "navigation",
-        "banner",
-        "contentinfo",
-        "complementary",
-        "menu",
-        "menubar",
-        "dialog",
-        "alertdialog",
-    }
-)
-
-
-def _is_page_chrome(tag: Tag) -> bool:
-    return tag.name in _PAGE_CHROME_TAGS or tag.get("role") in _PAGE_CHROME_ROLES
-
-
-def _text_length(html: Tag) -> int:
-    """The length of the text in ``html``, whitespace collapsed."""
-    return len(" ".join(html.get_text(" ").split()))
-
-
-def _recover_hidden_content(html: str, content: str) -> str:
-    """Re-extract a page whose content Readability.js dropped as hidden (#3878).
-
-    Progressive server-side rendering streams a visible loading shell first,
-    then the real page in a container hidden (``visibility: hidden``,
-    ``display: none``, ``hidden``) until the client hydrates it. Readability.js
-    discards hidden nodes, so only the shell's text survived. When a hidden
-    element holds more text than the whole extraction, those elements are
-    unhidden and Readability.js runs again; the second result is kept only if
-    it has more text. A page whose hidden elements are smaller than its
-    extracted content, or are page furniture (navigation, menus, dialogs), is
-    returned exactly as before, from the one Readability.js run.
-    """
-    extracted = _text_length(BeautifulSoup(content, "html.parser"))
-    soup = BeautifulSoup(html, "html.parser")
-    larger = [
-        tag
-        for tag in soup.find_all(_is_hidden)
-        # Outermost only: unhiding a container exposes what it holds, and
-        # anything hidden inside it stays hidden.
-        if not any(_is_hidden(parent) for parent in tag.parents)
-        # Furniture, or anything inside it (`<nav><div hidden>`), stays hidden.
-        and not _is_page_chrome(tag)
-        and not any(_is_page_chrome(parent) for parent in tag.parents)
-        and _text_length(tag) > extracted
-    ]
-    if not larger:
-        return content
-    for tag in larger:
-        del tag["hidden"]
-        del tag["aria-hidden"]
-        style = [
-            d
-            for d in str(tag.get("style", "")).split(";")
-            if not _hiding_declaration(d)
-        ]
-        tag["style"] = ";".join(style)
-    recovered = extract_article(str(soup))
-    # None: this second run failed or timed out, so keep the first result.
-    if (
-        recovered is not None
-        and _text_length(BeautifulSoup(recovered, "html.parser")) > extracted
-    ):
-        return recovered
-    return content
-
-
 def extract_content_from_html(html: str, use_readability_js: bool = True) -> str:
-    """Extract and convert HTML content to Markdown format.
+    """The page ``html`` as Markdown, with its title on top, for the model.
 
     Args:
         html: Raw HTML content to process
@@ -352,33 +237,29 @@ def extract_content_from_html(html: str, use_readability_js: bool = True) -> str
             False always uses the pure-Python extractor, so no Node.js (or
             npm) process is started (#4199).
 
-    Synchronous and possibly slow (a Node.js subprocess, up to its timeout):
-    `fetch_url` runs it in a worker thread, off the event loop (#5306).
+    Readability.js runs here, under its own timeout; everything else runs in
+    the worker process in `simplify`, under a time limit and a memory limit,
+    and its Markdown is capped (see there). The page goes to the worker on a
+    pipe, so the pure-Python path needs no writable filesystem. Synchronous
+    and possibly slow: `fetch_url` runs it in a worker thread, off the event
+    loop (#5306).
 
     Returns:
-        Simplified markdown version of the content
+        The Markdown, or `simplify.FAILED` when the page could not be simplified
     """
-    failed = "<error>Page failed to be simplified from HTML</error>"
-    content_html = extract_article(html) if use_readability_js else None
-    if content_html is not None:
-        # Only Readability.js drops hidden elements; the pure-Python extractor
-        # keeps them, so its result never needs recovering.
-        content_html = _recover_hidden_content(html, content_html)
-    else:
-        content_html = _readability_content(html)
-    if not content_html:
-        return failed
-    content = markdownify.markdownify(
-        content_html,
-        heading_style=markdownify.ATX,
-    )
-    # Without Node, readabilipy's pure-Python extractor never returns empty
-    # content: an empty page comes back as "<div></div>", which converts to an
-    # empty string. Report that as the same simplification failure the Node
-    # path reports, rather than letting it reach pagination as an exhausted page.
-    if not content.strip():
-        return failed
-    return content
+    article = extract_article(html) if use_readability_js else None
+    first = simplify.run_worker(html, article)
+    if first is None:
+        return simplify.FAILED
+    # The page hides more text than Readability.js extracted (#3878): run it
+    # again with that content shown, and keep whichever result has more text.
+    # If either second run fails, the first result stands.
+    recovered = extract_article(first.unhidden) if first.unhidden is not None else None
+    if recovered is not None:
+        second = simplify.run_worker(html, article, recovered)
+        if second is not None:
+            return second.markdown
+    return first.markdown
 
 
 def get_robots_txt_url(url: str) -> str:
@@ -1054,7 +935,7 @@ async def fetch_url(
         content = await asyncio.to_thread(
             extract_content_from_html, page_raw, use_readability_js
         )
-        return await asyncio.to_thread(with_page_title, page_raw, content), ""
+        return content, ""
 
     # A response with no Content-Type would otherwise leave an empty slot here.
     declared_type = content_type or "(not declared)"

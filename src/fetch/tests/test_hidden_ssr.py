@@ -27,7 +27,7 @@ from bs4 import BeautifulSoup
 from mcp.types import CallToolResult
 
 import mcp_server_fetch.server as server_module
-from mcp_server_fetch.server import _is_hidden
+from mcp_server_fetch.simplify import _is_hidden
 
 from .harness import FakeWeb, connect
 
@@ -49,11 +49,13 @@ def ssr_page(hiding: str) -> str:
 
 
 @pytest.fixture
-def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def calls(monkeypatch: pytest.MonkeyPatch, in_process_worker: None) -> list[str]:
     """Record every HTML string an extractor is asked to simplify.
 
     Both extractors: the server's Readability.js runner and readabilipy's
-    pure-Python extractor, which it falls back to.
+    pure-Python extractor, which it falls back to. The pure-Python extractor
+    runs in the simplification worker, so the worker's job runs in-process
+    here, where the spy can see it.
     """
     seen: list[str] = []
     original_js = server_module.extract_article

@@ -7,6 +7,7 @@ so this file re-exports them.
 
 from .harness import (
     generous_subprocess_timeouts,
+    in_process_worker,
     node_readability,
     private_tempdir,
     python_readability,
@@ -15,6 +16,7 @@ from .harness import (
 
 __all__ = [
     "generous_subprocess_timeouts",
+    "in_process_worker",
     "node_readability",
     "private_tempdir",
     "python_readability",

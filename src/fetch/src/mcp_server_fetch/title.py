@@ -8,16 +8,16 @@
 # already opens with it.
 #
 # It works from the raw page rather than from readabilipy's result, so it is
-# independent of how the extractor is invoked and is applied at the one call
-# site in `fetch_url` that simplifies HTML. The raw result (`raw: true`) and
-# non-HTML bodies never pass through it.
+# independent of how the extractor is invoked and is applied in one place,
+# when the simplification worker writes the Markdown (`simplify.convert`). The
+# raw result (`raw: true`) and non-HTML bodies never pass through it.
 
 import re
 
 from bs4 import BeautifulSoup, Tag
 
-# The marker `extract_content_from_html` returns when a page simplifies to
-# nothing. A title on top of it would make the failure read as content.
+# The marker `simplify.FAILED` starts with, returned when a page simplifies
+# to nothing. A title on top of it would make the failure read as content.
 _FAILURE_PREFIX = "<error>"
 
 # Titles are compared word by word: case, Markdown heading markers, emphasis,
