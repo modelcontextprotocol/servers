@@ -2009,6 +2009,8 @@ def validate_opened_repo(
     GitPython's (which some tools read directly) are checked: GitPython does
     not apply `core.worktree`, so the two can differ.
 
+    Their Git directories and common directories must be the same.
+
     A git directory or common directory inside the allowed repository must
     lie under a `.git` component of its path (`.git`, `.git/worktrees/<name>`,
     `.git/modules/<name>`), which git never checks out into. Anywhere else it
@@ -2061,6 +2063,16 @@ def validate_opened_repo(
 
     git_dirs = [Path(git_dir), Path(repo.git_dir)]
     common_dirs = [Path(common_dir), Path(repo.common_dir)]
+    # The server reads the repository through GitPython too (its working
+    # tree, which `_submodule_drivers` walks, and its object store), so both
+    # must have opened the same one.
+    for used, seen in (git_dirs, common_dirs):
+        if used.resolve() != seen.resolve():
+            raise ValueError(
+                f"Repository path '{repo_path}' is read by Git as '{used}' "
+                f"but by the server as '{seen}'; such a repository is not "
+                "opened under --repository"
+            )
     escaped = [
         p for p in git_dirs + common_dirs if not p.resolve().is_relative_to(allowed)
     ]
@@ -3435,6 +3447,13 @@ def create_server(repository: Path | None) -> MCPServer:
             if repository is not None:
                 # Last, once the directories it links to have been checked.
                 _read_own_objects_for_call(repo)
+                # Git takes a directory with no `objects` as a Git directory
+                # once GIT_OBJECT_DIRECTORY is set, so but for the pinned
+                # locations it could find a different repository than the one
+                # just hardened and checked. Checked again under the variable
+                # every later command runs with, which also confirms git and
+                # GitPython still open the same repository.
+                validate_opened_repo(repo, path, repository)
         except Exception:
             repo.close()
             raise
