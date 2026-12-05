@@ -1357,6 +1357,8 @@ def validate_opened_repo(
     for directory in admitted:
         _check_git_dir_contents(repo_path, directory, admitted)
 
+    _check_shared_files(repo_path, {p.resolve() for p in git_dirs + common_dirs})
+
     if bare != "true":
         _check_index_entries(repo, repo_path)
 
@@ -1401,6 +1403,102 @@ def _check_index_entries(repo: git.Repo, repo_path: Path) -> None:
                 f"Repository path '{repo_path}' has an index entry {name!r} "
                 "that git would read outside the working tree"
             )
+
+
+def _check_shared_files(repo_path: Path, admitted: Collection[Path]) -> None:
+    """Refuse a file in a git directory that shares its contents with another.
+
+    Git writes some files in a git directory in place: it appends to a reflog
+    (`logs/HEAD`, `logs/refs/...`), and truncates and rewrites `MERGE_MSG`,
+    `MERGE_HEAD`, `MERGE_MODE`, `COMMIT_EDITMSG` and `FETCH_HEAD`. A file
+    hard-linked to one elsewhere takes that write there. (The rest it writes
+    to a lock file renamed over the old one, which leaves another link
+    alone.) So a regular file with more than one hard link is refused in
+    each git directory in `admitted` (the repository's git directory and
+    common directory, resolved), and in whatever a link or junction in it
+    leads to, as git follows those.
+
+    Object stores (`_in_object_store`) are exempt: a local clone hard-links
+    every file of the store it clones, and git only ever adds a file to a
+    store, by rename. The exemption holds only where git never writes in
+    place, so a link that leads into a store holding shared files, or onto a
+    directory holding such a store, is refused too, as is a link to a shared
+    file.
+
+    A real `hooks` directory is part of the git directory, so its files are
+    checked like any other (without following a link in it); a `hooks` that
+    is a link or junction is not followed.
+    """
+
+    def refused(entry: str, why: str) -> ValueError:
+        return ValueError(
+            f"Repository path '{repo_path}' has '{entry}' in its git directory, "
+            f"{why}: not allowed with --repository"
+        )
+
+    # Directory links, and the store directories holding shared files,
+    # judged against each other once the walk has seen them all.
+    linked: list[tuple[str, Path]] = []
+    shared: set[Path] = set()
+    # Each directory to scan, and whether links in it are followed.
+    pending = [(d, True) for d in admitted]
+    visited = set(admitted)
+    while pending:
+        current, follow = pending.pop()
+        in_store = _in_object_store(current, admitted)
+        try:
+            with os.scandir(current) as scan:
+                entries = list(scan)
+        except OSError as err:
+            raise refused(str(current), f"which cannot be read ({err.strerror})")
+        for entry in entries:
+            if entry.is_symlink() or entry.is_dir():
+                target = Path(entry.path).resolve()
+                if not follow and (entry.is_symlink() or target != Path(entry.path)):
+                    continue
+                if current in admitted and entry.name == "hooks":
+                    if target != Path(entry.path):
+                        continue
+                    follow_inside = False
+                else:
+                    follow_inside = follow
+                if target.is_dir():
+                    if target != Path(entry.path):
+                        linked.append((entry.path, target))
+                    if target not in visited:
+                        visited.add(target)
+                        pending.append((target, follow_inside))
+                elif target.is_file() and target.stat().st_nlink > 1:
+                    raise refused(entry.path, "which leads to a shared file")
+            elif os.lstat(entry.path).st_nlink > 1:
+                if not in_store:
+                    raise refused(entry.path, "a file with more than one hard link")
+                shared.add(current)
+    for entry_path, target in linked:
+        if any(s.is_relative_to(target) or target.is_relative_to(s) for s in shared):
+            raise refused(entry_path, "which leads to a shared object store")
+
+
+def _in_object_store(path: Path, admitted: Collection[Path]) -> bool:
+    """Whether directory `path` lies in an object store of a git directory.
+
+    The store is `objects` at the top of an admitted git directory, or at the
+    top of a submodule's under its `modules` (`git submodule add` of a local
+    path hard-links that one too); nothing under a `logs` directory, where git
+    appends, counts. Judged within the innermost admitted directory holding
+    `path`: a git directory placed inside another's store (a linked
+    worktree's at `<common>/objects/<name>`) is not a store itself, so the
+    files git writes in place at its top are checked.
+    """
+    holders = [d for d in admitted if path.is_relative_to(d)]
+    if not holders:
+        return False
+    parts = path.relative_to(max(holders, key=lambda d: len(d.parts))).parts
+    return (
+        bool(parts)
+        and "logs" not in parts
+        and (parts[0] == "objects" or (parts[0] == "modules" and "objects" in parts))
+    )
 
 
 # Files in a git directory that name more object stores for git to read: an
