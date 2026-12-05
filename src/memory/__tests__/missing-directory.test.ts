@@ -110,13 +110,13 @@ describe("a memory file whose directory does not exist", () => {
 
   // ENOTDIR from a read whose directory checks out is not an empty graph:
   // the read's own error reaches the client. A real filesystem cannot produce
-  // that combination, so the read is made to fail.
+  // that combination, so the open the read begins with is made to fail.
   it("passes through an ENOTDIR read in a directory that exists", async () => {
     connection = await connect(path.join(dir, "memory.jsonl"));
     const notDir = Object.assign(new Error("ENOTDIR: simulated"), {
       code: "ENOTDIR",
     });
-    vi.spyOn(fs, "readFile").mockRejectedValueOnce(notDir);
+    vi.spyOn(fs, "open").mockRejectedValueOnce(notDir);
 
     const result = await call(connection.client, "read_graph");
     expect(result).toEqual({
