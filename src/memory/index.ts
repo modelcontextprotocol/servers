@@ -1077,13 +1077,33 @@ export class KnowledgeGraphManager {
   // every valid observation of an entity that has one bad field.
   // size is the graph as loaded, for the write tools' limit check (see
   // checkLimits).
+  // mode is the permission bits of the file this load actually read, captured
+  // through the open handle it read them from, for saveGraph to preserve. It
+  // is read from the handle (fstat) rather than from a second lookup of the
+  // path, so the bits saveGraph puts on the new file are always those of the
+  // file whose contents it is rewriting, even when the path is a symlink whose
+  // target changes between this load and the save. undefined when the file
+  // does not exist, which has no bits to preserve.
   private async loadGraphWithUnreadable(): Promise<{
     graph: KnowledgeGraph;
     unreadable: string[];
     size: GraphSize;
+    mode?: number;
   }> {
+    let handle: FileHandle;
     try {
-      const data = await fs.readFile(this.memoryFilePath, "utf-8");
+      handle = await fs.open(this.memoryFilePath, "r");
+    } catch (error) {
+      return this.emptyOrRethrow(error);
+    }
+    try {
+      // Read the contents and the mode through the one handle, so both
+      // describe the same file even if the path is replaced meanwhile.
+      const [data, stats] = await Promise.all([
+        handle.readFile("utf-8"),
+        handle.stat(),
+      ]);
+      const mode = stats.mode & 0o777;
       const lines = data.split("\n").filter((line) => line.trim() !== "");
       const graph: KnowledgeGraph = { entities: [], relations: [] };
       const unreadable: string[] = [];
@@ -1143,28 +1163,39 @@ export class KnowledgeGraphManager {
         relations: graph.relations.length,
         bytes: Buffer.byteLength(data, "utf-8"),
       };
-      return { graph, unreadable, size };
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      // A path component that is a file (ENOTDIR) is a missing directory too,
-      // and gets the same error; should the directory check still pass, the
-      // original error stands rather than reading as an empty graph.
-      if (code === "ENOTDIR") {
-        await this.requireMemoryDirectory();
-        throw error;
-      }
-      if (code === "ENOENT") {
-        // A missing file is an empty graph, but only in a directory a write
-        // can create it in (see requireMemoryDirectory).
-        await this.requireMemoryDirectory();
-        return {
-          graph: { entities: [], relations: [] },
-          unreadable: [],
-          size: { entities: 0, relations: 0, bytes: 0 },
-        };
-      }
+      return { graph, unreadable, size, mode };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  // The empty graph a missing file reads as, or a rethrow for anything else;
+  // shared by the open failure in loadGraphWithUnreadable.
+  private async emptyOrRethrow(error: unknown): Promise<{
+    graph: KnowledgeGraph;
+    unreadable: string[];
+    size: GraphSize;
+    mode?: number;
+  }> {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // A path component that is a file (ENOTDIR) is a missing directory too,
+    // and gets the same error; should the directory check still pass, the
+    // original error stands rather than reading as an empty graph.
+    if (code === "ENOTDIR") {
+      await this.requireMemoryDirectory();
       throw error;
     }
+    if (code === "ENOENT") {
+      // A missing file is an empty graph, but only in a directory a write
+      // can create it in (see requireMemoryDirectory).
+      await this.requireMemoryDirectory();
+      return {
+        graph: { entities: [], relations: [] },
+        unreadable: [],
+        size: { entities: 0, relations: 0, bytes: 0 },
+      };
+    }
+    throw error;
   }
 
   // Record the members of a valid stored record that are neither its type nor
@@ -1224,10 +1255,14 @@ export class KnowledgeGraphManager {
 
   // before is the graph's size as loaded; the write tools that add to the
   // graph pass it, so the save is refused if it breaks a limit (checkLimits).
+  // loadedMode is the permission bits loadGraphWithUnreadable read from the
+  // file it loaded, which this save preserves on the file it writes in its
+  // place; see the mode block below.
   private async saveGraph(
     graph: KnowledgeGraph,
     unreadable: string[],
     before?: GraphSize,
+    loadedMode?: number,
   ): Promise<void> {
     // The modelled fields come first and always hold the current values; a
     // record's extras (see extraFields) follow unchanged. A record created by
@@ -1276,15 +1311,32 @@ export class KnowledgeGraphManager {
     // bits before the rename, as src/filesystem/lib.ts preserves them for
     // the same write pattern. A graph file that does not exist yet has
     // nothing to preserve.
-    let mode: number | undefined;
-    try {
-      await fs.access(this.memoryFilePath, fs.constants.W_OK);
-      mode = (await fs.stat(this.memoryFilePath)).mode & 0o777;
-    } catch (error) {
-      if (
-        !(error instanceof Error && "code" in error && error.code === "ENOENT")
-      ) {
-        throw error;
+    //
+    // The bits to preserve are those loadGraphWithUnreadable already read,
+    // through the handle it loaded the graph from (loadedMode), never a fresh
+    // lookup of the path here. If MEMORY_FILE_PATH is a symlink whose target
+    // changes between the load and this save, a second stat of the path would
+    // take the mode from whatever the link resolves to now, so a 0600 graph
+    // could be rewritten with a world-readable file's 0644 bits. Binding the
+    // mode to the file that was read closes that. The writability check below
+    // only chooses whether to refuse; it grants no bits, so a change to what
+    // the path names there can at most turn a refusal on or off, never widen
+    // the result.
+    const mode = loadedMode;
+    if (mode !== undefined) {
+      try {
+        await fs.access(this.memoryFilePath, fs.constants.W_OK);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // ENOENT means the path resolves to nothing now, though it existed at
+        // load — a symlink whose target has since gone, say. The graph that
+        // was read still has bits to preserve, so keep loadedMode and let the
+        // rename recreate the file with them; dropping to the umask default
+        // here would widen that graph's bits. Any other error (EACCES, …)
+        // means the file may not be written: refuse, as a plain write would.
+        if (code !== "ENOENT") {
+          throw error;
+        }
       }
     }
 
@@ -1337,7 +1389,8 @@ export class KnowledgeGraphManager {
 
   async createEntities(entities: Entity[]): Promise<Entity[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       // Seeded with the stored names, and grown as the batch is read, so a
       // name repeating an earlier one in this same batch is skipped too. The
       // filter keeps the requested objects themselves: skippedEntityNames
@@ -1363,6 +1416,7 @@ export class KnowledgeGraphManager {
         graph,
         unreadable,
         newEntities.length > 0 ? size : undefined,
+        mode,
       );
       return newEntities;
     });
@@ -1370,7 +1424,8 @@ export class KnowledgeGraphManager {
 
   async createRelations(relations: Relation[]): Promise<Relation[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       const entityNames = new Set(graph.entities.map((e) => e.name));
 
       relations.forEach((r) => {
@@ -1399,6 +1454,7 @@ export class KnowledgeGraphManager {
         graph,
         unreadable,
         newRelations.length > 0 ? size : undefined,
+        mode,
       );
       return newRelations;
     });
@@ -1408,7 +1464,8 @@ export class KnowledgeGraphManager {
     observations: { entityName: string; contents: string[] }[],
   ): Promise<{ entityName: string; addedObservations: string[] }[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       const entityByName = firstEntityByName(graph.entities);
       // Each touched entity's observations as a Set, built on first use and
       // kept in step with what is pushed, so a later entry for the same
@@ -1433,7 +1490,7 @@ export class KnowledgeGraphManager {
       });
       // Held to the limits only when it adds something (see createEntities).
       const added = results.some((r) => r.addedObservations.length > 0);
-      await this.saveGraph(graph, unreadable, added ? size : undefined);
+      await this.saveGraph(graph, unreadable, added ? size : undefined, mode);
       return results;
     });
   }
@@ -1442,7 +1499,7 @@ export class KnowledgeGraphManager {
     entityNames: string[],
   ): Promise<{ deleted: string[]; notFound: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       const present = new Set(graph.entities.map((e) => e.name));
       const deleted = entityNames.filter((name) => present.has(name));
       const notFound = entityNames.filter((name) => !present.has(name));
@@ -1451,7 +1508,7 @@ export class KnowledgeGraphManager {
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
       );
-      await this.saveGraph(graph, unreadable);
+      await this.saveGraph(graph, unreadable, undefined, mode);
       return { deleted, notFound };
     });
   }
@@ -1465,7 +1522,7 @@ export class KnowledgeGraphManager {
     deletions: { entityName: string; observations: string[] }[],
   ): Promise<{ deletedCount: number; missingEntities: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       let deletedCount = 0;
       const missingEntities: string[] = [];
       const entityByName = firstEntityByName(graph.entities);
@@ -1484,7 +1541,7 @@ export class KnowledgeGraphManager {
           missingEntities.push(d.entityName);
         }
       });
-      await this.saveGraph(graph, unreadable);
+      await this.saveGraph(graph, unreadable, undefined, mode);
       return { deletedCount, missingEntities };
     });
   }
@@ -1498,7 +1555,7 @@ export class KnowledgeGraphManager {
     relations: Relation[],
   ): Promise<{ deletedCount: number }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       const stored = new Set(graph.relations.map(relationKey));
       const toDelete = new Set(relations.map(relationKey));
       const deletedCount = [...toDelete].filter((key) =>
@@ -1507,7 +1564,7 @@ export class KnowledgeGraphManager {
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(relationKey(r)),
       );
-      await this.saveGraph(graph, unreadable);
+      await this.saveGraph(graph, unreadable, undefined, mode);
       return { deletedCount };
     });
   }

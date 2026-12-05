@@ -193,7 +193,9 @@ of these is disallowed, so
 `//private`, `/x/../private`, `/x%5C..%5Cprivate` or `/x/..;/private` cannot get past `Disallow: /private`.
 Matching stays case-sensitive, as RFC 9309 specifies. If the robots.txt request fails to connect, or is answered
 with 401, 403 or a server error (5xx), the tool refuses the fetch rather than reading the response as rules (RFC 9309
-treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. This can be disabled by adding the
+treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. A byte order mark at the start of
+a robots.txt is skipped. A robots.txt whose groups would make the parser store more than 500,000 user agent and rule
+pairs is not parsed, and the fetch is refused as for an unreachable one. This can be disabled by adding the
 argument `--ignore-robots-txt` to the `args` list in the configuration.
 
 ### Customization - Private addresses
