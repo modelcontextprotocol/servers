@@ -267,20 +267,31 @@ def _honors_no_lazy_fetch(version: tuple[int, ...]) -> bool:
     return since is not None and patch >= since
 
 
-def _refuse_promisor_remote(repo: git.Repo) -> None:
-    """Refuse a repository with a promisor remote, for a git that would fetch."""
+def _refuse_promisor_remote(repo_git: git.Git, submodule: str | None = None) -> None:
+    """Refuse a repository with a promisor remote, for a git that would fetch.
+
+    `repo_git` runs in the repository to check: the opened one, or a
+    checked-out submodule (`_submodule_drivers`), whose own promisor remote
+    the git that `git add` runs inside it would fetch from. `submodule`,
+    the submodule's path, is named in the error.
+    """
     try:
-        repo.git.config("--get-regexp", _PROMISOR_KEYS)
+        repo_git.config("--get-regexp", _PROMISOR_KEYS)
     except git.GitCommandError as e:
         # Exit 1 is "nothing matched": no promisor remote, nothing to fetch.
         if e.status == 1:
             return
         raise
+    where = (
+        "a repository with a promisor remote (a partial clone)"
+        if submodule is None
+        else f"a repository whose submodule '{submodule}' has a promisor remote"
+    )
     raise git.GitError(
         "Git 2.45.1 or later (or 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, "
-        "2.44.1) is required for a repository with a promisor remote (a "
-        "partial clone): an older git fetches missing objects from it, and "
-        "the fetch runs a program the repository's configuration names"
+        f"2.44.1) is required for {where}: an older git fetches missing "
+        "objects from it, and the fetch runs a program the repository's "
+        "configuration names"
     )
 
 
@@ -319,7 +330,9 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     Raises `git.GitError` when a checked-out submodule is found and git is
     older than `_MIN_SUBMODULE_GIT`, whose nested git would not inherit the
     overrides. Without one, git never runs inside a submodule, so older git
-    is fine.
+    is fine. Raises it too when a checked-out submodule declares a promisor
+    remote and git is too old to honor GIT_NO_LAZY_FETCH
+    (`_refuse_promisor_remote`), as for the opened repository.
     """
     drivers: set[str] = set()
     if repo.working_tree_dir is None:
@@ -365,6 +378,12 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
                 key = field.partition("\n")[0]
                 if key != "core.hookspath" and scope not in _TRUSTED_SCOPES:
                     drivers.add(key)
+            # The nested git fetches a missing object from the submodule's
+            # own promisor remote just as the opened repository's would.
+            if not _honors_no_lazy_fetch(repo.git.version_info):
+                _refuse_promisor_remote(
+                    sub_git, submodule.relative_to(repo.working_tree_dir).as_posix()
+                )
             pending.append((submodule, sub_git))
     return drivers
 
@@ -381,8 +400,8 @@ def harden_repo(repo: git.Repo) -> None:
     is refused rather than run unprotected; so is git older than 2.33 for a
     repository with a checked-out submodule (`_submodule_drivers`). Lazy
     fetching is turned off (GIT_NO_LAZY_FETCH), and a repository with a
-    promisor remote is refused on a git too old to honor that
-    (`_PROMISOR_KEYS`).
+    promisor remote, or a checked-out submodule with one, is refused on a git
+    too old to honor that (`_PROMISOR_KEYS`).
     """
     entries = list(HARDENED_CONFIG)
     repo.git.update_environment(
@@ -417,7 +436,7 @@ def harden_repo(repo: git.Repo) -> None:
         entries += [(key, "") for key in sorted(drivers)]
         repo.git.update_environment(**_config_env(entries))
     if not _honors_no_lazy_fetch(repo.git.version_info):
-        _refuse_promisor_remote(repo)
+        _refuse_promisor_remote(repo.git)
 
 
 def git_status(repo: git.Repo) -> str:
