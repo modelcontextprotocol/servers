@@ -25,6 +25,7 @@
 # logging), so nothing differs between them.
 
 import asyncio
+import codecs
 import ipaddress
 import os
 import re
@@ -617,14 +618,107 @@ def declared_length(response: httpx.Response) -> int | None:
         return None
 
 
+# Python codecs that are not web text encodings. Decoding a page with one
+# mangles it rather than fixing it, so a body is never decoded with any of
+# them, whether the header or the HTML names it.
+_NOT_WEB_TEXT_CODECS = ("idna", "punycode", "unicode-escape", "raw-unicode-escape")
+
+
 def decode_text(response: httpx.Response, content: bytes) -> str:
     """Decode ``content`` as httpx's ``response.text`` would.
 
-    The header's charset when Python knows it, UTF-8 otherwise, with undecodable
-    bytes replaced. A streamed response has no ``.text`` until its whole body is
-    read through httpx, which is the read the cap exists to avoid.
+    The header's charset when Python knows it and it is a web text encoding,
+    UTF-8 otherwise, with undecodable bytes replaced. A streamed response has
+    no ``.text`` until its whole body is read through httpx, which is the read
+    the cap exists to avoid.
     """
-    return content.decode(response.encoding or "utf-8", errors="replace")
+    # httpx only reports an encoding `codecs.lookup` knows, so this cannot raise.
+    encoding = response.encoding or "utf-8"
+    if codecs.lookup(encoding).name in _NOT_WEB_TEXT_CODECS:
+        encoding = "utf-8"
+    return content.decode(encoding, errors="replace")
+
+
+def decode_robots_txt(response: httpx.Response, content: bytes) -> str:
+    """Decode a robots.txt body, without the byte order mark it may open with.
+
+    RFC 9309 robots.txt is UTF-8, but files saved by Windows editors often
+    open with a byte order mark, which is not part of the first line. Without
+    a header charset a UTF-8 or UTF-16 byte order mark picks the encoding;
+    with one, the header wins and a leading U+FEFF is removed after decoding.
+    """
+    if response.charset_encoding is None:
+        for bom, codec in (
+            (codecs.BOM_UTF8, "utf-8"),
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+        ):
+            if content.startswith(bom):
+                return content[len(bom) :].decode(codec, errors="replace")
+    return decode_text(response, content).lstrip("\ufeff")
+
+
+# The most (user agent, rule) pairs a robots.txt may make the parser store,
+# as `robots_txt_agent_rule_pairs` counts them: a limit on the parser's work
+# for one file, in the units its time and memory follow. A real file's
+# largest group (a block list naming 700 agents over one rule, or 50 agents
+# over 1,000 rules) counts under it.
+ROBOTS_MAX_AGENT_RULE_PAIRS = 500_000
+# Matched against a lowercased line: a field Protego certainly reads as a user
+# agent, or as an Allow or Disallow rule.
+_ROBOTS_AGENT_FIELD = re.compile(r"\s*(?:user-agent|useragent|user agent)\s*:")
+_ROBOTS_RULE_FIELD = re.compile(
+    r"\s*(?:allow|disallow|dissallow|dissalow|disalow|diasllow|disallaw)\s*:"
+)
+
+
+def robots_txt_agent_rule_pairs(robot_txt: str) -> int:
+    """An upper bound on the (user agent, rule) pairs Protego stores for ``robot_txt``.
+
+    Counted without parsing the file as Protego does, so every guess errs
+    high. A ``User-agent:`` line counts one for each agent already in its
+    group, which Protego checks it against, and adds an agent to the group
+    (two with a ``*``, which Protego also files without it). Every other line
+    counts as rules for each agent in the group: two per agent (an Allow
+    ending in ``index.html`` also allows its directory), and four when it
+    holds a ``$``, which Protego also files escaped. One that holds "agent" may be a
+    user agent in a form Protego also reads, so it is counted as an agent as
+    well. A group ends only at a ``User-agent:`` line following an Allow or
+    Disallow line with no "agent" line between them, which always ends one
+    in Protego.
+    """
+    pairs = agents = 0
+    after_rule = False
+    for raw in robot_txt.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if _ROBOTS_AGENT_FIELD.match(lowered):
+            if after_rule:
+                agents = 0
+            after_rule = False
+            pairs += agents
+            agents += 2 if "*" in line else 1
+            continue
+        pairs += agents * (4 if "$" in line else 2)
+        if "agent" in lowered:
+            after_rule = False
+            agents += 2 if "*" in line else 1
+        elif _ROBOTS_RULE_FIELD.match(lowered):
+            after_rule = True
+    return pairs
+
+
+def parse_robots_txt(robot_txt: str) -> Protego | None:
+    """Protego's rules for ``robot_txt``, or None when parsing it would cost
+    more than `ROBOTS_MAX_AGENT_RULE_PAIRS` allows."""
+    processed = "\n".join(
+        line for line in robot_txt.splitlines() if not line.strip().startswith("#")
+    )
+    if robots_txt_agent_rule_pairs(processed) > ROBOTS_MAX_AGENT_RULE_PAIRS:
+        return None
+    return Protego.parse(processed)
 
 
 def decode_page(response: httpx.Response, content: bytes) -> str:
@@ -699,7 +793,7 @@ def decode_page(response: httpx.Response, content: bytes) -> str:
             name = "utf-8"
         # Python codecs that are not web text encodings: decoding a page with
         # them would mangle it rather than fix it.
-        if name in ("idna", "punycode", "unicode-escape", "raw-unicode-escape"):
+        if name in _NOT_WEB_TEXT_CODECS:
             return decode_text(response, content)
         # A declaration found in ASCII bytes is only believable for an
         # ASCII-compatible encoding. UTF-7, HZ and the EBCDIC code pages
@@ -816,11 +910,17 @@ async def check_may_autonomously_fetch_url(
             raise ToolError(
                 f"Failed to fetch robots.txt {robot_txt_url} due to a connection issue"
             )
-        robot_txt = decode_text(response, content)
-    processed_robot_txt = "\n".join(
-        line for line in robot_txt.splitlines() if not line.strip().startswith("#")
-    )
-    robot_parser = Protego.parse(processed_robot_txt)
+        robot_txt = decode_robots_txt(response, content)
+    # Off the event loop: a file up to the body cap takes a while to parse.
+    robot_parser = await asyncio.to_thread(parse_robots_txt, robot_txt)
+    # A file too complex to parse is refused, as an unreachable one is: the
+    # rules it holds cannot be known.
+    if robot_parser is None:
+        raise ToolError(
+            f"The sites robots.txt ({robot_txt_url}) is too complex to evaluate, so "
+            "assuming that autonomous fetching is not allowed, the user can try "
+            "manually fetching by using the fetch prompt"
+        )
     # Refused when any spelling of the path is disallowed: resolving the
     # path only ever adds refusals.
     spellings = (
