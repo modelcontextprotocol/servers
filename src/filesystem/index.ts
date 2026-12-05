@@ -37,6 +37,7 @@ import { describeAllowedDirectories } from "./allowed-directories.js";
 import {
   describeReadOnlyDirectories,
   resolveReadOnlyDirectories,
+  type ReadOnlyDirectories,
 } from "./read-only-directories.js";
 
 /**
@@ -235,11 +236,11 @@ export async function main(
     console.error(
       `Secure MCP Filesystem Server running on Streamable HTTP at ${running.url}`,
     );
-    announceOptions(readOnly, resolvedReadOnlyDirectories);
+    announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
     console.error(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
     );
-    return running;
+    return releasingOnClose(running, resolvedReadOnlyDirectories);
   }
   if (directories.length === 0 && readOnlyDirectories.length === 0) {
     console.error(
@@ -288,7 +289,7 @@ export async function main(
     },
   );
   console.error("Secure MCP Filesystem Server running on stdio");
-  announceOptions(readOnly, resolvedReadOnlyDirectories);
+  announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
   if (confineRoots && allowedDirectories.length === 0) {
     console.error(
       "Warning: --confine-roots has no effect without command-line directories; a client's Roots will set the allowed directories",
@@ -305,7 +306,26 @@ export async function main(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
     );
   }
-  return handle;
+  return releasingOnClose(handle, resolvedReadOnlyDirectories);
+}
+
+/**
+ * `running`, whose close() also releases the directories the read-only
+ * record holds open, after the transport has closed.
+ */
+function releasingOnClose<T extends { close(): Promise<void> }>(
+  running: T,
+  readOnlyDirectories: ReadOnlyDirectories,
+): T {
+  const closeTransport = running.close.bind(running);
+  running.close = async () => {
+    try {
+      await closeTransport();
+    } finally {
+      await readOnlyDirectories.close();
+    }
+  };
+  return running;
 }
 
 /** Announce the options that narrow what the server may do, on stderr. */
