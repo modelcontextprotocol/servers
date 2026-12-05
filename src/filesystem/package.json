@@ -38,7 +38,7 @@
     "@modelcontextprotocol/node": "^2.1.1",
     "@modelcontextprotocol/server": "^2.3.1",
     "diff": "^8.0.3",
-    "minimatch": "^11.0.4",
+    "minimatch": "^11.0.8",
     "zod": "^4.2.0"
   },
   "devDependencies": {
