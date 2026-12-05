@@ -86,6 +86,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `branch_name` (string): Name of branch to checkout
    - Returns: Confirmation of branch switch, or `HEAD is now detached at <short sha>` when `branch_name` is not a branch (a sha, tag or other revision)
+   - Refuses a target that has a file (or anything but a directory) at a checked-out submodule's path or at a directory above it, under any spelling the filesystem treats as the same name: Git would delete the submodule's directory, with any edited, untracked or ignored files in it. Save that work and run `git submodule deinit <path>` first
 11. `git_merge`
    - Merges a branch into the current branch, or changes nothing
    - Inputs:
@@ -95,6 +96,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Returns: `Fast-forwarded`, `Merged ... with merge commit <short sha>`, or `Already up to date`
    - Refuses a detached HEAD, a working tree with uncommitted changes, a merge already in progress, a merge that would overwrite an ignored local file, whether it fast-forwards or makes a merge commit, and a source whose tree names a path Git refuses to write (one with an empty, `.`, `..` or `.git` component), before any such path is looked up on disk. A merge that stops on conflicts is aborted (`git merge --abort`) and the error names the conflicting files, so the repository is left as it was
    - Directory renames are not followed: a file the source adds in a directory the current branch renamed is merged at the path the source gave it
+   - Refuses, whether it fast-forwards or makes a merge commit, a source that has changed a checked-out submodule's path, or a directory above it, into a file (or anything but a directory), under any spelling the filesystem treats as the same name: Git would delete the submodule's directory, with any edited, untracked or ignored files in it. Save that work and run `git submodule deinit <path>` first. A submodule that is not checked out, that the source only removes, or that only the current branch added, is merged as usual
 12. `git_show`
    - Shows the contents of a commit, or of a file or directory at a revision
    - Inputs:
