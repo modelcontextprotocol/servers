@@ -342,6 +342,16 @@ def _is_true(repo_git: git.Git, key: str) -> bool:
         return False  # unset
 
 
+def _toplevel(repo_git: git.Git) -> Path | None:
+    """The working tree git uses for `repo_git`, `core.worktree` applied, or
+    None when it has none. GitPython does not apply `core.worktree` to a
+    repository it finds through a `.git` in a working directory."""
+    try:
+        return Path(repo_git.rev_parse("--show-toplevel"))
+    except git.GitCommandError:
+        return None
+
+
 def _submodule_drivers(repo: git.Repo) -> set[str]:
     """The `_LISTED_KEYS` each checked-out submodule defines.
 
@@ -355,13 +365,15 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     inherited by that nested git, so emptying the drivers by name works there
     too once their names are known. A submodule is found at each gitlink in
     the index, then inside it at each of its own, the way git descends: by
-    the type bits of each entry's mode, as git tests them. A sparse index is
-    listed without expanding it (`--sparse`), as the nested git reads it, so
-    an expansion that would fail leaves nothing out; git older than 2.35,
-    which cannot list it that way, is refused for an index `index.sparse`
-    marks sparse, and for any index it fails to list. An index git lists
-    only in part (reported on stderr) is refused, since the gitlinks it
-    leaves out could still be checked out.
+    the type bits of each entry's mode, as git tests them, and each gitlink's
+    path taken from the working tree git uses for the index that lists it,
+    which a repository's `core.worktree` can move away from its directory.
+    A sparse index is listed without expanding it (`--sparse`), as the
+    nested git reads it, so an expansion that would fail leaves nothing out;
+    git older than 2.35, which cannot list it that way, is refused for an
+    index `index.sparse` marks sparse, and for any index it fails to list.
+    An index git lists only in part (reported on stderr) is refused, since
+    the gitlinks it leaves out could still be checked out.
     Listing them runs only `git config` and `git ls-files`, which start no
     program. Each submodule is opened the way the nested git opens it, with
     `GIT_DIR=.git` in its directory, so no upward search or ownership check
@@ -380,8 +392,11 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     drivers: set[str] = set()
     if repo.working_tree_dir is None:
         return drivers
+    top = _toplevel(repo.git)
+    if top is None:
+        return drivers  # no working tree: git looks inside no submodule
     # The opened repository's own index, then each submodule's.
-    pending = [(Path(repo.working_tree_dir), repo.git)]
+    pending = [(top, repo.git)]
     seen: set[Path] = set()
     while pending:
         top, top_git = pending.pop()
@@ -394,10 +409,16 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
             )
         try:
             # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
-            _, listing, errors = top_git.ls_files(
+            # The whole index, with paths from the top of the working tree,
+            # wherever in it git runs; `:/` keeps its meaning whatever
+            # GIT_LITERAL_PATHSPECS says.
+            _, listing, errors = top_git(no_literal_pathspecs=True).ls_files(
                 "-z",
                 "--stage",
+                "--full-name",
                 *(["--sparse"] if sparse_aware else []),
+                "--",
+                ":/",
                 with_extended_output=True,
             )
         except git.GitCommandError as e:
@@ -456,9 +477,15 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
             # own promisor remote just as the opened repository's would.
             if not _honors_no_lazy_fetch(repo.git.version_info):
                 _refuse_promisor_remote(
-                    sub_git, submodule.relative_to(repo.working_tree_dir).as_posix()
+                    sub_git,
+                    os.path.relpath(submodule, repo.working_tree_dir).replace(
+                        os.sep, "/"
+                    ),
                 )
-            pending.append((submodule, sub_git))
+            # Its own gitlinks are found where its working tree is.
+            sub_top = _toplevel(sub_git)
+            if sub_top is not None:
+                pending.append((sub_top, sub_git))
     return drivers
 
 
