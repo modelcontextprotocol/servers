@@ -140,7 +140,10 @@ describe("resources/read", () => {
     await fs.symlink(path.join(other, "secret.txt"), link);
     const client = await connectTo([allowed]);
     const error = await readError(client, uriOf(link));
-    expect(error.message).toContain("symlink target outside");
+    expect(error.message).toContain(
+      `Access denied - path outside allowed directories: ${link} not in`,
+    );
+    expect(error.message).not.toContain(other);
   });
 
   it("reports a missing file as resource not found", async () => {
