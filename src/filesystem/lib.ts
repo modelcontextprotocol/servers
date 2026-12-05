@@ -4,7 +4,11 @@ import path from "path";
 import { StringDecoder } from "string_decoder";
 import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
-import { normalizePathFormat, expandHome } from "./path-utils.js";
+import {
+  assertRepresentableRequestPath,
+  normalizePathFormat,
+  expandHome,
+} from "./path-utils.js";
 import { isPathWithinAllowedDirectories } from "./path-validation.js";
 import {
   assertWritable,
@@ -783,7 +787,11 @@ export async function validatePath(
   access: "read" | "write" | "move",
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
+  // A path that is not valid UTF-8 text may name a different entry from the
+  // one meant, as requested or once realpath has decoded it: refuse both.
+  assertRepresentableRequestPath(requestedPath);
   const resolved = await resolveAllowedPath(requestedPath, allowedDirectories);
+  assertRepresentableRequestPath(resolved);
   if (access !== "read") {
     await assertWritable(resolved, readOnlyDirectories, access);
   }
