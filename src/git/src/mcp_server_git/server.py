@@ -152,6 +152,12 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 # - `core.pager` is never started without a terminal; pinned all the same.
 # - `commit.gpgSign` and `merge.verifySignatures` would run `gpg.program` on
 #   a merge commit or a merge.
+# - The signing programs themselves (`gpg.program` and the per-format
+#   `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`) point at
+#   the null device, so nothing that verifies a signature runs one: a merge
+#   whose message lists a signed tag of the merged commit (`merge.log`), or a
+#   listing sorted by signature (`branch.sort=signature`). `merge.log` is
+#   off as well, and git_merge passes `--no-log`.
 # - `submodule.recurse` would carry checkout and merge into submodules, whose
 #   own configuration this override cannot neutralize (see `_LISTED_KEYS`).
 # - `merge.autoStash` keeps git_merge from stashing behind the tool's back.
@@ -180,6 +186,11 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
     ("commit.gpgSign", "false"),
     ("merge.verifySignatures", "false"),
+    ("gpg.program", os.devnull),
+    ("gpg.openpgp.program", os.devnull),
+    ("gpg.x509.program", os.devnull),
+    ("gpg.ssh.program", os.devnull),
+    ("merge.log", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
     ("merge.autoStash", "false"),
@@ -1233,12 +1244,14 @@ def git_merge(
     # succeeds a completed one that moves HEAD, and --no-edit keeps git from
     # opening an editor for the message. --no-gpg-sign and
     # --no-verify-signatures keep `gpg.program` from running whatever asks
-    # for it (see `_LISTED_KEYS`). --no-overwrite-ignore refuses to
-    # replace an ignored local file (a `.env`, say) that the source tracks:
-    # `is_dirty()` cannot see one, and git would overwrite it unrecoverably.
-    # Git honors it only on a fast-forward, so a merge commit is checked
-    # first (`_ignored_files_overwritten`), and runs with directory-rename
-    # detection off, so it writes no path that check cannot predict.
+    # for it (see `_LISTED_KEYS`), and --no-log keeps the message from
+    # listing (and verifying) a signed tag of the merged commit.
+    # --no-overwrite-ignore refuses to replace an ignored local file (a
+    # `.env`, say) that the source tracks: `is_dirty()` cannot see one, and
+    # git would overwrite it unrecoverably. Git honors it only on a
+    # fast-forward, so a merge commit is checked first
+    # (`_ignored_files_overwritten`), and runs with directory-rename detection
+    # off, so it writes no path that check cannot predict.
     #
     # Git is given the commit validated above, not the name: a name can stand
     # for more than one commit (`git merge FETCH_HEAD` merges every head
@@ -1274,6 +1287,7 @@ def git_merge(
             "--no-edit",
             "--no-gpg-sign",
             "--no-verify-signatures",
+            "--no-log",
             "--no-overwrite-ignore",
             "-m",
             f"Merge '{source_branch}' into '{target}'",
