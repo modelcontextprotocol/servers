@@ -155,9 +155,12 @@ diagnosing a red stage is the `pre-push-gate` skill.
   checks formatting; it never rewrites files.
 - **Judge the gate by its exit code**, not by reading its output: a Prettier
   failure prints `[warn]` lines that look like nothing.
-- **The gate runs under a machine-wide lease**, so a second gate started in
-  another worktree queues behind the first instead of contending with it. A
-  "waiting" line is normal; do not bypass it to save time.
+- **The gate runs under a machine-wide lease**, so a gate started in another
+  worktree while every slot is held queues instead of contending with them. A
+  "waiting" line is normal; do not bypass it to save time. There is one slot
+  unless `SERVERS_GATE_LEASE_SLOTS` raises it, which splits the cores between
+  the gates (`docs/quality-gate.md`); set it machine-wide, in the shell
+  profile every session starts from, or not at all.
 - **No test may retry.** A retry reports a test that sometimes fails as
   passing. `verify:no-test-retries` fails on Vitest's `retry` and on pytest's
   rerun plugins; fix what makes the test fail.
