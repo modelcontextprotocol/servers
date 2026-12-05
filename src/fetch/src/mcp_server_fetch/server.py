@@ -25,6 +25,7 @@
 # logging), so nothing differs between them.
 
 import asyncio
+import codecs
 import ipaddress
 import os
 import re
@@ -37,9 +38,6 @@ from typing import Annotated, Any
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 
 import httpx
-import markdownify
-import readabilipy.simple_json
-from bs4 import BeautifulSoup, Tag
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult, ServerMiddleware
 from mcp.server.mcpserver.exceptions import ToolError
@@ -48,6 +46,7 @@ from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
 from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
+from . import simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
 from .pinning import pin_direct_connections
 from .readability_js import extract_article
@@ -57,7 +56,6 @@ from .timeout import (
     MIN_TIMEOUT_MS,
     timeout_ms_from_env,
 )
-from .title import with_page_title
 from .transport import run
 
 # The version this server reports in serverInfo, read from the installed
@@ -228,120 +226,8 @@ def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
             )
 
 
-def _readability_content(html: str) -> str:
-    """readabilipy's pure-Python simplified HTML for ``html``, or "" when it has none.
-
-    Readability.js is not run through readabilipy (see `readability_js`), so
-    this only ever asks it for its pure-Python extractor, which starts no process.
-    """
-    try:
-        ret = readabilipy.simple_json.simple_json_from_html_string(
-            html, use_readability=False
-        )
-    except IndexError:
-        # readabilipy's pure-Python extractor wraps its simplified tree with
-        # `Tag.append`, which beautifulsoup4 4.13 implements as
-        # `self.insert(...)[0]`. A page that simplifies to nothing (an SPA
-        # shell, an empty body) inserts nothing, so that index raises (#5158).
-        # Under beautifulsoup4 <= 4.12 the same page comes back as an empty
-        # tree, reported by the caller as this same failure.
-        return ""
-    return ret["content"] or ""
-
-
-def _hiding_declaration(declaration: str) -> bool:
-    """Whether one inline-style declaration is one Readability.js treats as hidden."""
-    prop, _, value = declaration.partition(":")
-    # Lowercased first: CSS keywords, `!important` included, ignore case.
-    value = value.lower().replace("!important", "").strip()
-    return (prop.strip().lower(), value) in {
-        ("display", "none"),
-        ("visibility", "hidden"),
-    }
-
-
-def _is_hidden(tag: Tag) -> bool:
-    """Whether Readability.js drops ``tag`` as invisible (its `_isProbablyVisible`)."""
-    if tag.has_attr("hidden") or tag.get("aria-hidden") == "true":
-        return True
-    return any(_hiding_declaration(d) for d in str(tag.get("style", "")).split(";"))
-
-
-# Hidden page furniture that is expected to stay hidden (a collapsed menu, a
-# closed dialog): never a hydration container, so never unhidden.
-_PAGE_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "menu", "dialog"})
-_PAGE_CHROME_ROLES = frozenset(
-    {
-        "navigation",
-        "banner",
-        "contentinfo",
-        "complementary",
-        "menu",
-        "menubar",
-        "dialog",
-        "alertdialog",
-    }
-)
-
-
-def _is_page_chrome(tag: Tag) -> bool:
-    return tag.name in _PAGE_CHROME_TAGS or tag.get("role") in _PAGE_CHROME_ROLES
-
-
-def _text_length(html: Tag) -> int:
-    """The length of the text in ``html``, whitespace collapsed."""
-    return len(" ".join(html.get_text(" ").split()))
-
-
-def _recover_hidden_content(html: str, content: str) -> str:
-    """Re-extract a page whose content Readability.js dropped as hidden (#3878).
-
-    Progressive server-side rendering streams a visible loading shell first,
-    then the real page in a container hidden (``visibility: hidden``,
-    ``display: none``, ``hidden``) until the client hydrates it. Readability.js
-    discards hidden nodes, so only the shell's text survived. When a hidden
-    element holds more text than the whole extraction, those elements are
-    unhidden and Readability.js runs again; the second result is kept only if
-    it has more text. A page whose hidden elements are smaller than its
-    extracted content, or are page furniture (navigation, menus, dialogs), is
-    returned exactly as before, from the one Readability.js run.
-    """
-    extracted = _text_length(BeautifulSoup(content, "html.parser"))
-    soup = BeautifulSoup(html, "html.parser")
-    larger = [
-        tag
-        for tag in soup.find_all(_is_hidden)
-        # Outermost only: unhiding a container exposes what it holds, and
-        # anything hidden inside it stays hidden.
-        if not any(_is_hidden(parent) for parent in tag.parents)
-        # Furniture, or anything inside it (`<nav><div hidden>`), stays hidden.
-        and not _is_page_chrome(tag)
-        and not any(_is_page_chrome(parent) for parent in tag.parents)
-        and _text_length(tag) > extracted
-    ]
-    if not larger:
-        return content
-    for tag in larger:
-        del tag["hidden"]
-        del tag["aria-hidden"]
-        style = [
-            d
-            for d in str(tag.get("style", "")).split(";")
-            if not _hiding_declaration(d)
-        ]
-        tag["style"] = ";".join(style)
-    recovered = extract_article(str(soup))
-    # None: this second run failed or timed out, so keep the first result.
-    if (
-        recovered is not None
-        and _text_length(BeautifulSoup(recovered, "html.parser")) > extracted
-    ):
-        return recovered
-    return content
-
-
 def extract_content_from_html(html: str, use_readability_js: bool = True) -> str:
-    """Extract and convert HTML content to Markdown format.
+    """The page ``html`` as Markdown, with its title on top, for the model.
 
     Args:
         html: Raw HTML content to process
@@ -351,33 +237,29 @@ def extract_content_from_html(html: str, use_readability_js: bool = True) -> str
             False always uses the pure-Python extractor, so no Node.js (or
             npm) process is started (#4199).
 
-    Synchronous and possibly slow (a Node.js subprocess, up to its timeout):
-    `fetch_url` runs it in a worker thread, off the event loop (#5306).
+    Readability.js runs here, under its own timeout; everything else runs in
+    the worker process in `simplify`, under a time limit and a memory limit,
+    and its Markdown is capped (see there). The page goes to the worker on a
+    pipe, so the pure-Python path needs no writable filesystem. Synchronous
+    and possibly slow: `fetch_url` runs it in a worker thread, off the event
+    loop (#5306).
 
     Returns:
-        Simplified markdown version of the content
+        The Markdown, or `simplify.FAILED` when the page could not be simplified
     """
-    failed = "<error>Page failed to be simplified from HTML</error>"
-    content_html = extract_article(html) if use_readability_js else None
-    if content_html is not None:
-        # Only Readability.js drops hidden elements; the pure-Python extractor
-        # keeps them, so its result never needs recovering.
-        content_html = _recover_hidden_content(html, content_html)
-    else:
-        content_html = _readability_content(html)
-    if not content_html:
-        return failed
-    content = markdownify.markdownify(
-        content_html,
-        heading_style=markdownify.ATX,
-    )
-    # Without Node, readabilipy's pure-Python extractor never returns empty
-    # content: an empty page comes back as "<div></div>", which converts to an
-    # empty string. Report that as the same simplification failure the Node
-    # path reports, rather than letting it reach pagination as an exhausted page.
-    if not content.strip():
-        return failed
-    return content
+    article = extract_article(html) if use_readability_js else None
+    first = simplify.run_worker(html, article)
+    if first is None:
+        return simplify.FAILED
+    # The page hides more text than Readability.js extracted (#3878): run it
+    # again with that content shown, and keep whichever result has more text.
+    # If either second run fails, the first result stands.
+    recovered = extract_article(first.unhidden) if first.unhidden is not None else None
+    if recovered is not None:
+        second = simplify.run_worker(html, article, recovered)
+        if second is not None:
+            return second.markdown
+    return first.markdown
 
 
 def get_robots_txt_url(url: str) -> str:
@@ -617,14 +499,107 @@ def declared_length(response: httpx.Response) -> int | None:
         return None
 
 
+# Python codecs that are not web text encodings. Decoding a page with one
+# mangles it rather than fixing it, so a body is never decoded with any of
+# them, whether the header or the HTML names it.
+_NOT_WEB_TEXT_CODECS = ("idna", "punycode", "unicode-escape", "raw-unicode-escape")
+
+
 def decode_text(response: httpx.Response, content: bytes) -> str:
     """Decode ``content`` as httpx's ``response.text`` would.
 
-    The header's charset when Python knows it, UTF-8 otherwise, with undecodable
-    bytes replaced. A streamed response has no ``.text`` until its whole body is
-    read through httpx, which is the read the cap exists to avoid.
+    The header's charset when Python knows it and it is a web text encoding,
+    UTF-8 otherwise, with undecodable bytes replaced. A streamed response has
+    no ``.text`` until its whole body is read through httpx, which is the read
+    the cap exists to avoid.
     """
-    return content.decode(response.encoding or "utf-8", errors="replace")
+    # httpx only reports an encoding `codecs.lookup` knows, so this cannot raise.
+    encoding = response.encoding or "utf-8"
+    if codecs.lookup(encoding).name in _NOT_WEB_TEXT_CODECS:
+        encoding = "utf-8"
+    return content.decode(encoding, errors="replace")
+
+
+def decode_robots_txt(response: httpx.Response, content: bytes) -> str:
+    """Decode a robots.txt body, without the byte order mark it may open with.
+
+    RFC 9309 robots.txt is UTF-8, but files saved by Windows editors often
+    open with a byte order mark, which is not part of the first line. Without
+    a header charset a UTF-8 or UTF-16 byte order mark picks the encoding;
+    with one, the header wins and a leading U+FEFF is removed after decoding.
+    """
+    if response.charset_encoding is None:
+        for bom, codec in (
+            (codecs.BOM_UTF8, "utf-8"),
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+        ):
+            if content.startswith(bom):
+                return content[len(bom) :].decode(codec, errors="replace")
+    return decode_text(response, content).lstrip("\ufeff")
+
+
+# The most (user agent, rule) pairs a robots.txt may make the parser store,
+# as `robots_txt_agent_rule_pairs` counts them: a limit on the parser's work
+# for one file, in the units its time and memory follow. A real file's
+# largest group (a block list naming 700 agents over one rule, or 50 agents
+# over 1,000 rules) counts under it.
+ROBOTS_MAX_AGENT_RULE_PAIRS = 500_000
+# Matched against a lowercased line: a field Protego certainly reads as a user
+# agent, or as an Allow or Disallow rule.
+_ROBOTS_AGENT_FIELD = re.compile(r"\s*(?:user-agent|useragent|user agent)\s*:")
+_ROBOTS_RULE_FIELD = re.compile(
+    r"\s*(?:allow|disallow|dissallow|dissalow|disalow|diasllow|disallaw)\s*:"
+)
+
+
+def robots_txt_agent_rule_pairs(robot_txt: str) -> int:
+    """An upper bound on the (user agent, rule) pairs Protego stores for ``robot_txt``.
+
+    Counted without parsing the file as Protego does, so every guess errs
+    high. A ``User-agent:`` line counts one for each agent already in its
+    group, which Protego checks it against, and adds an agent to the group
+    (two with a ``*``, which Protego also files without it). Every other line
+    counts as rules for each agent in the group: two per agent (an Allow
+    ending in ``index.html`` also allows its directory), and four when it
+    holds a ``$``, which Protego also files escaped. One that holds "agent" may be a
+    user agent in a form Protego also reads, so it is counted as an agent as
+    well. A group ends only at a ``User-agent:`` line following an Allow or
+    Disallow line with no "agent" line between them, which always ends one
+    in Protego.
+    """
+    pairs = agents = 0
+    after_rule = False
+    for raw in robot_txt.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if _ROBOTS_AGENT_FIELD.match(lowered):
+            if after_rule:
+                agents = 0
+            after_rule = False
+            pairs += agents
+            agents += 2 if "*" in line else 1
+            continue
+        pairs += agents * (4 if "$" in line else 2)
+        if "agent" in lowered:
+            after_rule = False
+            agents += 2 if "*" in line else 1
+        elif _ROBOTS_RULE_FIELD.match(lowered):
+            after_rule = True
+    return pairs
+
+
+def parse_robots_txt(robot_txt: str) -> Protego | None:
+    """Protego's rules for ``robot_txt``, or None when parsing it would cost
+    more than `ROBOTS_MAX_AGENT_RULE_PAIRS` allows."""
+    processed = "\n".join(
+        line for line in robot_txt.splitlines() if not line.strip().startswith("#")
+    )
+    if robots_txt_agent_rule_pairs(processed) > ROBOTS_MAX_AGENT_RULE_PAIRS:
+        return None
+    return Protego.parse(processed)
 
 
 def decode_page(response: httpx.Response, content: bytes) -> str:
@@ -699,7 +674,7 @@ def decode_page(response: httpx.Response, content: bytes) -> str:
             name = "utf-8"
         # Python codecs that are not web text encodings: decoding a page with
         # them would mangle it rather than fix it.
-        if name in ("idna", "punycode", "unicode-escape", "raw-unicode-escape"):
+        if name in _NOT_WEB_TEXT_CODECS:
             return decode_text(response, content)
         # A declaration found in ASCII bytes is only believable for an
         # ASCII-compatible encoding. UTF-7, HZ and the EBCDIC code pages
@@ -816,11 +791,17 @@ async def check_may_autonomously_fetch_url(
             raise ToolError(
                 f"Failed to fetch robots.txt {robot_txt_url} due to a connection issue"
             )
-        robot_txt = decode_text(response, content)
-    processed_robot_txt = "\n".join(
-        line for line in robot_txt.splitlines() if not line.strip().startswith("#")
-    )
-    robot_parser = Protego.parse(processed_robot_txt)
+        robot_txt = decode_robots_txt(response, content)
+    # Off the event loop: a file up to the body cap takes a while to parse.
+    robot_parser = await asyncio.to_thread(parse_robots_txt, robot_txt)
+    # A file too complex to parse is refused, as an unreachable one is: the
+    # rules it holds cannot be known.
+    if robot_parser is None:
+        raise ToolError(
+            f"The sites robots.txt ({robot_txt_url}) is too complex to evaluate, so "
+            "assuming that autonomous fetching is not allowed, the user can try "
+            "manually fetching by using the fetch prompt"
+        )
     # Refused when any spelling of the path is disallowed: resolving the
     # path only ever adds refusals.
     spellings = (
@@ -954,7 +935,7 @@ async def fetch_url(
         content = await asyncio.to_thread(
             extract_content_from_html, page_raw, use_readability_js
         )
-        return await asyncio.to_thread(with_page_title, page_raw, content), ""
+        return content, ""
 
     # A response with no Content-Type would otherwise leave an empty slot here.
     declared_type = content_type or "(not declared)"

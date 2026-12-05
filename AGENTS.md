@@ -53,7 +53,7 @@ servers/
 ├── .claude/skills/            On-demand procedures (see the Skills index above)
 ├── .claude/settings.json     The SessionStart hook that checks this session's instructions are current
 ├── .changeset/               Pending changesets for the TypeScript servers, and the changesets config
-├── scripts/                  The pre-push gate (gate-lease, smoke-servers, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
+├── scripts/                  The pre-push gate (gate-lease, gate-servers, smoke-servers, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
 │                             the skills tooling, release tooling (npm-publish-guard, prepare-python-release,
 │                             pack-and-verify, release-manifest, mcp-registry-entries, release-notes), and the issue-filing sweeps
 │                             (dependency-refresh, dependabot-alerts, sdk-watch), and the session-start
@@ -133,19 +133,36 @@ npm run local:gate
 **Run `npm run local:gate` before every push, and push only when it exits 0.**
 It runs every check CI runs, for both languages, in one command:
 `verify:install-fresh`, `verify:dco` (every commit since `origin/v2/main` is
-signed off), the root `validate` (the guards, then each TypeScript
-workspace's format check, lint, typecheck, build and tests), `coverage` (each
-TypeScript workspace's per-file coverage gate), `validate:py`
-(each Python server's locked sync, `ruff check`, `ruff format --check`,
-pyright, pytest and build), `coverage:py` (each Python server's per-file
-coverage gate), `verify:skills:cli`, `smoke` (every server booted over each
-transport it implements), `interface-diff` (the MCP interface of each
-server the change touches, diffed against the base it branched from), and
-`image-smoke` (the Docker image of each server the change touches, built,
-booted and stopped; it needs a running Docker daemon when a change touches
-one). The stage-by-stage
+signed off), `validate:guards` (the root guards), then for each server the
+change touches each TypeScript workspace's `check` (format check, lint,
+typecheck, build) and `coverage` (its tests, under the per-file coverage
+gate), each Python server's `validate:py` without pytest (locked sync,
+`ruff check`, `ruff format --check`, pyright, build) and `coverage:py` (its
+tests, under the per-file coverage gate), and `smoke` (the server booted over
+each transport it implements); then `verify:skills:cli`, `interface-diff`
+(the MCP interface of each server the change touches, diffed against the base
+it branched from), and `image-smoke` (the Docker image of each server the
+change touches, built, booted and stopped; it needs a running Docker daemon
+when a change touches one). The stage-by-stage
 reference, and what CI runs where, is [`docs/quality-gate.md`](./docs/quality-gate.md);
 diagnosing a red stage is the `pre-push-gate` skill.
+
+- **A change confined to `src/<server>/` directories gates those servers
+  only; any file outside one gates every server** (#5759). The root guards
+  always run. The gate prints which servers it chose and why, and
+  `GATE_BASE=<ref>` scopes against another base (a stacked branch's parent).
+  The rule is in `scripts/lib/gate-scope.mjs`; never narrow it to a list of
+  repository-wide files.
+- **Each test suite runs once per gate, under coverage.** The coverage run
+  fails on any failed test, so a plain pass beside it adds time and catches
+  nothing. A workspace's `validate` is `check` and then `test`; the gate and
+  CI's non-draft runs use `check` and `coverage`.
+- **A draft PR needs less until it is marked ready.** While it is a draft, a
+  push needs `npm run local:gate:draft` (exit 0): `verify:dco` and the touched
+  servers' full `validate` / `validate:py`. **Marking it ready for review
+  needs a full `npm run local:gate` (exit 0) first**, and every push after
+  that needs the full gate. In CI a draft skips coverage, the boot smoke, the
+  interface diff and the image smoke; `ready_for_review` runs them.
 
 - **`npm run validate` and the per-package commands above are the inner loop,
   not a substitute.** They skip the other language, the pinned skills validator,
@@ -155,9 +172,12 @@ diagnosing a red stage is the `pre-push-gate` skill.
   checks formatting; it never rewrites files.
 - **Judge the gate by its exit code**, not by reading its output: a Prettier
   failure prints `[warn]` lines that look like nothing.
-- **The gate runs under a machine-wide lease**, so a second gate started in
-  another worktree queues behind the first instead of contending with it. A
-  "waiting" line is normal; do not bypass it to save time.
+- **The gate runs under a machine-wide lease**, so a gate started in another
+  worktree while every slot is held queues instead of contending with them. A
+  "waiting" line is normal; do not bypass it to save time. There is one slot
+  unless `SERVERS_GATE_LEASE_SLOTS` raises it, which splits the cores between
+  the gates (`docs/quality-gate.md`); set it machine-wide, in the shell
+  profile every session starts from, or not at all.
 - **No test may retry.** A retry reports a test that sometimes fails as
   passing. `verify:no-test-retries` fails on Vitest's `retry` and on pytest's
   rerun plugins; fix what makes the test fail.
@@ -671,7 +691,9 @@ here.
   TypeScript server) and `npm run coverage:py` (`-- <server>` for one) run the
   suites instrumented and enforce the gate; `test`, `validate` and
   `uv run pytest` stay fast and do not. CI and `npm run local:gate` run each
-  as a stage of its own.
+  as a stage of its own, and it is the only run of the suite there: neither
+  runs the plain suite beside it (#5759), except CI on a draft PR, which
+  skips coverage and runs the plain suite instead.
 - **Test at the protocol level where you can**: drive the server through an MCP
   client over an in-memory transport and assert on what comes back, rather than
   only calling internal functions.
@@ -695,13 +717,33 @@ would not, burns turns, and buries the result under no-op turns.
 - ⚠️ **If a notifier is already armed, wait for it.** Re-checking by hand
   alongside it is the polling this rule forbids.
 
-## Pacing GitHub writes
+## Pacing GitHub calls
 
 **Pace bulk GitHub writes: 1 s between requests, never in parallel, under 80 a
 minute and 500 an hour.** The secondary limit refuses while `gh api rate_limit`
 still shows quota, and most `gh` writes are GraphQL. After a refusal, wait out
 `retry-after`, or a minute without one; a refused create can still land, so
 look before retrying.
+
+- **An expensive read runs once per batch, never once per item.** The
+  secondary limit also charges each query's cost per minute, reads included,
+  and the costliest read the recipes make is the whole-board listing
+  (`gh project item-list 43 … --limit 2000`, about 50 GraphQL points). An
+  operation over many items lists the board once, checks that listing
+  complete, resolves every item id and option id it needs from that one
+  result (and `field-list` from one call per session), then makes its writes
+  under the pacing above. The `board-ops` lookups take a listing they are
+  given for exactly this.
+- **A retry after a refusal waits without making expensive calls.** Re-running
+  the listing to see whether the refusal has lifted is what keeps it in force.
+- **The GraphQL quota is per account**, shared by every session and tool on
+  it, so one session's listings can exhaust it for all the others. Exhausted,
+  `gh project` fails with `unknown owner type` rather than a rate-limit error;
+  `gh api rate_limit` (the `graphql` resource) shows the real state, so check
+  it before retrying. Board reads and Status or Priority edits can then go
+  over the Projects v2 REST endpoints, which draw on the separate core quota,
+  under the same pacing, instead of waiting for the reset. The recipes are in
+  `board-ops`.
 
 ## MCP protocol
 

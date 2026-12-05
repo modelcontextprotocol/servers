@@ -3,6 +3,7 @@
 // sees today: the advertised tool list, each tool's text and
 // structured results, and the error results. A test that pins a known bug
 // cites its issue, so the PR that fixes it has a test to change.
+import { promises as fs } from "fs";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { Client } from "@modelcontextprotocol/client";
 import { call, connect, makeTempGraph, textOf } from "./helpers.js";
@@ -162,7 +163,7 @@ const expectedTools = [
     name: "create_relations",
     title: "Create Relations",
     description:
-      "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+      "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice. A relation already in the graph, or that repeats an earlier relation in the same call, is skipped; the result lists the skipped relations in `skipped`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -178,7 +179,10 @@ const expectedTools = [
     },
     outputSchema: {
       type: "object",
-      properties: { relations: { type: "array", items: relationItem(true) } },
+      properties: {
+        relations: { type: "array", items: relationItem(true) },
+        skipped: { type: "array", items: relationItem(true) },
+      },
       required: ["relations"],
       $schema: JSON_SCHEMA_2020_12,
       additionalProperties: false,
@@ -424,10 +428,12 @@ describe("memory tools over the protocol", () => {
   let conn: Connection;
   let client: Client;
   let cleanup: () => Promise<void>;
+  let filePath: string;
 
   beforeEach(async () => {
     const graph = await makeTempGraph();
     cleanup = graph.cleanup;
+    filePath = graph.filePath;
     conn = await connect(graph.filePath);
     client = conn.client;
   });
@@ -447,6 +453,24 @@ describe("memory tools over the protocol", () => {
 
   async function readGraph() {
     return (await call(client, "read_graph")).structuredContent;
+  }
+
+  // Write the graph file directly, one JSON record per line, for stored
+  // states the tools themselves do not produce (duplicate records, say).
+  async function writeGraphFile(records: object[]) {
+    await fs.writeFile(
+      filePath,
+      records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+  }
+
+  // The result every delete tool returns: the message as text and as
+  // structured content.
+  function deleteResult(message: string) {
+    return {
+      content: [{ type: "text", text: message }],
+      structuredContent: { success: true, message },
+    };
   }
 
   describe("server identity and tool list", () => {
@@ -653,17 +677,49 @@ describe("memory tools over the protocol", () => {
       );
     });
 
-    it("skips relations that already exist or repeat within the batch", async () => {
+    it("skips relations that already exist or repeat within the batch, and reports them (#5654)", async () => {
       await call(client, "create_relations", { relations: [aliceKnowsBob] });
       const result = await call(client, "create_relations", {
         relations: [aliceKnowsBob, aliceWorksAtAcme, aliceWorksAtAcme],
       });
+      expect(result.isError).toBeUndefined();
       expect(result.structuredContent).toEqual({
         relations: [aliceWorksAtAcme],
+        skipped: [aliceKnowsBob, aliceWorksAtAcme],
       });
+      expect(result.content).toEqual([
+        { type: "text", text: JSON.stringify([aliceWorksAtAcme], null, 2) },
+        {
+          type: "text",
+          text: `Skipped 2 relations that already exist: Alice -[${aliceKnowsBob.relationType}]-> Bob, Alice -[${aliceWorksAtAcme.relationType}]-> ${aliceWorksAtAcme.to}. They are already in the graph, so nothing was added for them.`,
+        },
+      ]);
       expect(await readGraph()).toEqual({
         entities: [alice, bob, acme],
         relations: [aliceKnowsBob, aliceWorksAtAcme],
+      });
+    });
+
+    it("reports a repeated call's relation as skipped rather than returning a bare empty list (#5654)", async () => {
+      await call(client, "create_relations", { relations: [aliceKnowsBob] });
+      const result = await call(client, "create_relations", {
+        relations: [aliceKnowsBob],
+      });
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({
+        relations: [],
+        skipped: [aliceKnowsBob],
+      });
+      expect(result.content).toEqual([
+        { type: "text", text: "[]" },
+        {
+          type: "text",
+          text: `Skipped 1 relation that already exists: Alice -[${aliceKnowsBob.relationType}]-> Bob. It is already in the graph, so nothing was added for it.`,
+        },
+      ]);
+      expect(await readGraph()).toEqual({
+        entities: [alice, bob, acme],
+        relations: [aliceKnowsBob],
       });
     });
 
@@ -873,6 +929,69 @@ describe("memory tools over the protocol", () => {
         structuredContent: { success: true, message },
       });
     });
+
+    // #5655: a repeated request item matches the same stored observation, so
+    // it is one item, not a miss.
+    it("counts an observation repeated in one entry once", async () => {
+      const result = await call(client, "delete_observations", {
+        deletions: [
+          { entityName: "Alice", observations: ["likes tea", "likes tea"] },
+        ],
+      });
+      expect(result).toEqual(deleteResult("Observations deleted successfully"));
+      expect(await call(client, "open_nodes", { names: ["Alice"] })).toEqual(
+        expect.objectContaining({
+          structuredContent: {
+            entities: [{ ...alice, observations: ["works at Acme Corp"] }],
+            relations: [aliceKnowsBob, aliceWorksAtAcme],
+          },
+        }),
+      );
+    });
+
+    it("counts an observation repeated across entries for one entity once", async () => {
+      const result = await call(client, "delete_observations", {
+        deletions: [
+          { entityName: "Alice", observations: ["likes tea"] },
+          { entityName: "Alice", observations: ["likes tea"] },
+        ],
+      });
+      expect(result).toEqual(deleteResult("Observations deleted successfully"));
+    });
+
+    it("counts a repeated observation once next to one that is not there", async () => {
+      const result = await call(client, "delete_observations", {
+        deletions: [
+          {
+            entityName: "Alice",
+            observations: ["likes tea", "likes tea", "never said"],
+          },
+        ],
+      });
+      expect(result).toEqual(deleteResult("Deleted 1 of 2 observations."));
+    });
+
+    it("counts a requested observation stored twice once", async () => {
+      await writeGraphFile([
+        {
+          type: "entity",
+          name: "Alice",
+          entityType: "person",
+          observations: ["likes tea", "likes tea", "works at Acme Corp"],
+        },
+      ]);
+      expect(
+        await call(client, "delete_observations", {
+          deletions: [
+            { entityName: "Alice", observations: ["likes tea", "never said"] },
+          ],
+        }),
+      ).toEqual(deleteResult("Deleted 1 of 2 observations."));
+      expect(await readGraph()).toEqual({
+        entities: [{ ...alice, observations: ["works at Acme Corp"] }],
+        relations: [],
+      });
+    });
   });
 
   describe("delete_relations", () => {
@@ -917,6 +1036,64 @@ describe("memory tools over the protocol", () => {
         content: [{ type: "text", text: message }],
         structuredContent: { success: true, message },
       });
+    });
+
+    // #5655: a repeated request item matches the same stored relation, so it
+    // is one item, not a miss.
+    it("counts a relation repeated in the request once", async () => {
+      const result = await call(client, "delete_relations", {
+        relations: [aliceKnowsBob, { ...aliceKnowsBob }],
+      });
+      expect(result).toEqual(deleteResult("Relations deleted successfully"));
+      expect(await readGraph()).toEqual({
+        entities: [alice, bob, acme],
+        relations: [aliceWorksAtAcme],
+      });
+    });
+
+    it("counts a repeated relation once next to one that matched nothing", async () => {
+      const result = await call(client, "delete_relations", {
+        relations: [
+          aliceKnowsBob,
+          aliceKnowsBob,
+          { ...aliceKnowsBob, relationType: "likes" },
+        ],
+      });
+      expect(result).toEqual(
+        deleteResult("Deleted 1 of 2 relations. The rest matched nothing."),
+      );
+    });
+
+    it("counts a requested relation stored twice once", async () => {
+      await writeGraphFile([
+        { type: "entity", ...alice },
+        { type: "entity", ...bob },
+        { type: "relation", ...aliceKnowsBob },
+        { type: "relation", ...aliceKnowsBob },
+      ]);
+      expect(
+        await call(client, "delete_relations", { relations: [aliceKnowsBob] }),
+      ).toEqual(deleteResult("Relations deleted successfully"));
+      expect(await readGraph()).toEqual({
+        entities: [alice, bob],
+        relations: [],
+      });
+    });
+
+    it("tells relations apart whose fields would join to the same string", async () => {
+      const stored = { from: "x|y", to: "z", relationType: "t" };
+      await writeGraphFile([
+        { type: "entity", name: "x|y", entityType: "e", observations: [] },
+        { type: "entity", name: "z", entityType: "e", observations: [] },
+        { type: "relation", ...stored },
+      ]);
+      expect(
+        await call(client, "delete_relations", {
+          relations: [stored, { from: "x", to: "y|z", relationType: "t" }],
+        }),
+      ).toEqual(
+        deleteResult("Deleted 1 of 2 relations. The rest matched nothing."),
+      );
     });
   });
 

@@ -71,6 +71,7 @@ Example:
       - `name` (string): Entity identifier
       - `entityType` (string): Type classification
       - `observations` (string[]): Associated observations
+  - A string repeated within one entity's `observations` is stored once, as `add_observations` does
   - Ignores entities with existing names (and repeats of a name earlier in the same call); their observations are not added
   - Returns the created entities. When any were skipped, the structured result also lists their names in `skipped`, and a second text item says which were skipped (use `add_observations` to extend an existing entity)
 
@@ -81,7 +82,8 @@ Example:
       - `from` (string): Source entity name
       - `to` (string): Target entity name
       - `relationType` (string): Relationship type in active voice
-  - Skips duplicate relations
+  - Skips relations that already exist (and repeats of a relation earlier in the same call)
+  - Returns the created relations. When any were skipped, the structured result also lists them in `skipped`, and a second text item says which were skipped
   - Fails if either the source or target entity doesn't exist
 
 - **add_observations**
@@ -106,7 +108,7 @@ Example:
     - Each object contains:
       - `entityName` (string): Target entity
       - `observations` (string[]): Observations to remove
-  - No error if an observation doesn't exist; the response reports how many were deleted
+  - No error if an observation doesn't exist; the response reports how many of the requested observations were deleted, counting an observation listed more than once for the same entity as one
 
 - **delete_relations**
   - Remove specific relations from the graph, keeping the entities they connect (to remove an entity itself, use `delete_entities`)
@@ -116,7 +118,7 @@ Example:
       - `to` (string): Target entity name
       - `relationType` (string): Relationship type
   - A relation is deleted only when `from`, `to` and `relationType` all match a stored one exactly; read the stored `relationType` with `open_nodes` (or `search_nodes`) first if unsure
-  - No error if a relation doesn't exist; the response reports how many were deleted
+  - No error if a relation doesn't exist; the response reports how many of the requested relations were deleted, counting a relation listed more than once as one
 
 - **read_graph**
   - Read the entire knowledge graph
@@ -291,7 +293,7 @@ When `MEMORY_FILE_PATH` is not set and the server directory still holds a legacy
 **Set `MEMORY_FILE_PATH` to an absolute path you own**, such as `~/memory.jsonl`, as in the configuration above. The default `memory.jsonl` sits in the server's own directory, next to its code. Under `npx` or an npm install, that directory is inside a `node_modules` tree, which npm manages as its own: reinstalling or updating the server, or clearing the npx cache, can delete the file and the knowledge graph in it. A relative `MEMORY_FILE_PATH` resolves against that same directory, so it has the same problem.
 
 - When the memory file it resolves is inside a `node_modules` directory, the server prints a warning on stderr at startup naming the file; most clients show a server's stderr in its log. Move the file to the new path when you set the variable, or the server starts on an empty graph.
-- The directory must already exist: the server creates the memory file, not the directories above it.
+- The directory must already exist: the server creates the memory file, not the directories above it. While it is missing, every tool, read or write, and the `memory://knowledge-graph` resource fail with an error naming the memory file and its directory, rather than reads reporting an empty graph that no write could save to. Create the directory (no restart is needed) or point `MEMORY_FILE_PATH` at one that exists. A missing memory file in an existing directory is an empty graph, and the first write creates it.
 - The default stays where it is so that existing graphs keep loading. The [Docker](#docker) setup above keeps it in a named volume mounted over `/app/dist`, so the graph there survives restarts and draws no warning.
 
 Saves are atomic. Every write tool writes the whole graph to a temporary file in the same directory and renames it over the memory file, so a server stopped or killed mid-save leaves the previous graph intact rather than a half-written file. The file's permission bits are kept across the rename. The temporary file is always newly created by the save. Writes from several processes are serialized by a lock, described next.
@@ -302,7 +304,7 @@ Each MCP client starts its own server process, so two clients using the same `ME
 
 - A server stopped mid-write by `SIGINT` or `SIGTERM` (Ctrl-C, `docker stop`, a client shutting it down), or exiting normally, removes the lock it holds before it exits, so the next writer does not wait on it.
 - A lock left behind by a server that crashed mid-write is removed automatically: at once if its process is known to have exited on the same machine, otherwise once it has gone 30 seconds without being refreshed (a server holding the lock refreshes it every 15 seconds while it works). Only one waiting server breaks a stale lock at a time, guarded by a momentary `<memory file>.lock.break` file. It never deletes the lock where it stands: it renames it aside to a momentary `<memory file>.lock.<random>.stale` file, checks that what it took is the very file it judged stale, and only then deletes it. A live lock that replaced the stale one in between is put straight back, untouched, and the breaker goes on waiting.
-- The same momentary `<memory file>.lock.break` file orders every hand-off of the lock, not only the breaking of a stale one. A server takes it to release its lock, and a server that has just created the lock waits until no `.lock.break` file is there, then checks the lock is still its own, before it writes. So a lock cannot be broken and taken over halfway through its holder's release, and a writer cannot start in the moment a live lock spends moved aside. A `.lock.break` file left by a crash is cleared once it is 30 seconds old, so it delays the next write by at most that long. This holds as long as no server stalls for 30 seconds in the middle of a hand-off.
+- The same momentary `<memory file>.lock.break` file orders every hand-off of the lock, not only the breaking of a stale one. A server takes it to release its lock, and a server that has just created the lock waits until no `.lock.break` file is there, then checks the lock is still its own, before it writes. So a lock cannot be broken and taken over halfway through its holder's release, and a writer cannot start in the moment a live lock spends moved aside. A `.lock.break` file left by a crash is cleared once it is 30 seconds old, so it delays the next write by at most that long. It is cleared the way a stale lock is broken: renamed aside to a momentary `<memory file>.lock.break.<random>.stale` file and checked to be the very file judged stale, so a live `.lock.break` file another server took in its place is put back rather than deleted. This holds as long as no server stalls for 30 seconds in the middle of a hand-off.
 - Servers of different versions can share a memory file: the lock file, what it holds and the `.lock.break` file are the same in every version. A server at 2.2.1 or earlier takes the `.lock.break` file only to break a stale lock, so its own releases and acquisitions are not ordered this way, and the gaps described above stay open for that server (each needs a lock to go stale first). Upgrade every server sharing a file to close them.
 - A write that cannot get the lock within 60 seconds fails with a tool error rather than overwriting the file.
 - The lock relies on exclusive file creation, which local filesystems provide; a network filesystem that does not honour it cannot be shared safely this way.
@@ -317,6 +319,17 @@ By default nothing caps the graph. Set `MEMORY_MAX_ENTITIES`, `MEMORY_MAX_RELATI
 - A call that adds nothing new (every entity or relation already exists, say) is still answered, even when the graph is at or over a limit.
 - The delete tools are never refused, so a graph over a limit (one that grew before the limit was set, or lowered) can always be shrunk. While it is over, calls that would grow it further on that dimension are refused.
 - `MEMORY_MAX_FILE_BYTES` counts the bytes of the file as it would be saved, unreadable lines included, so it bounds the cost of each write directly. The counts are easier to reason about but do not bound how long each entity's observations grow.
+
+#### Lines the server cannot read
+
+Each line of the memory file is expected to be one JSON object with `"type": "entity"` or `"type": "relation"` and the fields described under [Core Concepts](#core-concepts). The server reads the whole file on every tool call, and leaves any other non-blank line out of the graph it loads: a line that is not JSON, a JSON value that is not an object (a number, a string, `null`), a JSON array, an object whose `type` is missing or is neither `entity` nor `relation`, and an entity or relation that fails its schema (an entity with no `entityType`, an observation that is not a string, a relation with no `relationType`, say).
+
+- **Most skipped lines are logged to stderr, not all.** A line that is not JSON logs `Skipping malformed line in memory file`, a non-object value logs `Skipping non-object line in memory file`, and an entity or relation that fails its schema logs `Skipping invalid entity in memory file:` or `Skipping invalid relation in memory file:` followed by the fields at fault. A JSON array, and an object whose `type` is missing or unknown, are skipped without a message. The messages repeat each time the file is read, so on every tool call.
+- **Skipped lines are kept.** Every save writes them back unchanged, after the graph's own lines, so a write never drops data the server could not read. Blank lines are not kept: a save removes them.
+- **Skipped lines count toward `MEMORY_MAX_FILE_BYTES`**, since they are part of the file each save writes.
+- **No tool can reach a skipped line.** `read_graph`, `search_nodes` and `open_nodes` do not show it. While no readable entity has its name, `delete_entities` and `delete_observations` report the name as not found, and `add_observations` and `create_relations` refuse it as an entity that does not exist. `create_entities` under the same name stores a second, readable record beside the skipped line rather than replacing it; from then on every tool acts on that new record, and deleting it removes only the new record, never the skipped line. A skipped relation matches no `delete_relations` call, and stays in the file after the entities it names are deleted.
+
+**The only fix is to edit the file by hand.** Stop every server process using the memory file and wait for each to exit, so that none can save over your edit: quitting a client stops the stdio server it started, but a [Streamable HTTP](#streamable-http) server runs on its own and must be stopped itself. Then correct or delete the line in a text editor and start the servers and clients again. A stderr line from the list above, or a `not found` for an entity you can see in the file, is the sign to look.
 
 # VS Code Installation Instructions
 
@@ -472,4 +485,10 @@ If the old volume holds only a legacy `memory.json`, copy `/old/memory.json` to 
 
 ## License
 
-This MCP server is licensed under the MIT License. This means you are free to use, modify, and distribute the software, subject to the terms and conditions of the MIT License. For more details, please see the LICENSE file in the project repository.
+This server is distributed under the terms of the [`LICENSE`](LICENSE) file, a copy of the repository's root `LICENSE` that ships in the npm package. The Model Context Protocol project is moving from the MIT License to the Apache License, Version 2.0 (Apache-2.0), so those terms depend on the contribution:
+
+- New code and specification contributions are licensed under Apache-2.0, as are contributions whose authors have consented to relicensing.
+- Contributions from authors who originally licensed their work under the MIT License and have not granted permission to relicense remain licensed under the MIT License.
+- Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
+
+The [`LICENSE`](LICENSE) file holds the full text of the Apache-2.0 and MIT licenses and the terms above; it, not this summary, is authoritative.

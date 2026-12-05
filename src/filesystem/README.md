@@ -30,6 +30,8 @@ Options may come before, between or after the directories: `--read-only`, `--rea
 
 This is the only method that works on every protocol version, so it is the one to use.
 
+Each directory, including one given with `--read-only-dir`, must have a path that is valid UTF-8 text: as given, once made absolute (a relative path against the working directory, `~` against the home directory), and once symlinks in it are resolved. The server refuses to start when one does not (its path holds bytes that are not valid UTF-8, or the replacement character U+FFFD), naming the argument, because it could not tell which directory was meant. Rename the directory, and any directory above it, so that its whole path is valid UTF-8; a symlink to it with a valid name is refused too, since its target is resolved.
+
 ### Read-only Mode
 
 Add `--read-only` to serve only the tools that cannot change the filesystem:
@@ -54,7 +56,8 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 
 - A read-only directory is an allowed directory too, so it need not also be listed on its own.
 - Every write tool (`write_file`, `append_file`, `edit_file`, `create_directory`, `move_file` and `copy_file`) stays listed, since the other directories are writable, but refuses a target inside a read-only directory with an error such as `Access denied - read-only directory: /path/to/reference/notes.md is in /path/to/reference, which the server was started with --read-only-dir`. `move_file` is refused when either its source or its destination is inside one or contains one, so a protected directory cannot be carried away by moving its parent; `copy_file` may copy out of one, never into it. `edit_file` is refused there even with `dryRun`.
-- The check runs on a path's resolved location, so a symlink in a writable directory cannot route a write into a read-only one. A read-only directory must therefore exist when the server starts: one that cannot be resolved (missing, not a directory, or a dangling symlink) stops the server from starting, rather than leaving a path it could not pin down writable.
+- The check runs on a path's resolved location, so a symlink in a writable directory cannot route a write into a read-only one, and it follows the directory itself, not only its path. A read-only directory must therefore exist when the server starts: one that cannot be resolved (missing, not a directory, or a dangling symlink) stops the server from starting, rather than leaving a path it could not pin down writable.
+- The server keeps each read-only directory open while it runs, so the volume it is on cannot be unmounted until the server stops.
 - A path inside any read-only directory is refused, so a directory nested inside a read-only one is read-only too, even if it is also given as a writable directory.
 - The marking is fixed at startup and holds on both protocol eras. A 2025-era client's Roots can replace the allowed directories (see Method 2), but Roots say nothing about writing, so they never lift it: a write into a read-only directory is refused whichever directories are in force, with or without `--confine-roots`.
 - `list_allowed_directories` lists the read-only directories after the allowed ones, and the server logs them to stderr at startup.
@@ -83,7 +86,7 @@ The client's Roots can then narrow the command-line directories but never replac
 
 This suits an operator who decides what may be shared (the command line) while letting a client say what it wants to work on (its Roots), and it keeps a client from discarding the command-line directories by advertising its working directory. Without command-line directories the flag has no effect, and the server warns at startup. Without the flag, Roots replace the command-line directories as described above.
 
-A Root reached through a symlink is allowed in both its advertised form and its resolved form, as a command-line directory is: a Root of `file:///tmp/project` on macOS allows `/tmp/project` and `/private/tmp/project`. Every requested path is still resolved and checked against the resolved directories, so a symlink inside a Root that points outside it is refused.
+A Root reached through a symlink is allowed in both its advertised form and its resolved form, as a command-line directory is: a Root of `file:///tmp/project` on macOS allows `/tmp/project` and `/private/tmp/project`. Every requested path is still resolved and checked against the resolved directories, so a symlink inside a Root that points outside it is refused. A path refused for leaving the allowed directories, directly or through a symlink, is answered with `Access denied - path outside allowed directories: <path> not in <directories>`, naming the path as it was requested, never where it leads.
 
 **Important**: If server starts without command-line arguments AND a 2025-era client doesn't support roots protocol, the server fails at initialization: it logs the reason to stderr, closes the connection and exits with status 1. A client that supports roots but provides none (or none that are valid) keeps the connection, with no allowed directories until it sends `roots/list_changed` with valid roots.
 
@@ -124,8 +127,11 @@ The server's directory access control follows this flow:
      Effective allowed directories (from the client's Roots, which replaced the command-line directories):
        /Users/username/project
      ```
+   - A path that leaves the allowed directories, directly or through a symlink, is refused with `Access denied - path outside allowed directories: <path> not in <directories>`. The message names the path as it was requested, never a symlink's target. A dangling symlink whose target is inside the allowed directories is reported as `Broken symlink: <path> points to a target that does not exist`
    - Server requires at least ONE allowed directory to operate
    - A path is checked and then used, so on macOS and Linux each write, each read of a file's content or metadata, and each directory listing (`list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`) acts from inside the directory that was checked. If a directory on the path is replaced in between, the call is refused with "Access denied - a directory on the path changed during the operation" rather than following the replacement. A listing therefore needs to enter the directory it lists: a directory the server can read but not enter (read permission without execute) is refused with `EACCES`, as an unreadable one is
+   - A path that is not valid UTF-8 text is refused with "Access denied - path ... cannot be used: it is not valid UTF-8 text", whether it is the path requested or the real path it resolves to (through a symlink, say). The server receives and resolves names as UTF-8, and a name whose bytes are not valid UTF-8 comes back with the replacement character U+FFFD in place of them, which could name a different entry. So a file or directory whose name is not valid UTF-8, or contains U+FFFD, cannot be used, and a Root whose path is not valid UTF-8 is skipped. Rename it so that its whole path is valid UTF-8
+   - On Windows, a name holding an unpaired UTF-16 surrogate, which NTFS permits, comes back with U+FFFD in its place and is refused the same way
    - On Windows, a path naming an NTFS alternate data stream (`file.txt:stream`, `file.txt::$DATA`) is refused with "Access denied - NTFS alternate data stream paths are not supported", even inside an allowed directory: a colon is accepted only as a drive letter's (`C:\`, `\\?\C:\`). A stream holds data that no directory listing or diff of the file shows. On macOS and Linux a colon is an ordinary file-name character and is not refused
    - On Windows, a path any of whose components is a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, in any case and with or without an extension, such as `NUL.txt`) is refused with "Access denied - Windows reserved device names ... are not supported", and one any of whose components ends in a dot or a space (`file.txt.`, `dir \file.txt`) with "Access denied - Windows path components ending in a dot or a space are not supported". Windows opens the device rather than a file in the directory, and strips trailing dots and spaces so the name refers to a different file. `.` and `..` are not affected. On macOS and Linux these are ordinary file names and are not refused
    - **Limit on Windows: a parent directory swapped during an operation.** A path is checked and then used, and a directory on it could be replaced in between. On Linux and macOS the server anchors every write, every read of a file's content or metadata, and every directory listing, to the directory it validated, so a directory replaced with a symlink after the check cannot redirect the operation. **On Windows it cannot do that, and the operation is not protected**: a second local process that can already write inside an allowed directory can replace a parent directory with a junction (or a directory symlink) between the server's check and its open, and so redirect a read, a write or a directory listing outside the allowed directories. The server still checks the final component there (a write refuses a symlink or junction at the file's own name, and the file opened must be the one the directory holds at that name afterwards), which narrows the window without closing it. A directory listing (`list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`) is checked on both sides of the read instead: before and after it, the listed path must have no junction or symlink on it and must name the same directory, or the call is refused with "Access denied - a directory on the path changed during the operation". That refuses a replacement still in place when the read starts or when it ends. One made and undone in between is not detected, and returns the entry names of the directory it pointed to, so this too narrows the window without closing it
@@ -221,7 +227,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): File to edit
     - `edits` (array): List of edit operations
-      - `oldText` (string): Text to search for (can be substring)
+      - `oldText` (string): Text to search for: an exact substring of the file (line endings aside) or, when there is none, a run of whole lines that differ only in leading and trailing whitespace (see Matching below)
       - `newText` (string): Text to replace with
     - `dryRun` (boolean): Preview changes without applying (default: false)
   - Returns detailed diff and match information for dry runs, otherwise applies changes
@@ -603,4 +609,10 @@ docker build -t mcp/filesystem -f src/filesystem/Dockerfile .
 
 ## License
 
-This MCP server is licensed under the MIT License. This means you are free to use, modify, and distribute the software, subject to the terms and conditions of the MIT License. For more details, please see the LICENSE file in the project repository.
+This server is distributed under the terms of the [`LICENSE`](LICENSE) file, a copy of the repository's root `LICENSE` that ships in the npm package. The Model Context Protocol project is moving from the MIT License to the Apache License, Version 2.0 (Apache-2.0), so those terms depend on the contribution:
+
+- New code and specification contributions are licensed under Apache-2.0, as are contributions whose authors have consented to relicensing.
+- Contributions from authors who originally licensed their work under the MIT License and have not granted permission to relicense remain licensed under the MIT License.
+- Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
+
+The [`LICENSE`](LICENSE) file holds the full text of the Apache-2.0 and MIT licenses and the terms above; it, not this summary, is authoritative.

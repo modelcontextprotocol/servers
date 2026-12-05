@@ -4,9 +4,11 @@
  * local:gate` runs in different worktrees queue instead of contending (#4871).
  *
  * Ported from the MCP Inspector's `scripts/gate-lease.mjs` (inspector#2339,
- * with the arrival-order queue of inspector#2473). The mechanism is unchanged;
- * only the names (`SERVERS_SKIP_GATE_LEASE`, `SERVERS_GATE_LEASE_DIR`, the
- * lease directory) and this rationale are this repo's.
+ * with the arrival-order queue of inspector#2473). The names
+ * (`SERVERS_SKIP_GATE_LEASE`, `SERVERS_GATE_LEASE_DIR`, the lease directory)
+ * and this rationale are this repo's, and so are the lease slots and the
+ * Vitest worker share (#5757, below), which the Inspector's copy does not
+ * have. With one slot, the default, the mechanism is the Inspector's.
  *
  * **Why this repo wants it.** Agent sessions work in separate worktrees of one
  * checkout, and each runs the gate before pushing. Overlapping gates are a
@@ -65,6 +67,20 @@
  * (an unwritable tmpdir) runs the command unleased with a warning, because a
  * coordination aid must not acquire a new way to fail the gate it wraps.
  *
+ * **Why slots, and why they share out the cores.** One gate at a time suits
+ * a small machine, but on one with many cores it queues sessions behind gates
+ * that mostly use a core or two: the builds and the Python stages are close to
+ * single-threaded. The one stage that takes the whole machine is Vitest, which
+ * starts `cores - 1` workers by default. So `SERVERS_GATE_LEASE_SLOTS=N` lets
+ * N gates hold the lease at once, each slot its own lock with the same stale
+ * takeover, and gives each gate `cores / N` Vitest workers through
+ * `VITEST_MAX_WORKERS`: N gates together then ask for about what one asked
+ * for, and each still runs on a share of the machine it can count on. Only
+ * the head of the queue asks, as with one slot, for the first free slot (see
+ * {@link acquireLease} for why). The count is read from
+ * each gate's own environment, so it only holds if every session on the
+ * machine sees the same value. A `VITEST_MAX_WORKERS` already set is kept.
+ *
  * **Why the whole gate and not single stages.** A per-stage lease would let
  * two gates interleave, each stage of one running beside a stage of the other.
  * One lease around the whole run is the smallest thing that keeps a gate's
@@ -91,7 +107,12 @@ import nodeFs, {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { hostname, constants as osConstants, tmpdir } from "node:os";
+import {
+  availableParallelism,
+  hostname,
+  constants as osConstants,
+  tmpdir,
+} from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -102,6 +123,48 @@ export const SKIP_ENV = "SERVERS_SKIP_GATE_LEASE";
 
 /** Overrides where the lease lives. Mostly a test seam; also a shared-box escape. */
 export const DIR_ENV = "SERVERS_GATE_LEASE_DIR";
+
+/** How many gates may hold the lease at once (#5757). Unset means one. */
+export const SLOTS_ENV = "SERVERS_GATE_LEASE_SLOTS";
+
+/** Vitest's own cap on its worker count, which the lease sets per gate. */
+export const VITEST_WORKERS_ENV = "VITEST_MAX_WORKERS";
+
+/**
+ * The slot count `value` asks for: `1` when unset or empty, the number when it
+ * is a whole number of at least 1, and `null` when it is anything else, which
+ * the caller reports and treats as `1`.
+ */
+export function parseSlots(value) {
+  if (value === undefined || value === "") return 1;
+  if (!/^\d+$/.test(value)) return null;
+  const slots = Number(value);
+  return slots >= 1 ? slots : null;
+}
+
+/**
+ * The Vitest workers each gate gets when `slots` gates share `cpus` cores: an
+ * even share, and never less than one. Vitest's default is `cpus - 1`, so
+ * with one slot this is not called at all and nothing changes.
+ */
+export function workerShare(slots, cpus) {
+  return Math.max(1, Math.floor(cpus / slots));
+}
+
+/**
+ * The environment the gate runs with. With more than one slot, each gate's
+ * Vitest runs are capped at its share of the cores, so N gates together ask
+ * for about what one gate asks for alone. A cap already in the environment is
+ * the developer's, and is kept. Returns the environment and the share it set,
+ * or `null` when it set none.
+ */
+export function gateEnv(env, slots, cpus) {
+  if (slots <= 1 || (env[VITEST_WORKERS_ENV] ?? "") !== "") {
+    return { env, workers: null };
+  }
+  const workers = workerShare(slots, cpus);
+  return { env: { ...env, [VITEST_WORKERS_ENV]: String(workers) }, workers };
+}
 
 /**
  * How long a lease may go unrefreshed before a waiter may take it over.
@@ -153,13 +216,31 @@ export function leaseDir(env = process.env) {
  * (pid, worktree, start time) a waiter prints. It need not exist to be locked
  * (`realpath: false` below).
  */
-export function leaseTarget(dir) {
-  return path.join(dir, "local-gate");
+export function leaseTarget(dir, slot = 0) {
+  // Slot 0 keeps the name the single lease always had.
+  return path.join(dir, slot === 0 ? "local-gate" : `local-gate-${slot}`);
 }
 
 /** The lock directory `proper-lockfile` creates for {@link leaseTarget}. */
-export function lockPathOf(dir) {
-  return `${leaseTarget(dir)}.lock`;
+export function lockPathOf(dir, slot = 0) {
+  return `${leaseTarget(dir, slot)}.lock`;
+}
+
+/**
+ * Whether a slot's lock is held by a live gate: its directory exists and was
+ * refreshed within `staleMs`. A stale one counts as free, because the waiter
+ * that asks for it takes it over.
+ */
+export function isSlotHeld(
+  dir,
+  slot,
+  { now = Date.now(), staleMs = STALE_MS } = {},
+) {
+  try {
+    return now - statSync(lockPathOf(dir, slot)).mtimeMs <= staleMs;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -319,13 +400,24 @@ export function describeQueue(ahead) {
 export function describeWait(
   dir,
   ahead,
-  { withLockPath = false, now = Date.now() } = {},
+  { withLockPath = false, now = Date.now(), slots = 1 } = {},
 ) {
-  if (ahead > 0 && !existsSync(lockPathOf(dir))) {
-    return `the lease is free, but ${ahead} gate${ahead === 1 ? " queued ahead of this one goes" : "s queued ahead of this one go"} first`;
+  const held = [];
+  for (let slot = 0; slot < slots; slot += 1) {
+    if (existsSync(lockPathOf(dir, slot))) held.push(slot);
   }
-  const where = withLockPath ? ` (${lockPathOf(dir)})` : "";
-  return `${describeHolder(readHolder(dir), now)} holds the gate lease${where}${describeQueue(ahead)}`;
+  if (ahead > 0 && held.length < slots) {
+    const free = slots === 1 ? "the lease is free" : "a lease slot is free";
+    return `${free}, but ${ahead} gate${ahead === 1 ? " queued ahead of this one goes" : "s queued ahead of this one go"} first`;
+  }
+  const where = (slot) => (withLockPath ? ` (${lockPathOf(dir, slot)})` : "");
+  if (slots === 1) {
+    return `${describeHolder(readHolder(dir), now)} holds the gate lease${where(0)}${describeQueue(ahead)}`;
+  }
+  const holders = held.map(
+    (slot) => `${describeHolder(readHolder(dir, slot), now)}${where(slot)}`,
+  );
+  return `all ${slots} gate lease slots are held (${holders.join("; ")})${describeQueue(ahead)}`;
 }
 
 /** `SERVERS_SKIP_GATE_LEASE=0` and an empty value both mean "not skipped". */
@@ -352,9 +444,9 @@ export function exitCodeFor({ code, signal }) {
 }
 
 /** The holder record the current holder wrote, or `null` if unreadable or malformed. */
-export function readHolder(dir) {
+export function readHolder(dir, slot = 0) {
   try {
-    const record = JSON.parse(readFileSync(leaseTarget(dir), "utf8"));
+    const record = JSON.parse(readFileSync(leaseTarget(dir, slot), "utf8"));
     if (
       typeof record?.pid === "number" &&
       typeof record?.cwd === "string" &&
@@ -399,8 +491,18 @@ function identify(lockPath) {
  * gate in beside the winner. Every removal the library performs goes through
  * this object, so guarding here covers both paths. Identity is captured in
  * the `mkdir` callback, the moment the directory becomes ours; `owned.id`
- * stays `null` until then so a stale directory the library removes on the
- * way to acquiring passes through untouched.
+ * stays `null` until then, while the library removes a stale directory on the
+ * way to acquiring.
+ *
+ * That takeover is stat, then remove, then `mkdir`, so its staleness verdict
+ * can be out of date by the time it removes: another waiter may have taken
+ * the stale lock over in between and made a fresh one. Before it is ours, a
+ * removal therefore re-checks that the directory is still stale and leaves a
+ * fresh one alone. The library's retry `mkdir` then fails, and the waiter
+ * reads that as a held slot (#5757). The re-check and the removal are
+ * synchronous and back to back, which narrows the window to almost nothing
+ * but does not close it: the residual race is the overlap described in the
+ * file header.
  *
  * `base` is the filesystem the shim delegates to — `node:fs` in real runs, and
  * a deliberately slow one in the test that pins inspector#2369.
@@ -413,7 +515,17 @@ function guardedFs(lockPath, owned, onRefused, base = nodeFs) {
     return now.ino === owned.id.ino && now.birthtimeMs === owned.id.birthtimeMs;
   };
   const removeIfMine = () => {
-    if (!mine()) {
+    if (owned.id === null) {
+      // A takeover: remove only what is still stale. Missing is fine too;
+      // the library ignores ENOENT.
+      let fresh = false;
+      try {
+        fresh = Date.now() - statSync(lockPath).mtimeMs <= STALE_MS;
+      } catch {
+        // Gone already: nothing to protect.
+      }
+      if (fresh) return;
+    } else if (!mine()) {
       onRefused();
       return;
     }
@@ -502,16 +614,31 @@ function signalTree(child, signal) {
 /**
  * Take the lease, waiting for a holder to release or go stale.
  *
- * Resolves with `{ release, waited }`, or `null` when a lock cannot be created
- * here at all — the caller then runs unleased. Throws only when the wait
- * budget is exhausted against a live holder.
+ * Resolves with `{ release, waited, slot }`, or `null` when a lock cannot be
+ * created here at all — the caller then runs unleased. Throws only when the
+ * wait budget is exhausted against a live holder.
+ *
+ * With several slots, still only the head of the line asks, trying each free
+ * slot in turn. Letting several waiters ask at once would race them through
+ * `proper-lockfile`'s stale takeover, which is stat, remove, then mkdir: two
+ * waiters can both find one slot stale, and the second's remove deletes the
+ * lock the first just made, so both run in that slot. Gates holding separate
+ * slots still run together; they only start one poll apart.
  *
  * `waited` is the time spent queued behind a holder, and is `0` whenever the
  * first attempt succeeded — however long that attempt took. An uncontended
  * lock call on a loaded machine can outlast `pollMs`, and measuring the whole
  * call reported such a run as having waited (inspector#2369).
  */
-async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
+async function acquireLease({
+  dir,
+  guards,
+  slots,
+  log,
+  pollMs,
+  progressMs,
+  maxWaitMs,
+}) {
   // Loaded here, not at the top of the file. The gate's first stage is the
   // check that says "your install is stale, run npm install", and this
   // package is part of that install: a static import would end the wrapper
@@ -527,7 +654,6 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
     );
     return null;
   }
-  const target = leaseTarget(dir);
   const startedWaiting = Date.now();
   let lastProgress = startedWaiting;
   let announced = false;
@@ -545,15 +671,17 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
     for (;;) {
       if (ticket !== null) refreshTicket(ticket);
       const ahead = ticket === null ? 0 : countAhead(dir, ticket);
-      // Only the head of the line asks for the lock; everyone behind it
-      // waits for its turn rather than racing it for the release.
-      if (ahead === 0) {
+      // Only the head of the line asks, whatever the slot count; everyone
+      // behind it waits for its turn rather than racing it. Its ticket goes
+      // only once it holds a slot, so the next waiter asks a poll later.
+      for (let slot = 0; ahead === 0 && slot < slots; slot += 1) {
+        if (isSlotHeld(dir, slot)) continue;
         try {
-          const release = await properLockfile.lock(target, {
+          const release = await properLockfile.lock(leaseTarget(dir, slot), {
             realpath: false,
             stale: STALE_MS,
             retries: 0,
-            fs,
+            fs: guards[slot].fs,
             // The library's default throws from a timer with no caller on the
             // stack, which would take the *holder* down mid-gate. A
             // compromised lease means another gate is now running alongside
@@ -569,6 +697,7 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
           return {
             release,
             waited: announced ? Date.now() - startedWaiting : 0,
+            slot,
           };
         } catch (err) {
           // `ELOCKED` is not the only "someone holds it": a stale directory
@@ -577,9 +706,9 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
           // whatever holds it is the overlap this exists to prevent. So the
           // discriminator is the directory: if it exists, wait; only a lock
           // that could not be created at all is a reason to degrade.
-          if (err?.code !== "ELOCKED" && !existsSync(lockPathOf(dir))) {
+          if (err?.code !== "ELOCKED" && !existsSync(lockPathOf(dir, slot))) {
             log(
-              `gate-lease: could not take the lease at ${lockPathOf(dir)} (${err?.message ?? err}); running without it.`,
+              `gate-lease: could not take the lease at ${lockPathOf(dir, slot)} (${err?.message ?? err}); running without it.`,
             );
             return null;
           }
@@ -589,17 +718,17 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
       if (!announced) {
         announced = true;
         log(
-          `gate-lease: ${describeWait(dir, ahead)}; waiting for its turn so the gates do not contend. ${SKIP_ENV}=1 runs anyway.`,
+          `gate-lease: ${describeWait(dir, ahead, { slots })}; waiting for its turn so the gates do not contend. ${SKIP_ENV}=1 runs anyway.`,
         );
       } else if (Date.now() - lastProgress >= progressMs) {
         lastProgress = Date.now();
         log(
-          `gate-lease: still waiting (${formatDuration(waited)}): ${describeWait(dir, ahead)}.`,
+          `gate-lease: still waiting (${formatDuration(waited)}): ${describeWait(dir, ahead, { slots })}.`,
         );
       }
       if (waited >= maxWaitMs) {
         throw new Error(
-          `gate-lease: gave up after ${formatDuration(waited)} — ${describeWait(dir, ahead, { withLockPath: true })}. If a gate is hung, stop it; ${SKIP_ENV}=1 runs without the lease.`,
+          `gate-lease: gave up after ${formatDuration(waited)} — ${describeWait(dir, ahead, { withLockPath: true, slots })}. If a gate is hung, stop it; ${SKIP_ENV}=1 runs without the lease.`,
         );
       }
       await delay(pollMs);
@@ -630,6 +759,7 @@ async function acquireLease({ dir, fs, log, pollMs, progressMs, maxWaitMs }) {
  * @param {number} [opts.maxWaitMs]
  * @param {number} [opts.graceMs]      SIGTERM → SIGKILL escalation on a signal
  * @param {typeof nodeFs} [opts.fs]    filesystem the lock is taken through
+ * @param {number} [opts.cpus]         cores to share out; default `availableParallelism()`
  * @param {import("node:child_process").StdioOptions} [opts.stdio]
  * @returns {Promise<number>}
  */
@@ -645,19 +775,35 @@ export async function runUnderLease({
   graceMs = 5_000,
   fs = nodeFs,
   stdio = "inherit",
+  cpus = availableParallelism(),
 }) {
   let release = null;
   let waited = 0;
-  // Filled in by the shim the moment the lock directory is ours.
-  const owned = { id: null };
-  const guarded = guardedFs(
-    lockPathOf(dir),
-    owned,
-    () =>
-      log(
-        "gate-lease: the lease was taken over by another gate while this one ran, so its lock was left alone rather than removed.",
-      ),
-    fs,
+  let slot = 0;
+  let slots = parseSlots(env[SLOTS_ENV]);
+  if (slots === null) {
+    log(
+      `gate-lease: ${SLOTS_ENV}=${env[SLOTS_ENV]} is not a whole number of at least 1; using 1.`,
+    );
+    slots = 1;
+  }
+  const gate = gateEnv(env, slots, cpus);
+  if (gate.workers !== null) {
+    log(
+      `gate-lease: ${slots} lease slots; this gate's Vitest runs use ${gate.workers} worker${gate.workers === 1 ? "" : "s"} (${VITEST_WORKERS_ENV}).`,
+    );
+  }
+  // One shim per slot, each filled in the moment its lock directory is ours.
+  const guards = Array.from({ length: slots }, (_, i) =>
+    guardedFs(
+      lockPathOf(dir, i),
+      { id: null },
+      () =>
+        log(
+          "gate-lease: the lease was taken over by another gate while this one ran, so its lock was left alone rather than removed.",
+        ),
+      fs,
+    ),
   );
   if (isSkipped(env)) {
     log(`gate-lease: ${SKIP_ENV} is set; running without the lease.`);
@@ -674,13 +820,14 @@ export async function runUnderLease({
     if (usable) {
       const lease = await acquireLease({
         dir,
-        fs: guarded.fs,
+        guards,
+        slots,
         log,
         pollMs,
         progressMs,
         maxWaitMs,
       });
-      if (lease !== null) ({ release, waited } = lease);
+      if (lease !== null) ({ release, waited, slot } = lease);
     }
     if (release !== null) {
       if (waited > 0) {
@@ -688,7 +835,7 @@ export async function runUnderLease({
       }
       try {
         writeFileSync(
-          leaseTarget(dir),
+          leaseTarget(dir, slot),
           JSON.stringify({
             pid: process.pid,
             cwd: process.cwd(),
@@ -711,7 +858,7 @@ export async function runUnderLease({
     // holder — unless the lock is no longer ours, in which case the record
     // is the winner's too.
     try {
-      if (guarded.mine()) rmSync(leaseTarget(dir), { force: true });
+      if (guards[slot].mine()) rmSync(leaseTarget(dir, slot), { force: true });
     } catch {
       // Diagnostic only; never let it stand between a finished gate and the
       // release below.
@@ -724,7 +871,7 @@ export async function runUnderLease({
       // winner's live lock, and `onCompromised` has already said so.
       if (err?.code === "ERELEASED") return;
       log(
-        `gate-lease: could not release the lease (${err?.message ?? err}). A waiter takes it over once it is ${formatDuration(STALE_MS)} stale — unless whatever blocked this removal persists, in which case remove ${lockPathOf(dir)} by hand.`,
+        `gate-lease: could not release the lease (${err?.message ?? err}). A waiter takes it over once it is ${formatDuration(STALE_MS)} stale — unless whatever blocked this removal persists, in which case remove ${lockPathOf(dir, slot)} by hand.`,
       );
       // Not "released after": the lock may still be blocking the queue.
       return;
@@ -751,7 +898,7 @@ export async function runUnderLease({
     const spec = spawnSpec(command, args);
     const child = spawn(spec.command, spec.args, {
       stdio,
-      env,
+      env: gate.env,
       shell: spec.shell,
       // Its own group, so one signal reaches every descendant. See the header.
       detached: spec.detached,

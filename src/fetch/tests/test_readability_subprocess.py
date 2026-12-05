@@ -31,7 +31,7 @@ import pytest
 import mcp_server_fetch.server as server_module
 from mcp_server_fetch import readability_js
 
-from .harness import FakeWeb, connect
+from .harness import SUBPROCESS_TIMEOUT_SCALE, FakeWeb, connect
 
 PAGE = "https://example.com/article"
 
@@ -274,6 +274,33 @@ def test_npm_is_run_by_the_path_shutil_which_resolves(
     ]
 
 
+# --- #5658: tests run the children under stretched budgets ------------------
+
+
+def test_children_run_under_the_stretched_test_budgets(
+    jsdir: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The autouse `generous_subprocess_timeouts` fixture keeps a loaded
+    # machine's slow but healthy child from being killed mid-test (#5658);
+    # this pins that the probe, the install and the extraction all get it.
+    monkeypatch.setattr(readability_js.shutil, "which", lambda name: f"/x/{name}")
+    timeouts: list[float] = []
+
+    def run(argv: list[str], timeout: float, cwd: Path | None = None) -> Any:
+        timeouts.append(timeout)
+        if argv[1] == "install":
+            install(jsdir)
+        # Extraction exits 1, so the call falls back without reading output.
+        code = 1 if argv[1].endswith("ExtractArticle.js") else 0
+        return subprocess.CompletedProcess(argv, code, "v24.0.0\n", "")
+
+    monkeypatch.setattr(readability_js, "_run", run)
+    assert readability_js.extract_article(ARTICLE) is None
+    scale = SUBPROCESS_TIMEOUT_SCALE
+    assert timeouts == [10.0 * scale, 120.0 * scale, 30.0 * scale]
+    assert "Readability.js failed (exit 1)" in capfd.readouterr().err
+
+
 # --- Each way Readability.js can be unavailable falls back -------------------
 
 
@@ -514,3 +541,94 @@ def test_unavailable_readability_js_falls_back_to_python(
     text = server_module.extract_content_from_html(ARTICLE)
     assert "This is a link in a paragraph" in text
     assert "https://example.com/x" not in text
+
+
+# --- Bounded reads of what a child produces ----------------------------------
+
+
+def test_child_output_is_collected_up_to_a_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The child writes far more than the limit to both streams; it is not
+    # blocked on a full pipe, and only the limit is kept of each.
+    monkeypatch.setattr(readability_js, "OUTPUT_LIMIT_BYTES", 1000)
+    script = (
+        "import sys\n"
+        "for _ in range(64):\n"
+        "    sys.stdout.write('o' * 16384); sys.stderr.write('e' * 16384)\n"
+    )
+    done = readability_js._run([sys.executable, "-c", script], timeout=30)
+    assert done is not None
+    assert done.returncode == 0
+    assert done.stdout == "o" * 1000
+    assert done.stderr == "e" * 1000
+
+
+def test_child_output_is_decoded_as_utf8_with_replacement() -> None:
+    script = "import sys; sys.stdout.buffer.write('é'.encode() + b'\\xff')"
+    done = readability_js._run([sys.executable, "-c", script], timeout=30)
+    assert done is not None
+    assert done.stdout == "é�"
+
+
+@posix_only
+def test_oversized_article_json_falls_back(
+    bindir: Path,
+    jsdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Output over the limit is not read whole: it counts as a failed run.
+    install(jsdir)
+    monkeypatch.setattr(readability_js, "ARTICLE_LIMIT_BYTES", 1000)
+    content = "x" * 2000
+    tool(bindir, "node", NODE_VERSION + f'echo \'{{"content": "{content}"}}\' > "$5"\n')
+    assert readability_js.extract_article(ARTICLE) is None
+    assert "Readability.js wrote more than 1000 bytes" in capfd.readouterr().err
+
+
+@posix_only
+def test_article_json_within_the_limit_is_read(
+    bindir: Path, jsdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(jsdir)
+    monkeypatch.setattr(readability_js, "ARTICLE_LIMIT_BYTES", 1000)
+    tool(bindir, "node", NODE_VERSION + 'echo \'{"content": "<p>fits</p>"}\' > "$5"\n')
+    assert readability_js.extract_article(ARTICLE) == "<p>fits</p>"
+
+
+def test_read_file_capped(tmp_path: Path) -> None:
+    path = tmp_path / "out"
+    path.write_bytes("é".encode() * 3)
+    assert readability_js.read_file_capped(path, 6) == "ééé"
+    assert readability_js.read_file_capped(path, 5) is None
+    assert readability_js.read_file_capped(tmp_path / "missing", 5) is None
+
+
+def test_large_input_is_fed_while_output_is_drained() -> None:
+    # The child echoes its stdin as it reads it, so it blocks on a full stdout
+    # pipe unless that is drained while the input is still being written.
+    script = (
+        "import sys\n"
+        "while chunk := sys.stdin.buffer.read1(65536):\n"
+        "    sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()\n"
+    )
+    data = b"x" * (4 * 1024 * 1024)
+    done = readability_js._run(
+        [sys.executable, "-c", script], timeout=60, input=data, output_limit=1000
+    )
+    assert done is not None
+    assert done.returncode == 0
+    assert done.stdout == "x" * 1000
+
+
+def test_input_stops_when_the_child_times_out() -> None:
+    # The child never reads; the run still ends at its timeout.
+    started = time.monotonic()
+    done = readability_js._run(
+        [sys.executable, "-c", "import time; time.sleep(3600)"],
+        timeout=1,
+        input=b"x" * (4 * 1024 * 1024),
+    )
+    assert done is None
+    assert time.monotonic() - started < 1 + readability_js.KILL_TIMEOUT_SECONDS + 3

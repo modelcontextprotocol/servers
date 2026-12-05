@@ -19,17 +19,21 @@
 # the session or calls back to the client (roots, sampling, elicitation,
 # logging), so nothing differs between them.
 
+import atexit
 import logging
 import os
 import re
+import shutil
+import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+import unicodedata
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from functools import wraps
+from functools import cache, wraps
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated, Any, ParamSpec
@@ -56,6 +60,19 @@ SERVER_VERSION = version("mcp-server-git")
 
 # Default number of context lines to show in diff output
 DEFAULT_CONTEXT_LINES = 3
+
+# The two parameters most tools share, described once so every tool's input
+# schema tells the model what they are (#5647).
+RepoPath = Annotated[str, Field(description="The path to the Git repository.")]
+ContextLines = Annotated[
+    int,
+    Field(
+        description=(
+            "Number of context lines to show around each change. "
+            f"Defaults to {DEFAULT_CONTEXT_LINES}."
+        )
+    ),
+]
 
 
 class FlagInjectionError(BadName):
@@ -129,11 +146,19 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 #
 # - `core.fsmonitor` is run on every index refresh (status, diff, add).
 # - `core.hooksPath` pointing at the null device leaves no hook to find, so
-#   no hook runs (post-checkout, pre-merge-commit, reference-transaction, ...).
+#   no hook script runs (post-checkout, pre-merge-commit, reference-transaction,
+#   ...). Hooks defined in configuration (git 2.54+) are turned off by name
+#   instead (`_LISTED_KEYS`).
 #   GitPython's `index.commit` runs hooks itself; git_commit skips them.
 # - `core.pager` is never started without a terminal; pinned all the same.
 # - `commit.gpgSign` and `merge.verifySignatures` would run `gpg.program` on
 #   a merge commit or a merge.
+# - The signing programs themselves (`gpg.program` and the per-format
+#   `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`) point at
+#   the null device, so nothing that verifies a signature runs one: a merge
+#   whose message lists a signed tag of the merged commit (`merge.log`), or a
+#   listing sorted by signature (`branch.sort=signature`). `merge.log` is
+#   off as well, and git_merge passes `--no-log`.
 # - `submodule.recurse` would carry checkout and merge into submodules, whose
 #   own configuration this override cannot neutralize (see `_LISTED_KEYS`).
 # - `merge.autoStash` keeps git_merge from stashing behind the tool's back.
@@ -154,6 +179,13 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 #   That hook cannot be emptied like a driver: it is multi-valued, and an
 #   empty override adds a value rather than replacing the repository's.
 #
+# - `pull.twohead` picks the strategy git_merge's `git merge` of one branch
+#   runs. `resolve` is a script that starts further git processes after
+#   writing the tree (`checkout-index`, `update-index`), each reading the
+#   configuration afresh; `ort` does the merge in one process. `pull.octopus`
+#   is pinned to git's own default so the repository cannot choose another
+#   strategy there either (git_merge never merges more than one branch).
+#
 # External diff programs and textconv filters are turned off per command
 # (`_DIFF_FLAGS`), and filter and merge drivers per repository (`_LISTED_KEYS`).
 HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
@@ -162,6 +194,11 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
     ("commit.gpgSign", "false"),
     ("merge.verifySignatures", "false"),
+    ("gpg.program", os.devnull),
+    ("gpg.openpgp.program", os.devnull),
+    ("gpg.x509.program", os.devnull),
+    ("gpg.ssh.program", os.devnull),
+    ("merge.log", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
     ("merge.autoStash", "false"),
@@ -169,6 +206,8 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
     ("diff.submodule", "short"),
     ("maintenance.auto", "false"),
     ("gc.auto", "0"),
+    ("pull.twohead", "ort"),
+    ("pull.octopus", "octopus"),
 )
 
 # A filter driver (`filter.<name>.clean`/`smudge`/`process`, applied by
@@ -181,6 +220,11 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
 # overrides above (`--gpg-sign` there would run `gpg.program` whatever
 # `commit.gpgSign` says). Drivers and options from the user's global or
 # system configuration (git-lfs, say) are the user's own and keep working.
+# A hook defined in configuration (`hook.<name>.command`, run on the event
+# `hook.<name>.event` names, git 2.54+) is a command too, and `core.hooksPath`
+# does not reach it: each hook name the repository's own configuration gives
+# a command or an event is turned off with `hook.<name>.enabled=false`
+# (`_override`), an empty command being an error rather than a no-op.
 # `harden_repo` lists these keys, and `core.hooksPath`, whose command-scope
 # value shows that git applied the overrides. A driver's name may be empty
 # (`[filter ""]`, read back as `filter..clean`, selected by `filter=`), so
@@ -198,8 +242,21 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
 _LISTED_KEYS = (
     r"^(core\.hookspath|filter\..*\.(clean|smudge|process)|merge\..*\.driver"
     r"|branch\..+\.mergeoptions|lfs\.extension\..*\.(clean|smudge)"
-    r"|lfs\.customtransfer\..*\.(path|args)|lfs\.standalonetransferagent)$"
+    r"|lfs\.customtransfer\..*\.(path|args)|lfs\.standalonetransferagent"
+    r"|hook\..*\.(command|event))$"
 )
+
+
+def _override(key: str) -> tuple[str, str]:
+    """The override that disarms `key`, one `_LISTED_KEYS` lists.
+
+    A configured hook's `command` or `event` turns the whole hook off; every
+    other key is emptied.
+    """
+    if key.startswith("hook.") and key.endswith((".command", ".event")):
+        return (f"{key.rpartition('.')[0]}.enabled", "false")
+    return (key, "")
+
 
 # GIT_LFS_SKIP_SMUDGE=1 makes Git LFS's smudge filter write each file's
 # pointer instead of its content, so a checkout or merge never downloads an
@@ -251,20 +308,31 @@ def _honors_no_lazy_fetch(version: tuple[int, ...]) -> bool:
     return since is not None and patch >= since
 
 
-def _refuse_promisor_remote(repo: git.Repo) -> None:
-    """Refuse a repository with a promisor remote, for a git that would fetch."""
+def _refuse_promisor_remote(repo_git: git.Git, submodule: str | None = None) -> None:
+    """Refuse a repository with a promisor remote, for a git that would fetch.
+
+    `repo_git` runs in the repository to check: the opened one, or a
+    checked-out submodule (`_submodule_drivers`), whose own promisor remote
+    the git that `git add` runs inside it would fetch from. `submodule`,
+    the submodule's path, is named in the error.
+    """
     try:
-        repo.git.config("--get-regexp", _PROMISOR_KEYS)
+        repo_git.config("--get-regexp", _PROMISOR_KEYS)
     except git.GitCommandError as e:
         # Exit 1 is "nothing matched": no promisor remote, nothing to fetch.
         if e.status == 1:
             return
         raise
+    where = (
+        "a repository with a promisor remote (a partial clone)"
+        if submodule is None
+        else f"a repository whose submodule '{submodule}' has a promisor remote"
+    )
     raise git.GitError(
         "Git 2.45.1 or later (or 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, "
-        "2.44.1) is required for a repository with a promisor remote (a "
-        "partial clone): an older git fetches missing objects from it, and "
-        "the fetch runs a program the repository's configuration names"
+        f"2.44.1) is required for {where}: an older git fetches missing "
+        "objects from it, and the fetch runs a program the repository's "
+        "configuration names"
     )
 
 
@@ -282,45 +350,122 @@ def _config_env(entries: list[tuple[str, str]]) -> dict[str, str]:
 # they run inside a submodule (fixed upstream in 2.33), so none of the
 # overrides would reach it.
 _MIN_SUBMODULE_GIT = (2, 33)
+# `git ls-files --sparse` (2.35) lists a sparse index as it is, without
+# expanding it, as the nested `git status` reads it.
+_MIN_SPARSE_GIT = (2, 35)
+
+
+def _is_true(repo_git: git.Git, key: str) -> bool:
+    """Whether boolean `key` is set to true in `repo_git`'s configuration."""
+    try:
+        return repo_git.config("--type=bool", "--get", key) == "true"
+    except git.GitCommandError:
+        return False  # unset
+
+
+def _toplevel(repo_git: git.Git) -> Path | None:
+    """The working tree git uses for `repo_git`, `core.worktree` applied, or
+    None when it has none. GitPython does not apply `core.worktree` to a
+    repository it finds through a `.git` in a working directory."""
+    try:
+        return Path(repo_git.rev_parse("--show-toplevel"))
+    except git.GitCommandError:
+        return None
 
 
 def _submodule_drivers(repo: git.Repo) -> set[str]:
-    """The filter and merge driver keys each checked-out submodule defines.
+    """The `_LISTED_KEYS` each checked-out submodule defines.
+
+    Those are its filter and merge drivers, Git LFS programs and configured
+    hooks, which `harden_repo` disarms (`_override`) as it does the opened
+    repository's own.
 
     `git_add ["."]` and `git_checkout` make git run `git status` inside a
     checked-out submodule, under the submodule's own configuration, where a
     filter driver its `.gitattributes` selects would run. The overrides are
     inherited by that nested git, so emptying the drivers by name works there
     too once their names are known. A submodule is found at each gitlink in
-    the index, then inside it at each of its own, the way git descends.
+    the index, then inside it at each of its own, the way git descends: by
+    the type bits of each entry's mode, as git tests them, and each gitlink's
+    path taken from the working tree git uses for the index that lists it,
+    which a repository's `core.worktree` can move away from its directory.
+    A sparse index is listed without expanding it (`--sparse`), as the
+    nested git reads it, so an expansion that would fail leaves nothing out;
+    git older than 2.35, which cannot list it that way, is refused for an
+    index `index.sparse` marks sparse, and for any index it fails to list.
+    An index git lists only in part (reported on stderr) is refused, since
+    the gitlinks it leaves out could still be checked out.
     Listing them runs only `git config` and `git ls-files`, which start no
     program. Each submodule is opened the way the nested git opens it, with
     `GIT_DIR=.git` in its directory, so no upward search or ownership check
-    makes the two disagree. A submodule whose configuration or index git
-    cannot read is skipped: the nested git cannot read it either, and stops
-    before it runs anything there.
+    makes the two disagree. A submodule whose configuration git cannot
+    read, or (on git 2.35 or later) whose index it cannot read, is skipped:
+    the nested git cannot read it either, and stops before it runs anything
+    there.
 
     Raises `git.GitError` when a checked-out submodule is found and git is
     older than `_MIN_SUBMODULE_GIT`, whose nested git would not inherit the
     overrides. Without one, git never runs inside a submodule, so older git
-    is fine.
+    is fine. Raises it too when a checked-out submodule declares a promisor
+    remote and git is too old to honor GIT_NO_LAZY_FETCH
+    (`_refuse_promisor_remote`), as for the opened repository.
     """
     drivers: set[str] = set()
     if repo.working_tree_dir is None:
         return drivers
+    top = _toplevel(repo.git)
+    if top is None:
+        return drivers  # no working tree: git looks inside no submodule
     # The opened repository's own index, then each submodule's.
-    pending = [(Path(repo.working_tree_dir), repo.git)]
+    pending = [(top, repo.git)]
     seen: set[Path] = set()
     while pending:
         top, top_git = pending.pop()
+        sparse_aware = repo.git.version_info[:2] >= _MIN_SPARSE_GIT
+        if not sparse_aware and _is_true(top_git, "index.sparse"):
+            raise git.GitError(
+                f"Git 2.35 or later is required for '{top}', whose index is "
+                "sparse: older git cannot list it as the git it runs inside "
+                "a submodule reads it"
+            )
         try:
             # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
-            listing = top_git.ls_files("-z", "--stage")
-        except git.GitCommandError:
-            continue  # an index git cannot read
+            # The whole index, with paths from the top of the working tree,
+            # wherever in it git runs; `:/` keeps its meaning whatever
+            # GIT_LITERAL_PATHSPECS says.
+            _, listing, errors = top_git(no_literal_pathspecs=True).ls_files(
+                "-z",
+                "--stage",
+                "--full-name",
+                *(["--sparse"] if sparse_aware else []),
+                "--",
+                ":/",
+                with_extended_output=True,
+            )
+        except git.GitCommandError as e:
+            if sparse_aware:
+                continue  # an index git cannot read
+            # Older git expands a sparse index to list it, and the index
+            # itself, not only `index.sparse`, can mark it sparse; the nested
+            # git reads it without expanding, so a failure here proves nothing.
+            raise git.GitError(
+                f"The index of '{top}' could not be listed by this Git, which "
+                "is older than 2.35, so its submodules cannot be checked; "
+                "Git 2.35 or later lists it"
+            ) from e
+        if any(line.startswith(("error:", "fatal:")) for line in errors.splitlines()):
+            # git can list part of an index and still exit 0, so entries may
+            # be missing that the nested git still sees.
+            raise git.GitError(
+                f"The index of '{top}' could not be read in full, so its "
+                f"submodules cannot be checked: {errors.strip()}"
+            )
         for entry in listing.split("\0"):
             info, _, path = entry.partition("\t")
-            if not info.startswith("160000 "):
+            mode = info.partition(" ")[0]
+            # Git takes any mode whose type bits are a gitlink's as one
+            # (S_ISGITLINK), whatever the other bits say.
+            if not mode or (int(mode, 8) & 0o170000) != 0o160000:
                 continue
             submodule = top / path
             if not (submodule / ".git").exists():
@@ -349,24 +494,290 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
                 key = field.partition("\n")[0]
                 if key != "core.hookspath" and scope not in _TRUSTED_SCOPES:
                     drivers.add(key)
-            pending.append((submodule, sub_git))
+            # The nested git fetches a missing object from the submodule's
+            # own promisor remote just as the opened repository's would.
+            if not _honors_no_lazy_fetch(repo.git.version_info):
+                _refuse_promisor_remote(
+                    sub_git,
+                    os.path.relpath(submodule, repo.working_tree_dir).replace(
+                        os.sep, "/"
+                    ),
+                )
+            # Its own gitlinks are found where its working tree is.
+            sub_top = _toplevel(sub_git)
+            if sub_top is not None:
+                pending.append((sub_top, sub_git))
     return drivers
+
+
+# The include directives (`include.path`, `includeIf.<condition>.path`) in a
+# repository's configuration, listed whatever their condition.
+_INCLUDE_KEYS = r"^include(if\..*)?\.path$"
+
+
+def _within(directory: Path, roots: set[tuple[int, int]]) -> bool | None:
+    """Whether `directory` is a root, or inside one: True if strictly inside,
+    False if a root itself, None if neither. Judged by file identity (device
+    and inode), so letter case and links make no difference."""
+    for depth, ancestor in enumerate((directory, *directory.parents)):
+        try:
+            found = ancestor.stat()
+        except OSError:
+            continue
+        if (found.st_dev, found.st_ino) in roots:
+            return depth > 0
+    return None
+
+
+def _follow(target: Path, roots: set[tuple[int, int]]) -> Path | None:
+    """The path reading `target` reads; None when what it reads can change
+    with what git writes.
+
+    `roots` are the working tree and the Git directories. The path is
+    followed the way the system follows it, link by link, and None is
+    returned when it:
+
+    - follows a link that lies inside a root, which a write can change
+      (one named `.git` excepted);
+    - takes a `..` from a directory strictly inside a root, which a write
+      can replace with a link (a root itself cannot be replaced, nor a
+      `.git` strictly inside a root or a directory under one);
+    - has a `..` after a part that does not exist yet, which could land
+      anywhere once something is written there.
+
+    The path returned is the existing part, links resolved, joined with the
+    part that does not exist yet.
+    """
+    current = Path(target.anchor)
+    parts = list(target.parts[1:])
+    links = 0
+    while parts:
+        name = parts.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            # A `.git` strictly inside a root, and what is under it, git never writes
+            # over.
+            if _within(current, roots) and not any(
+                ancestor.name.casefold() == ".git" and _within(ancestor, roots)
+                for ancestor in (current, *current.parents)
+            ):
+                return None
+            current = current.parent
+            continue
+        step = current / name
+        if step.is_symlink():
+            links += 1
+            # git writes no path named `.git`, so a link by that name stays.
+            if links > 40 or (
+                _within(current, roots) is not None and name.casefold() != ".git"
+            ):
+                return None
+            linked = Path(os.readlink(step))
+            parts = (
+                list(linked.parts[1:] if linked.is_absolute() else linked.parts) + parts
+            )
+            if linked.is_absolute():
+                current = Path(linked.anchor)
+            continue
+        if not step.exists():
+            if ".." in parts:
+                return None
+            return current.joinpath(name, *parts)
+        current = step
+    return current
+
+
+def _identity(path: str | os.PathLike[str]) -> tuple[int, int]:
+    found = os.stat(path)
+    return (found.st_dev, found.st_ino)
+
+
+class _Tracked:
+    """The paths the repository's index tracks, read once when first asked.
+
+    Compared case-folded and NFC-normalized, so a filesystem that ignores
+    case or normalization cannot make a tracked path look untracked.
+    """
+
+    def __init__(self, repo: git.Repo) -> None:
+        self._repo = repo
+        self._paths: set[str] | None = None
+        assert repo.working_tree_dir is not None
+        self.tree = _identity(repo.working_tree_dir)
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return unicodedata.normalize("NFC", path).casefold()
+
+    def __contains__(self, path: Path) -> bool:
+        """Whether `path` is a tracked path of the working tree."""
+        for ancestor in (path, *path.parents):
+            try:
+                if _identity(ancestor) != self.tree:
+                    continue
+            except OSError:
+                continue
+            relative = path.relative_to(ancestor)
+            if not relative.parts or any(
+                part.casefold() == ".git" for part in relative.parts
+            ):
+                return False  # git writes no path with a `.git` component
+            relative = relative.as_posix()
+            if self._paths is None:
+                listed = self._repo.git.ls_files("-z", "--full-name")
+                self._paths = {self._key(p) for p in listed.split("\0") if p}
+            return self._key(relative) in self._paths
+        return False
+
+
+def _refuse_config_git_writes(repo: git.Repo, tracked: _Tracked) -> None:
+    """Refuse a repository whose own configuration file its content can rewrite.
+
+    A configuration file that is a path the index tracks is rewritten by a
+    checkout or a merge, and the git processes such a command starts read it
+    afresh, before `_rewrite_tree` can read the drivers again; a link, or the
+    same file under another name (a hard link), can be pointed at one. So
+    the repository's configuration files (`config` and `config.worktree`, in
+    its Git directory and, for a linked worktree, its common directory) must
+    not be links, must have no other name, must not be reached through a
+    link inside the working tree (other than `.git`), and must not be tracked.
+    """
+    for directory in {Path(repo.git_dir), Path(repo.common_dir)}:
+        for name in ("config", "config.worktree"):
+            config = directory / name
+            if not os.path.lexists(config):
+                continue
+            # Links above the working tree are the user's; one inside it
+            # (`_follow`) is one a checkout can change.
+            followed = _follow(config, {tracked.tree})
+            if (
+                config.is_symlink()
+                or config.stat().st_nlink > 1
+                or followed is None
+                or followed in tracked
+            ):
+                raise git.GitError(
+                    f"The repository at '{repo.working_tree_dir}' keeps its "
+                    "configuration in a file that is a link, has another "
+                    "name, or is tracked in its working tree, where a Git "
+                    "command could rewrite it while it runs; such a "
+                    "repository is not opened."
+                )
+
+
+def _refuse_includes_git_writes(repo: git.Repo, tracked: _Tracked | None) -> None:
+    """Refuse a repository whose configuration includes a file git writes.
+
+    The overrides are read once, before a command runs, and only the drivers
+    named then are emptied. A command can write a file the repository's
+    configuration includes (git skips an include whose file is missing): a
+    checkout or a merge writes each path the index tracks, and git writes
+    `MERGE_MSG` and others in the Git directory. The git processes that
+    command starts itself read the configuration afresh, before
+    `_rewrite_tree` can read the drivers again. So an include from the
+    repository's own configuration is refused before anything runs when it
+    names a file in the Git directory, a path the index tracks, a file with
+    another name (a hard link), or a link to a file in the working tree,
+    or when what it names can change with a write
+    (`_follow`); and so is one in a file it includes, at any depth and
+    whatever the conditions on the way. A file in the working tree that the
+    index does not track is read as it is: a branch that starts tracking it
+    is caught by `_rewrite_tree`'s re-check. Includes from the user's global
+    or system configuration are the user's.
+    """
+    git_dirs = {_identity(repo.git_dir), _identity(repo.common_dir)}
+    roots = git_dirs | ({tracked.tree} if tracked is not None else set())
+    try:
+        listed = repo.git.config(
+            "--show-scope", "--show-origin", "-z", "--get-regexp", _INCLUDE_KEYS
+        )
+    except git.GitCommandError as e:
+        if e.status != 1:  # 1 is "nothing matched"
+            raise
+        return
+    # -z prints `<scope>\0file:<origin>\0<key>\n<value>\0` for each entry,
+    # the origin relative to the directory git ran in.
+    fields = listed.split("\0")
+    pending = [
+        (entry.partition("\n")[2], Path(repo.working_dir) / origin[len("file:") :])
+        for scope, origin, entry in zip(fields[0::3], fields[1::3], fields[2::3])
+        if scope not in _TRUSTED_SCOPES
+    ]
+    seen: set[tuple[int, int]] = set()  # files listed, by identity
+    while pending:
+        value, including = pending.pop()
+        target = Path(os.path.expanduser(value))
+        if not target.is_absolute():
+            target = including.parent / target
+        followed = _follow(target, roots)
+        if (
+            followed is None
+            or _within(followed, git_dirs) is not None
+            or (target.is_file() and target.stat().st_nlink > 1)
+            or (
+                tracked is not None
+                and (
+                    followed in tracked
+                    or (
+                        target.is_symlink()
+                        and _within(Path(os.path.realpath(target)), {tracked.tree})
+                        is not None
+                    )
+                )
+            )
+        ):
+            raise git.GitError(
+                f"The repository's configuration includes '{value}', a file "
+                "in its Git directory, a link, or a file its working tree "
+                "tracks, which a Git command could write while it runs; such "
+                "a repository is not opened. Move the included file "
+                "elsewhere, or remove the include."
+            )
+        # Its own includes, which git reads only when a condition holds.
+        if not target.is_file():
+            continue
+        found = _identity(target)
+        if found in seen:
+            continue  # a file that includes itself, under another spelling
+        seen.add(found)
+        try:
+            nested = repo.git.config(
+                "--no-includes",
+                "--file",
+                str(target),
+                "-z",
+                "--get-regexp",
+                _INCLUDE_KEYS,
+            )
+        except git.GitCommandError as e:
+            if e.status != 1:
+                raise
+            continue
+        pending += [
+            (entry.partition("\n")[2], target) for entry in nested.split("\0") if entry
+        ]
 
 
 def harden_repo(repo: git.Repo) -> None:
     """Keep every git command run for `repo` from running a program it names.
 
     Sets `HARDENED_CONFIG` and `_LFS_ENV` on the repository's git, then reads
-    which filter and merge drivers (and Git LFS programs, `_LISTED_KEYS`) the
+    which filter and merge drivers, Git LFS programs and configured hooks
+    (`_LISTED_KEYS`) the
     repository's own configuration (its `.git/config`,
     a worktree's `config.worktree`, and files they include) defines, and
-    overrides each with an empty command. The same read checks that git
+    overrides each with an empty command, or turns the hook off
+    (`_override`). The same read checks that git
     applied the overrides: git older than 2.31 ignores GIT_CONFIG_COUNT, and
     is refused rather than run unprotected; so is git older than 2.33 for a
     repository with a checked-out submodule (`_submodule_drivers`). Lazy
-    fetching is turned off (GIT_NO_LAZY_FETCH), and a repository with a
-    promisor remote is refused on a git too old to honor that
-    (`_PROMISOR_KEYS`).
+    fetching is turned off (GIT_NO_LAZY_FETCH). A repository whose own
+    configuration includes a file a git command can write is refused
+    (`_refuse_includes_git_writes`), as is one whose configuration file is a
+    link or a tracked path (`_refuse_config_git_writes`), and a repository
+    with a promisor remote, or a checked-out submodule with one, is refused
+    on a git too old to honor that (`_PROMISOR_KEYS`).
     """
     entries = list(HARDENED_CONFIG)
     repo.git.update_environment(
@@ -396,12 +807,16 @@ def harden_repo(repo: git.Repo) -> None:
             "overrides that keep a repository's own configuration from running "
             "programs"
         )
+    tracked = _Tracked(repo) if repo.working_tree_dir is not None else None
+    if tracked is not None:
+        _refuse_config_git_writes(repo, tracked)
+    _refuse_includes_git_writes(repo, tracked)
     drivers |= _submodule_drivers(repo)
     if drivers:
-        entries += [(key, "") for key in sorted(drivers)]
+        entries += sorted({_override(key) for key in drivers})
         repo.git.update_environment(**_config_env(entries))
     if not _honors_no_lazy_fetch(repo.git.version_info):
-        _refuse_promisor_remote(repo)
+        _refuse_promisor_remote(repo.git)
 
 
 def git_status(repo: git.Repo) -> str:
@@ -486,6 +901,34 @@ def _has_staged_changes(repo: git.Repo) -> bool:
     return bool(repo.index.diff(repo.head.commit))
 
 
+def _commit_date(repo: git.Repo, role: str) -> str | None:
+    """`GIT_<role>_DATE`, as git itself reads it (#5690); None when unset.
+
+    GitPython's `index.commit()` parses these variables with its own
+    `parse_date()`, which rejects formats `git commit` accepts (ISO-8601 with
+    `Z`, `+02:00` or `-0500` offsets, fractional seconds). `git var` parses
+    them with git's own date parser, so every format and every rejection
+    matches `git commit`. The `<timestamp> <offset>` it prints is git's
+    internal format, which `parse_date()` accepts as the explicit
+    `author_date`/`commit_date`. The placeholder name and email only keep
+    `git var` from refusing an unset identity; the date is all that is read.
+    `role` is `AUTHOR` or `COMMITTER`.
+    """
+    variable = f"GIT_{role}_DATE"
+    # Unset or empty means "now" to git and to GitPython alike.
+    if not os.environ.get(variable):
+        return None
+    try:
+        ident = repo.git.var(
+            f"GIT_{role}_IDENT",
+            env={f"GIT_{role}_NAME": "-", f"GIT_{role}_EMAIL": "-"},
+        )
+    except git.GitCommandError as e:
+        raise ValueError(f"{variable}: {_git_stderr(e)}") from e
+    timestamp, offset = ident.rsplit(" ", 2)[1:]
+    return f"{timestamp} {offset}"
+
+
 def git_commit(
     repo: git.Repo, message: str, *, allowed_repository: Path | None = None
 ) -> str:
@@ -497,6 +940,8 @@ def git_commit(
             "No changes staged for commit. Use git_add to stage changes first; "
             "git_status shows what is currently staged."
         )
+    author_date = _commit_date(repo, "AUTHOR")
+    commit_date = _commit_date(repo, "COMMITTER")
     git_dir = Path(repo.git_dir)
     merge_head = git_dir / "MERGE_HEAD"
     if merge_head.exists():
@@ -506,16 +951,33 @@ def git_commit(
         parents = [repo.head.commit] + [
             repo.commit(sha) for sha in merge_head.read_text().split()
         ]
-        commit = repo.index.commit(message, parent_commits=parents, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            parent_commits=parents,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
         autostash_note = _apply_merge_autostash(repo, allowed_repository)
     else:
         # skip_hooks: GitPython runs the repository's hooks itself, ignoring
         # the core.hooksPath override (`harden_repo`).
-        commit = repo.index.commit(message, skip_hooks=True)
+        commit = repo.index.commit(
+            message,
+            skip_hooks=True,
+            author_date=author_date,
+            commit_date=commit_date,
+        )
         autostash_note = ""
     return f"Changes committed successfully with hash {commit.hexsha}{autostash_note}"
+
+
+_AUTOSTASH_KEPT = (
+    "\nThe merge's autostash record is not a commit id; it was not applied, "
+    "and is left in .git/MERGE_AUTOSTASH."
+)
 
 
 def _apply_merge_autostash(
@@ -530,12 +992,41 @@ def _apply_merge_autostash(
     autostash = Path(repo.git_dir) / "MERGE_AUTOSTASH"
     if not autostash.exists():
         return ""
-    stash_oid = autostash.read_text().strip()
+    recorded = autostash.read_text().strip()
+    # git reads an all-digit argument to `git stash apply` as `stash@{N}`, so
+    # only a full object id is taken, resolved once, and the same id is both
+    # checked and applied. Any other record is left in place, unapplied, for
+    # the user to look at.
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded):
+        return _AUTOSTASH_KEPT
+    stash_oid = repo.git.rev_parse(
+        "--verify", "--end-of-options", f"{recorded}^{{commit}}"
+    )
+    if stash_oid != recorded:
+        return _AUTOSTASH_KEPT
+    # A third parent holds untracked files, which `git stash apply` restores
+    # with further git processes (`read-tree`, `checkout-index`) that read the
+    # configuration afresh. `git merge --autostash` never records one, so
+    # such a stash is kept in the stash list rather than applied.
+    if len(repo.git.rev_list("--parents", "-n", "1", stash_oid).split()) > 3:
+        repo.git.stash("store", "-m", "autostash", "-q", stash_oid)
+        autostash.unlink()
+        return (
+            "\nThe autostash holds untracked files and was not applied. It is "
+            'in the stash; run "git stash pop" or "git stash drop" at any time.'
+        )
     try:
         # Through _rewrite_tree although nothing after it runs a driver today
         # (`git stash store` runs none): any later git command must be safe.
+        # -q: without it, `git stash apply` ends by running `git status`,
+        # a second process that reads the configuration afresh.
         _rewrite_tree(
-            repo, "stash", "apply", stash_oid, allowed_repository=allowed_repository
+            repo,
+            "stash",
+            "apply",
+            "-q",
+            stash_oid,
+            allowed_repository=allowed_repository,
         )
         note = "\nApplied autostash."
     except git.GitCommandError:
@@ -685,6 +1176,28 @@ def git_create_branch(
     return f"Created branch '{branch_name}' from {base_label}"
 
 
+def _recheck_includes(
+    repo: git.Repo, command: str, allowed_repository: Path | None
+) -> None:
+    """`refuse_outside_includes` again, after git `command` wrote the tree.
+
+    A write can change an included file inside the repository so that it
+    includes one outside, and `harden_repo` reads the configuration with its
+    includes, so this runs first. A refusal stops the call as
+    `_rewrite_tree`'s re-check does.
+    """
+    try:
+        refuse_outside_includes(repo, Path(repo.working_dir), allowed_repository)
+    except (ValueError, git.GitCommandError) as e:
+        raise git.GitError(
+            f"Stopped: after git {command} changed the working tree, the "
+            "repository no longer passes the --repository check. The "
+            f"working tree was left as git {command} wrote it (a merge may "
+            "still be in progress), and no further git command was run: "
+            f"{e}"
+        ) from e
+
+
 def _rewrite_tree(
     repo: git.Repo,
     command: str,
@@ -698,13 +1211,17 @@ def _rewrite_tree(
 
     `harden_repo` reads the repository's configuration when the call opens
     the repository, but that configuration can depend on the working tree: an
-    `[include]` or `[includeIf]` path into it (git skips one whose file is
-    missing), a `.git/config` that is a link into it, or an `includeIf
-    "onbranch:..."` that a branch switch satisfies. A command that writes the
-    tree can so create or change configuration. Git reads configuration once
-    per process, at start, so the command itself runs under what was read,
-    but every git command after it in the same call reads afresh, and would
-    find filter or merge drivers that were never overridden. Every command
+    `includeIf "onbranch:..."` that a branch switch satisfies, or an include
+    of an untracked path that the write starts tracking. (An include of a
+    tracked path or a file in the Git directory, and a configuration file
+    that is a link or a tracked path, are refused at open; this re-check
+    refuses them once a write makes them so.) A
+    command that writes the tree can so create or change configuration. Git
+    reads configuration once per process, at start, so the command itself
+    runs under what was read, provided it starts no further git process
+    after its write (the strategy and the autostash are pinned so that none
+    does), but every git command after it in the same call reads afresh,
+    and would find filter or merge drivers that were never overridden. Every command
     that writes the tree therefore goes through here, and the drivers are
     read again before any other git command runs, whether or not it failed:
     a failed merge has written files too, and its cleanup runs git next.
@@ -715,11 +1232,12 @@ def _rewrite_tree(
 
     The same holds for where git operates (#5599). `open_repo` checked the
     directories git uses against `allowed_repository` (`--repository`) before
-    the write, and the write can move them: a `.git/config` that is a link to
-    a tracked file gains a `core.worktree` naming a directory outside, and
-    the next git command that writes the tree (the `git merge --abort` after
-    a conflict) writes there instead. So `validate_opened_repo` runs again
-    too, after the drivers are read, as at open. A repository that no longer
+    the write, and the write can change the configuration that decides them
+    (above). `_pin_git_locations` keeps configuration read later from moving
+    them, but the write can also change what the git directory and the index
+    hold. So
+    `validate_opened_repo` runs again too, after the drivers are read, as at
+    open (it sees the pinned directories). A repository that no longer
     passes stops the call the same way: no git command can be trusted to
     stay inside, the cleanup included, so the tree stays as written.
     """
@@ -727,6 +1245,7 @@ def _rewrite_tree(
         runner = repo.git(c=config) if config is not None else repo.git
         return getattr(runner, command)(*args)
     finally:
+        _recheck_includes(repo, command, allowed_repository)
         try:
             harden_repo(repo)
         except git.GitCommandError as e:
@@ -761,6 +1280,16 @@ def git_checkout(
     repo.rev_parse(
         branch_name
     )  # Validates branch_name is a real git ref, throws BadName if not
+    if repo.head.is_valid():
+        # A checkout that replaces a submodule deletes its directory, which
+        # git does not count as local changes; see _submodules_replaced.
+        _refuse_replacing_submodules(
+            repo,
+            [repo.head.commit.hexsha],
+            repo.commit(branch_name).hexsha,
+            f"Checkout of '{branch_name}'",
+            "check it out again",
+        )
     # --quiet: without it, git checks each checked-out submodule of the new
     # branch for local changes, running git inside it under its own
     # configuration; the reply below does not use git's output.
@@ -833,14 +1362,46 @@ def _on_disk_spelling(root: Path, path: str) -> str:
         names = os.listdir(parent)
         if name not in names:
             wanted = os.lstat(parent / name)
-            name = next(
-                entry
-                for entry in names
-                if os.path.samestat(os.lstat(parent / entry), wanted)
+            listed = next(
+                (
+                    entry
+                    for entry in names
+                    if os.path.samestat(os.lstat(parent / entry), wanted)
+                ),
+                None,
             )
+            if listed is None:
+                # `name` exists but is no entry of `parent` (`..` or `.`);
+                # the caller refuses such paths first, so this is a backstop.
+                raise ValueError(f"Invalid path {path!r} in the working tree")
+            name = listed
         spelled.append(name)
         parent = parent / name
     return "/".join(spelled)
+
+
+def _unsafe_source_path(repo: git.Repo, head: str, source: str) -> str | None:
+    """The first path a merge of `source` would write that git refuses, if any.
+
+    A source's tree can name what git never writes itself (an entry `..`,
+    `.git`, or on Windows `x:`), and git refuses it only once the merge runs,
+    after it has looked on disk for an untracked file in its way: git's reply,
+    and the tool's own checks (`_ignored_files_overwritten`), would then tell
+    the caller whether something exists outside the working tree. So every
+    path the source adds or changes is checked first, by name alone, the way
+    `_unsafe_index_entry` checks an index entry.
+    """
+    changed = repo.git.diff_tree(
+        "-r", "-z", "--no-renames", "--name-only", "--diff-filter=d", head, source
+    ).split("\0")
+    return next(
+        (
+            path
+            for path in sorted(changed)
+            if path and _unsafe_index_entry(os.fsencode(path))
+        ),
+        None,
+    )
 
 
 def _ignored_files_overwritten(repo: git.Repo, head: str, source: str) -> list[str]:
@@ -886,6 +1447,8 @@ def _ignored_files_overwritten(repo: git.Repo, head: str, source: str) -> list[s
                 written.add(f"{prefix}~HEAD")
         if path in deleted_dirs:
             written.add(f"{path}~{source}")
+    # `git_merge` refused any added path that leaves the working tree
+    # (`_unsafe_source_path`), so none reaches the lookups below.
     in_the_way: set[str] = set()
     for path in written:
         parts = path.split("/")
@@ -947,7 +1510,9 @@ def git_merge(
             "A merge is already in progress; conclude it with git_commit first"
         )
     # Not `repo.is_dirty()`, whose `git diff` looks inside submodules
-    # (_NO_SUBMODULE_STATUS); a merge never touches a submodule's working tree.
+    # (_NO_SUBMODULE_STATUS), running git under each one's own configuration.
+    # A submodule's local work is therefore invisible here; a merge that would
+    # delete it is refused below (`_refuse_replacing_submodules`).
     if repo.git.status("--porcelain", "--untracked-files=no", _NO_SUBMODULE_STATUS):
         raise ValueError(
             f"Cannot merge into '{target}': the working tree has uncommitted "
@@ -966,18 +1531,32 @@ def git_merge(
             "have diverged. Nothing was changed. Pass fast_forward_only=false "
             "to create a merge commit."
         )
+    _refuse_replacing_submodules(
+        repo,
+        _merge_bases(
+            repo,
+            head.hexsha,
+            source.hexsha,
+            what=f"Merge of '{source_branch}' into '{target}'",
+        ),
+        source.hexsha,
+        f"Merge of '{source_branch}' into '{target}'",
+        "merge again",
+    )
     # The flags pin the outcome this tool describes, whatever the user's
     # config says (merge.ff, branch.<name>.mergeOptions): --ff/--ff-only
     # choose fast-forwarding, --commit and --no-squash make a merge that
     # succeeds a completed one that moves HEAD, and --no-edit keeps git from
     # opening an editor for the message. --no-gpg-sign and
     # --no-verify-signatures keep `gpg.program` from running whatever asks
-    # for it (see `_LISTED_KEYS`). --no-overwrite-ignore refuses to
-    # replace an ignored local file (a `.env`, say) that the source tracks:
-    # `is_dirty()` cannot see one, and git would overwrite it unrecoverably.
-    # Git honors it only on a fast-forward, so a merge commit is checked
-    # first (`_ignored_files_overwritten`), and runs with directory-rename
-    # detection off, so it writes no path that check cannot predict.
+    # for it (see `_LISTED_KEYS`), and --no-log keeps the message from
+    # listing (and verifying) a signed tag of the merged commit.
+    # --no-overwrite-ignore refuses to replace an ignored local file (a
+    # `.env`, say) that the source tracks: `is_dirty()` cannot see one, and
+    # git would overwrite it unrecoverably. Git honors it only on a
+    # fast-forward, so a merge commit is checked first
+    # (`_ignored_files_overwritten`), and runs with directory-rename detection
+    # off, so it writes no path that check cannot predict.
     #
     # Git is given the commit validated above, not the name: a name can stand
     # for more than one commit (`git merge FETCH_HEAD` merges every head
@@ -986,6 +1565,15 @@ def git_merge(
     # names what the caller asked for.
     mode = "--ff-only" if fast_forward_only else "--ff"
     what = f"Merge of '{source_branch}' into '{target}'"
+    invalid = _unsafe_source_path(repo, head.hexsha, source.hexsha)
+    if invalid is not None:
+        # Fast-forward or not, before git or any check looks on disk. repr:
+        # escaped, the source's own name carries no line breaks or control
+        # sequences into the result.
+        raise ValueError(
+            f"{what} refused: the source tracks an invalid path {invalid!r}. "
+            "Nothing was changed."
+        )
     if not fast_forward:
         ignored = _ignored_files_overwritten(repo, head.hexsha, source.hexsha)
         if ignored:
@@ -1004,6 +1592,7 @@ def git_merge(
             "--no-edit",
             "--no-gpg-sign",
             "--no-verify-signatures",
+            "--no-log",
             "--no-overwrite-ignore",
             "-m",
             f"Merge '{source_branch}' into '{target}'",
@@ -1019,6 +1608,129 @@ def git_merge(
     return (
         f"Merged '{source_branch}' into '{target}' with merge commit "
         f"{merged.hexsha[:7]}"
+    )
+
+
+def _submodules_replaced(
+    repo: git.Repo, head: str, bases: list[str], target: str
+) -> list[str]:
+    """The checked-out submodules moving the working tree to `target` deletes.
+
+    Where `target` has something other than a directory at a submodule's
+    path (a file, a link), or at a directory above it, git deletes the
+    submodule's directory to write it, with every file in it: edits, untracked
+    and ignored files, and a `.git` directory that is not absorbed. The
+    clean-tree check cannot see any of these, since it does not look inside a
+    submodule. A submodule that is only removed, or replaced by a directory,
+    keeps its directory, and one that is not checked out has an empty one.
+
+    The paths written are those `target` changed since each of `bases`: for a
+    merge, the merge bases (on a fast-forward, HEAD itself), not a diff of
+    HEAD against the source, which would count the current branch's own
+    changes as the source's; for a checkout, HEAD. Each is matched to a submodule's directory, or a directory above
+    it, by identity on disk (`os.path.samestat`), so a spelling a case- or
+    normalization-insensitive filesystem treats as the same name (`SUB` for
+    `sub`) matches too, as it does for git.
+
+    Returns each such submodule whose directory is not empty. Git is never run
+    inside one: the paths come from the superproject's trees alone.
+    """
+    root = Path(repo.working_dir)
+    # Each checked-out submodule HEAD tracks, with the identity of its
+    # directory and of each directory above it, outermost first.
+    chains: dict[str, list[os.stat_result]] = {}
+    listed = repo.git.ls_tree("-r", "-z", "--full-tree", head)
+    for entry in listed.split("\0"):
+        info, _, path = entry.partition("\t")
+        if not info.startswith("160000 "):
+            continue
+        # HEAD's tree matches the index (the tree is clean), and every index
+        # entry was checked when the repository was opened.
+        unsafe = _unsafe_index_entry(os.fsencode(path))
+        if unsafe:  # pragma: no cover  # ruled out on open, see above
+            raise ValueError(f"Invalid submodule path {path!r}")
+        directory = root / path
+        if (
+            directory.is_dir()
+            and not directory.is_symlink()
+            and any(directory.iterdir())
+        ):
+            parts = path.split("/")
+            chains[path] = [
+                os.lstat(root / "/".join(parts[:depth]))
+                for depth in range(1, len(parts) + 1)
+            ]
+    if not chains:
+        return []
+    replaced: set[str] = set()
+    for base in bases:
+        changes = repo.git.diff_tree(
+            "-r", "-z", "--no-renames", "--raw", base, target
+        ).split("\0")
+        for info, path in zip(changes[0::2], changes[1::2]):
+            # `:<old mode> <new mode> <old sha> <new sha> <status>`
+            new_mode = info.removeprefix(":").split(" ")[1]
+            # A deletion writes nothing, and a path git refuses to write is
+            # never looked up: git stops the merge on it anyway.
+            if new_mode == "000000" or _unsafe_index_entry(os.fsencode(path)):
+                continue
+            try:
+                written = os.lstat(root / path)
+            except OSError:
+                continue  # nothing there to be replaced
+            for submodule, chain in chains.items():
+                for depth, directory in enumerate(chain, 1):
+                    # A gitlink written at the submodule's own path updates
+                    # it; git leaves its working tree alone.
+                    if os.path.samestat(written, directory) and not (
+                        depth == len(chain) and new_mode == "160000"
+                    ):
+                        replaced.add(submodule)
+    return sorted(replaced)
+
+
+def _refuse_replacing_submodules(
+    repo: git.Repo, bases: list[str], target: str, what: str, retry: str
+) -> None:
+    """Refuse a working-tree write that would delete a submodule's files.
+
+    `what` names the operation ("Merge of 'x' into 'y'"), and `retry` is what
+    to do once the submodule is out of the way. See `_submodules_replaced`.
+    """
+    submodules = _submodules_replaced(repo, repo.head.commit.hexsha, bases, target)
+    if submodules:
+        path = submodules[0]
+        raise ValueError(
+            f"{what} refused: it would replace the checked-out submodule "
+            f"{path!r} and delete the files in its directory. Nothing was "
+            "changed. Save any work in it, then deinitialize it (git submodule "
+            f"deinit {path}) and {retry}."
+        )
+
+
+def _merge_bases(repo: git.Repo, head: str, source: str, *, what: str) -> list[str]:
+    """Every merge base of `head` and `source`, for `_submodules_replaced`.
+
+    Every base, so a criss-cross merge counts each side's changes. None for
+    unrelated histories (`git merge-base` exits 1 with no output), which git
+    refuses to merge itself, so there is nothing to check. Any other failure
+    (an unreadable object, say) leaves the check undone, so the merge is
+    refused rather than run unchecked.
+    """
+    status, out, err = repo.git.merge_base(
+        "--all",
+        head,
+        source,
+        with_exceptions=False,
+        with_extended_output=True,
+    )
+    if status == 0:
+        return out.split()
+    if status == 1 and not out:
+        return []
+    raise ValueError(
+        f"{what} refused: could not determine the merge base to check it "
+        f"against. Nothing was changed. Git reported:\n{err.strip()}"
     )
 
 
@@ -1071,6 +1783,49 @@ def git_show(repo: git.Repo, revision: str) -> str:
     return "".join(output)
 
 
+# Each `--repository` root as it was when its server was created: the path it
+# resolved to, and the identity (device, inode) of the directory there. Keyed
+# by the configured path. Resolving the configured path again on each call
+# would follow the root renamed away and a link, or another directory, put in
+# its place, and serve whatever repository then sits there.
+_ROOTS: dict[Path, tuple[Path, tuple[int, int]]] = {}
+
+
+def record_root(allowed_repository: Path) -> Path:
+    """Fix the `--repository` root: resolve it and record its identity."""
+    resolved = allowed_repository.resolve()
+    st = os.stat(resolved)
+    _ROOTS[allowed_repository] = (resolved, (st.st_dev, st.st_ino))
+    return resolved
+
+
+def fixed_root(allowed_repository: Path) -> Path:
+    """The `--repository` root as fixed at startup, still the same directory.
+
+    Raises ValueError when the path the root resolved to is no longer the
+    directory that was there (a link now, or another directory), so that a
+    call made after the root was replaced does not reach what replaced it. A
+    replacement that races a call already past this check is not caught: the
+    call goes on to use the path by name. A root not yet recorded (a check called
+    with no server created) is recorded now.
+    """
+    if allowed_repository not in _ROOTS:
+        return record_root(allowed_repository)
+    resolved, identity = _ROOTS[allowed_repository]
+    try:
+        st = os.lstat(resolved)
+        same = not stat.S_ISLNK(st.st_mode) and (st.st_dev, st.st_ino) == identity
+    except OSError:
+        same = False
+    if not same:
+        raise ValueError(
+            f"The allowed repository '{resolved}' is no longer the directory "
+            "the server started with; restart the server to use the directory "
+            "now at this path"
+        )
+    return resolved
+
+
 def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None:
     """Validate that repo_path is within the allowed repository path.
 
@@ -1082,10 +1837,11 @@ def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None
     if allowed_repository is None:
         return  # No restriction configured
 
-    # Resolve both paths to handle symlinks and relative paths
+    # The root as fixed at startup, never the configured path resolved again.
+    resolved_allowed = fixed_root(allowed_repository)
+    # Resolve repo_path to handle symlinks and relative paths
     try:
         resolved_repo = repo_path.resolve()
-        resolved_allowed = allowed_repository.resolve()
     except (OSError, RuntimeError):
         raise ValueError(f"Invalid path: {repo_path}")
 
@@ -1146,12 +1902,25 @@ def record_root_git_dirs(allowed_repository: Path) -> tuple[Path, Path] | None:
     repository, a `commondir` outside, `git init --separate-git-dir`) is not
     the root's own, since nothing outside the root confirms it: None is
     recorded, and every call that would use it is refused.
+
+    A root `harden_repo` refuses records nothing: the refusal is logged, and
+    the next use records the root again, so a root put right is served
+    without a restart.
     """
-    allowed = allowed_repository.resolve()
+    allowed = fixed_root(allowed_repository)
     own: tuple[Path, Path] | None = None
     try:
         with _RootRepo(allowed, expand_vars=False) as repo:
-            harden_repo(repo)
+            try:
+                harden_repo(repo)
+            except git.GitError as refused:
+                # Its refusals are plain GitErrors; a failing git command
+                # (a subclass) is recorded as before.
+                if type(refused) is not git.GitError:
+                    raise
+                logging.getLogger(__name__).warning(f"{allowed_repository}: {refused}")
+                _ROOT_GIT_DIRS.pop(allowed_repository, None)
+                return None
             git_dir, common_dir = (
                 Path(p).resolve()
                 for p in repo.git.rev_parse(
@@ -1205,6 +1974,20 @@ def _is_submodule_of(
     return (git_dir / named).resolve() == allowed
 
 
+@cache
+def _no_work_tree() -> Path:
+    """A working tree for a bare repository, which git reports but never uses.
+
+    Git refuses every command that needs a working tree when `GIT_WORK_TREE`
+    is not a directory, as it does in a bare repository. The path is a name
+    nothing creates, in a directory of the server's own (0700, made once and
+    removed at exit), so that no other user can make it a directory.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="mcp-git-no-work-tree-"))
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return directory.resolve() / "none"
+
+
 def validate_opened_repo(
     repo: git.Repo, repo_path: Path, allowed_repository: Path | None
 ) -> None:
@@ -1226,19 +2009,33 @@ def validate_opened_repo(
     GitPython's (which some tools read directly) are checked: GitPython does
     not apply `core.worktree`, so the two can differ.
 
+    Their Git directories and common directories must be the same.
+
+    A git directory or common directory inside the allowed repository must
+    lie under a `.git` component of its path (`.git`, `.git/worktrees/<name>`,
+    `.git/modules/<name>`), which git never checks out into. Anywhere else it
+    is a working-tree path, and a checkout can put a link there (a tracked
+    `store/logs/HEAD`) before git writes through it in the same command. A
+    bare repository has no working tree, so its own directory is allowed.
+
     Git also reaches past those directories from inside them, so
-    `_check_git_dir_contents` holds what they contain to the same boundary,
-    and `_check_index_entries` the paths the index names in the working tree.
+    `_check_git_dir_contents` holds the links they contain to those git
+    directories themselves, and `_check_index_entries` the paths the index
+    names in the working tree.
+
+    A refusal names only `repo_path` and what kind of directory was refused,
+    never where git resolved it: that would tell the client where a link it
+    cannot read leads.
     """
     if allowed_repository is None:
         return
 
-    allowed = allowed_repository.resolve()
+    allowed = fixed_root(allowed_repository)
 
-    def outside(used: Path) -> ValueError:
+    def outside(kind: str) -> ValueError:
         return ValueError(
-            f"Repository path '{repo_path}' uses '{used}', which is outside the "
-            f"allowed repository '{allowed_repository}'"
+            f"Repository path '{repo_path}' uses a {kind} outside the allowed "
+            f"repository '{allowed_repository}'"
         )
 
     git_dir, common_dir, bare = repo.git.rev_parse(
@@ -1247,15 +2044,35 @@ def validate_opened_repo(
         "--git-common-dir",
         "--is-bare-repository",
     ).splitlines()
-    working_trees = [] if bare == "true" else [repo.git.rev_parse("--show-toplevel")]
+    toplevel = None if bare == "true" else repo.git.rev_parse("--show-toplevel")
+    no_work_tree = _no_work_tree()
+    if (
+        toplevel is not None
+        and Path(toplevel).resolve() == no_work_tree
+        and not no_work_tree.is_dir()
+    ):
+        # A bare repository under `_pin_git_locations`: git reports the
+        # pinned path as its working tree, but uses none.
+        bare, toplevel = "true", None
+    working_trees = [] if toplevel is None else [toplevel]
     if repo.working_tree_dir is not None:
         working_trees.append(str(repo.working_tree_dir))
     for working_tree in map(Path, working_trees):
         if not working_tree.resolve().is_relative_to(allowed):
-            raise outside(working_tree)
+            raise outside("working tree")
 
     git_dirs = [Path(git_dir), Path(repo.git_dir)]
     common_dirs = [Path(common_dir), Path(repo.common_dir)]
+    # The server reads the repository through GitPython too (its working
+    # tree, which `_submodule_drivers` walks, and its object store), so both
+    # must have opened the same one.
+    for used, seen in (git_dirs, common_dirs):
+        if used.resolve() != seen.resolve():
+            raise ValueError(
+                f"Repository path '{repo_path}' is read by Git as '{used}' "
+                f"but by the server as '{seen}'; such a repository is not "
+                "opened under --repository"
+            )
     escaped = [
         p for p in git_dirs + common_dirs if not p.resolve().is_relative_to(allowed)
     ]
@@ -1272,13 +2089,402 @@ def validate_opened_repo(
             and all(p.resolve() == own[1] for p in common_dirs)
         )
         if not is_own:
-            raise outside(escaped[0])
+            raise outside("git directory")
 
-    for directory in {p.resolve() for p in git_dirs + common_dirs}:
-        _check_git_dir_contents(repo_path, directory, allowed, outside)
+    if bare != "true" and any(
+        _in_working_tree_path(p.resolve(), allowed) for p in git_dirs + common_dirs
+    ):
+        raise _not_under_dot_git(repo_path)
+
+    admitted = {p.resolve() for p in git_dirs + common_dirs}
+    for directory in admitted:
+        _check_git_dir_contents(repo_path, directory, admitted)
+
+    _check_shared_files(repo_path, {p.resolve() for p in git_dirs + common_dirs})
 
     if bare != "true":
-        _check_index_entries(repo, repo_path)
+        _check_index_entries(repo, repo_path, Path(working_trees[0]))
+        _check_submodule_git_dirs(repo, repo_path, allowed, outside)
+
+    _check_outside_path_settings(repo, repo_path, allowed, git_dirs + common_dirs)
+
+
+def _in_working_tree_path(directory: Path, allowed: Path) -> bool:
+    """Whether `directory`, resolved, is inside `allowed` but under no `.git`."""
+    return directory.is_relative_to(allowed) and not any(
+        part.lower() == ".git" for part in directory.relative_to(allowed).parts
+    )
+
+
+def _not_under_dot_git(repo_path: Path) -> ValueError:
+    return ValueError(
+        f"Repository path '{repo_path}' uses a git directory that is not under "
+        "a .git directory, where a checkout can write into it: not allowed "
+        "with --repository"
+    )
+
+
+def _check_submodule_git_dirs(
+    repo: git.Repo,
+    repo_path: Path,
+    allowed: Path,
+    outside: Callable[[str], ValueError],
+) -> None:
+    """Hold each checked-out submodule's git directories to the allowed repository.
+
+    Git uses a checked-out submodule's git directory as well as the opened
+    repository's own, so it is held to the same boundary. A submodule whose
+    `.git` is a directory in the working tree, or a file naming a git
+    directory elsewhere, lies outside the directories `validate_opened_repo`
+    has walked.
+
+    A submodule is found at each gitlink in the index, then inside it at each
+    of its own, the way git descends, and opened as the nested git opens it,
+    with `GIT_DIR=.git` in its directory. Its git directory and common
+    directory must lie inside the allowed repository, or under `modules/` in
+    the opened repository's own git directory, where git absorbs a
+    submodule's (a submodule root's and a linked worktree's git directory lie
+    outside the root), and one inside the allowed repository must lie under
+    a `.git` component of its path too. Only once both pass do
+    `_check_git_dir_contents` and `_check_shared_files` hold what they
+    contain to the same rules as the opened repository's own, with the
+    submodule's own git directories admitted. Its working tree must be its
+    own directory, where git checks it out and where an absorbed one's
+    `core.worktree` points, since git descends into the submodules its
+    working tree holds. A submodule git cannot open, or with no working
+    tree, is not descended into: the nested git cannot look inside it either.
+    """
+    absorbed = Path(repo.git_dir).resolve() / "modules"
+    # Called only for a repository with a working tree, which `working_dir` is.
+    pending = [(Path(repo.working_dir), repo.git)]
+    seen: set[Path] = set()
+    while pending:
+        top, top_git = pending.pop()
+        try:
+            # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
+            listing = top_git.ls_files("-z", "--stage")
+        except git.GitCommandError:
+            continue  # an index git cannot read, nor can the nested git
+        for entry in listing.split("\0"):
+            info, _, path = entry.partition("\t")
+            if not info.startswith("160000 "):
+                continue
+            submodule = top / path
+            if not (submodule / ".git").exists():
+                continue  # not checked out: git does not look inside
+            resolved = submodule.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            sub_git = git.Git(submodule)
+            sub_git.update_environment(**repo.git.environment(), GIT_DIR=".git")
+            try:
+                used = sub_git.rev_parse(
+                    "--path-format=absolute", "--git-dir", "--git-common-dir"
+                ).splitlines()
+            except git.GitCommandError:
+                continue  # not a repository git can open
+            # Every directory passes the boundary before either is walked, as
+            # in `validate_opened_repo`: a walk follows links into any
+            # admitted directory.
+            sub_admitted = list(dict.fromkeys(Path(p).resolve() for p in used))
+            for directory in sub_admitted:
+                if not (
+                    directory.is_relative_to(allowed)
+                    or directory.is_relative_to(absorbed)
+                ):
+                    raise outside("git directory")
+                if _in_working_tree_path(directory, allowed):
+                    raise _not_under_dot_git(repo_path)
+            for directory in sub_admitted:
+                _check_git_dir_contents(repo_path, directory, sub_admitted)
+            _check_shared_files(repo_path, sub_admitted)
+            try:
+                # Separate from the call above, which a submodule with no
+                # working tree still answers.
+                toplevel = Path(sub_git.rev_parse("--show-toplevel")).resolve()
+            except git.GitCommandError:
+                continue  # no working tree to look inside
+            if toplevel != resolved:
+                raise ValueError(
+                    f"Repository path '{repo_path}' uses a submodule whose "
+                    "working tree is not its own directory: not allowed with "
+                    "--repository"
+                )
+            pending.append((submodule, sub_git))
+
+
+# Settings naming a file git reads as it works, keyed by the lowercase name
+# `git config` lists them under.
+_PATH_SETTINGS = {
+    "core.attributesfile": "core.attributesFile",
+    "core.excludesfile": "core.excludesFile",
+    "diff.orderfile": "diff.orderFile",
+}
+
+
+def _expand_config_path(value: str, windows: bool = os.name == "nt") -> str | None:
+    """`value` expanded the way git expands a configuration path, or None.
+
+    Git drops a leading `:(optional)`, replaces a leading `~` or `~/` with
+    `HOME` and `~user/` with that user's home directory, and a leading
+    `%(prefix)/` with its own installation prefix. None stands for a value
+    whose expansion is not known here (no `HOME`, an unknown user, git's
+    prefix), which the caller refuses. Git for Windows looks up no named
+    user, so `~user` is refused there.
+    """
+    value = value.removeprefix(":(optional)")
+    if value.startswith("%(prefix)/"):
+        return None
+    if not value.startswith("~"):
+        return value
+    user, separator, rest = value[1:].partition("/")
+    if not user:
+        home = os.environ.get("HOME")
+        return None if home is None else home + separator + rest
+    if windows:
+        return None
+    expanded = os.path.expanduser(value)
+    return None if expanded.startswith("~") else expanded
+
+
+# Git 2.32 stopped following an in-tree `.gitattributes` that is a symbolic
+# link (git/git 2ef579e2).
+_MIN_REPOSITORY_GIT = (2, 32)
+
+
+def _outside_path_setting(
+    runner: git.Git, bases: list[Path], inside: list[Path]
+) -> str | None:
+    """The first of `_PATH_SETTINGS` `runner`'s repository sets outside `inside`.
+
+    Only the repository's own scopes are read: the same settings in the
+    user's global or system configuration are the user's own. A relative
+    value is resolved from each of `bases` (the working tree and the git
+    directory, where git may run) and must stay inside from every one.
+    """
+    try:
+        listed = runner.config(
+            "--show-scope",
+            "-z",
+            "--get-regexp",
+            r"^(core\.attributesfile|core\.excludesfile|diff\.orderfile)$",
+        )
+    except git.GitCommandError as e:
+        if e.status != 1:  # 1 is "nothing matched"
+            raise
+        return None
+    fields = listed.split("\0")
+    # -z prints `<scope>\0<key>\n<value>\0` for each entry.
+    for scope, entry in zip(fields[0::2], fields[1::2]):
+        key, _, value = entry.partition("\n")
+        if scope in _TRUSTED_SCOPES:
+            continue
+        expanded = _expand_config_path(value)
+        if expanded is None or not all(
+            any((base / expanded).resolve().is_relative_to(p) for p in inside)
+            for base in bases
+        ):
+            return _PATH_SETTINGS[key]
+    return None
+
+
+def _outside_include(files: list[Path], inside: list[Path]) -> bool:
+    """Whether an include in `files` names a target outside `inside`.
+
+    Each `include.path` and `includeIf.<condition>.path` counts, whatever its
+    condition and whether or not its target exists, so a refusal says nothing
+    about the file. A value is expanded as git expands a path
+    (`_expand_config_path`; one whose expansion is not known counts as
+    outside) and taken relative to the directory of the file that holds it,
+    with symbolic links resolved. A target inside is read in turn, for the
+    includes it holds.
+
+    Each file is read with `--no-includes` by a git started in an empty
+    directory that is no repository, so git reads that file and nothing the
+    repository's own configuration names: an outside file it includes is
+    never opened.
+    """
+    with tempfile.TemporaryDirectory(prefix="mcp-git-config-") as empty:
+        reader = git.Git(empty)
+        reader.update_environment(GIT_CEILING_DIRECTORIES=str(Path(empty).parent))
+        pending = list(files)
+        seen: set[Path] = set()
+        while pending:
+            file = pending.pop()
+            resolved = file.resolve()
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
+            try:
+                listed = reader.config(
+                    "--file",
+                    str(file),
+                    "--no-includes",
+                    "-z",
+                    "--get-regexp",
+                    r"^include(if\..*)?\.path$",
+                )
+            except git.GitCommandError as e:
+                if e.status != 1:  # 1 is "nothing matched"
+                    raise
+                continue
+            # -z prints `<key>\n<value>\0` for each entry.
+            for entry in filter(None, listed.split("\0")):
+                value = entry.partition("\n")[2]
+                expanded = _expand_config_path(value)
+                if expanded is None:
+                    return True
+                target = file.parent / expanded
+                if not any(target.resolve().is_relative_to(p) for p in inside):
+                    return True
+                pending.append(target)
+    return False
+
+
+def refuse_outside_includes(
+    repo: git.Repo, repo_path: Path, allowed_repository: Path | None
+) -> None:
+    """Refuse a repository whose own configuration includes a file outside it.
+
+    Under `--repository`, the repository's `.git/config` and a worktree's
+    `config.worktree` may include files only inside the allowed repository
+    or its git directories (`_outside_include`); includes belong in the
+    user's global configuration. Run before any git command reads the
+    configuration, so none reads an outside file first. The directories are
+    GitPython's, read from the repository's files without running git;
+    `validate_opened_repo` checks them afterwards.
+    """
+    if allowed_repository is None:
+        return
+    git_dir, common_dir = Path(repo.git_dir), Path(repo.common_dir)
+    inside = [allowed_repository.resolve(), git_dir.resolve(), common_dir.resolve()]
+    if _outside_include([common_dir / "config", git_dir / "config.worktree"], inside):
+        raise ValueError(
+            f"Repository path '{repo_path}' includes configuration from a file "
+            f"outside the allowed repository '{allowed_repository}'"
+        )
+
+
+def _submodule_git_dirs(submodule: Path) -> tuple[Path, Path] | None:
+    """The git and common directories of the submodule checked out at `submodule`.
+
+    Read from its `.git` (a directory, or a file naming one with `gitdir:`)
+    and that directory's `commondir`, without running git, so nothing in the
+    submodule's configuration is read yet. None when `.git` names no
+    directory, which git cannot open either.
+    """
+    dot_git = submodule / ".git"
+    if dot_git.is_dir():
+        git_dir = dot_git
+    else:
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if not text.startswith("gitdir: "):
+            return None
+        git_dir = submodule / text[len("gitdir: ") :].strip()
+        if not git_dir.is_dir():
+            return None
+    common_file = git_dir / "commondir"
+    if common_file.is_file():
+        text = common_file.read_text(encoding="utf-8", errors="replace").strip()
+        return git_dir, git_dir / text
+    return git_dir, git_dir
+
+
+def _check_outside_path_settings(
+    repo: git.Repo, repo_path: Path, allowed: Path, git_dirs: list[Path]
+) -> None:
+    """Refuse a repository whose own configuration points git at files outside it.
+
+    `_PATH_SETTINGS` make git read a file, so the repository's own
+    configuration (its `.git/config`, a worktree's `config.worktree`, or a
+    file either includes) may name one only inside the allowed repository
+    or the repository's git directories, like every other path git uses for
+    it (`_outside_path_setting`).
+
+    Git also runs inside each checked-out submodule, under the submodule's
+    own configuration (see `_submodule_drivers`), so each one, and each one
+    inside it, is held to the same rule. A submodule is found the way
+    `_submodule_drivers` finds it, at each gitlink in the index whose
+    directory has a `.git`, and opened as the nested git opens it
+    (`GIT_DIR=.git`). One whose configuration or index git cannot read is
+    refused: the nested git would stop there with an error naming what it
+    could not read.
+
+    Git older than 2.32 follows an in-tree `.gitattributes` that is a
+    symbolic link, tracked or not, wherever it leads, so it is refused
+    (`_MIN_REPOSITORY_GIT`); later git ignores such a link.
+    """
+    if repo.git.version_info[:2] < _MIN_REPOSITORY_GIT:
+        raise git.GitError(
+            "Git 2.32 or later is required with --repository: older git reads "
+            "a .gitattributes that is a symbolic link from wherever it leads"
+        )
+    inside = [allowed, *(p.resolve() for p in git_dirs)]
+
+    def refuse(where: str, what: str) -> ValueError:
+        return ValueError(f"Repository path '{repo_path}'{where} {what}")
+
+    outside = f"to a file outside the allowed repository '{allowed}'"
+
+    key = _outside_path_setting(
+        repo.git, [Path(repo.working_dir), Path(repo.git_dir)], inside
+    )
+    if key is not None:
+        raise refuse("", f"sets {key} {outside}")
+    if repo.working_tree_dir is None:
+        return
+    top = Path(repo.working_tree_dir)
+    pending = [(top, repo.git)]
+    seen: set[Path] = set()
+    while pending:
+        directory, runner = pending.pop()
+        where = (
+            ""
+            if directory == top
+            else f" has a submodule at {directory.relative_to(top).as_posix()!r} that"
+        )
+        try:
+            # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
+            listing = runner.ls_files("-z", "--stage")
+        except git.GitCommandError as e:
+            if directory == top:
+                raise
+            raise refuse(where, "has an index git cannot read") from e
+        for entry in listing.split("\0"):
+            info, _, path = entry.partition("\t")
+            if not info.startswith("160000 "):
+                continue
+            submodule = directory / path
+            dirs = _submodule_git_dirs(submodule)
+            if dirs is None:
+                continue  # not checked out, or not a repository git can open
+            resolved = submodule.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            sub_where = (
+                f" has a submodule at {submodule.relative_to(top).as_posix()!r} that"
+            )
+            sub_files = [dirs[1] / "config", dirs[0] / "config.worktree"]
+            try:
+                outside_include = _outside_include(sub_files, inside)
+            except git.GitCommandError as e:
+                raise refuse(sub_where, "has a configuration git cannot read") from e
+            if outside_include:
+                raise refuse(sub_where, f"includes configuration from a file {outside}")
+            sub_git = git.Git(submodule)
+            sub_git.update_environment(**repo.git.environment(), GIT_DIR=".git")
+            try:
+                key = _outside_path_setting(sub_git, [submodule, dirs[0]], inside)
+            except git.GitCommandError as e:
+                raise refuse(sub_where, "has a configuration git cannot read") from e
+            if key is not None:
+                raise refuse(sub_where, f"sets {key} {outside}")
+            pending.append((submodule, sub_git))
 
 
 def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
@@ -1302,25 +2508,185 @@ def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
     return False
 
 
-def _check_index_entries(repo: git.Repo, repo_path: Path) -> None:
+# A directory junction's reparse tag. `stat` defines the name only on Windows,
+# the one platform whose `lstat` reports `st_reparse_tag`.
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+def _linked_component(path: bytes) -> bool | None:
+    """What a leading component of an index entry is in the working tree.
+
+    True for a symbolic link, or on Windows a directory junction (which
+    `lstat` does not follow either, and reports by its reparse tag); False for
+    an ordinary directory, below which the entry's next component is checked;
+    None for anything else, missing included, below which git reads nothing.
+    """
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(status.st_mode)
+        or getattr(status, "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+    ):
+        return True
+    return False if stat.S_ISDIR(status.st_mode) else None
+
+
+def _behind_a_link(
+    working_tree: bytes, entry: bytes, checked: dict[bytes, bool | None]
+) -> bool:
+    """Whether a leading component of `entry` is a link in `working_tree`.
+
+    `checked` holds each prefix already looked at, so an index with many
+    entries in one directory costs one `lstat` per directory, not per entry.
+    """
+    prefix = b""
+    for component in entry.split(b"/")[:-1]:
+        prefix = prefix + b"/" + component if prefix else component
+        if prefix not in checked:
+            checked[prefix] = _linked_component(os.path.join(working_tree, prefix))
+        linked = checked[prefix]
+        if linked is not False:
+            return bool(linked)
+    return False
+
+
+def _check_index_entries(repo: git.Repo, repo_path: Path, working_tree: Path) -> None:
     """Refuse an index naming a path outside the working tree.
 
     The index is read through `git ls-files`, so a split index's shared part
     and a sparse index's collapsed directories are listed as git uses them.
     `:(top)` lists the whole index wherever GitPython runs git from.
+
+    Every entry is judged by its spelling (`_unsafe_index_entry`). An unmerged
+    entry (stage 1, 2 or 3) is also refused when a leading component of it is
+    a symbolic link in the working tree: git's combined diff of an entry with
+    stages 2 and 3 reads its file through the link, wherever that points. A
+    stage-0 entry behind a link is left alone. Git checks the path before it
+    reads one (it shows the entry as deleted), and a repository that replaced
+    a tracked directory with a link holds such entries until it commits. Git
+    makes no unmerged entry behind a link itself: a merge that meets one moves
+    the link aside.
     """
     listed = repo.git.ls_files(
-        "-z", "--full-name", "--", ":(top)", stdout_as_string=False
+        "-z", "--stage", "--full-name", "--", ":(top)", stdout_as_string=False
     )
-    for entry in listed.split(b"\0"):
-        if entry and _unsafe_index_entry(entry):
-            # repr: the name is the repository's own, and escaped it carries
-            # no line breaks or terminal control sequences into the result.
-            name = entry.decode("utf-8", errors="replace")
-            raise ValueError(
-                f"Repository path '{repo_path}' has an index entry {name!r} "
-                "that git would read outside the working tree"
-            )
+    root = os.fsencode(working_tree)
+    checked: dict[bytes, bool | None] = {}
+    for record in listed.split(b"\0"):
+        if not record:
+            continue
+        # `<mode> <object> <stage>\t<path>`: the path is everything after the tab.
+        info, _, entry = record.partition(b"\t")
+        if _unsafe_index_entry(entry):
+            reason = "that git would read outside the working tree"
+        elif not info.endswith(b" 0") and _behind_a_link(root, entry, checked):
+            reason = "that git would read through a symbolic link in the working tree"
+        else:
+            continue
+        # repr: the name is the repository's own, and escaped it carries
+        # no line breaks or terminal control sequences into the result.
+        name = entry.decode("utf-8", errors="replace")
+        raise ValueError(
+            f"Repository path '{repo_path}' has an index entry {name!r} {reason}"
+        )
+
+
+def _check_shared_files(repo_path: Path, admitted: Collection[Path]) -> None:
+    """Refuse a file in a git directory that shares its contents with another.
+
+    Git writes some files in a git directory in place: it appends to a reflog
+    (`logs/HEAD`, `logs/refs/...`), and truncates and rewrites `MERGE_MSG`,
+    `MERGE_HEAD`, `MERGE_MODE`, `COMMIT_EDITMSG` and `FETCH_HEAD`. A file
+    hard-linked to one elsewhere takes that write there. (The rest it writes
+    to a lock file renamed over the old one, which leaves another link
+    alone.) So a regular file with more than one hard link is refused in
+    each git directory in `admitted` (the repository's git directory and
+    common directory, resolved), and in whatever a link or junction in it
+    leads to, as git follows those.
+
+    Object stores (`_in_object_store`) are exempt: a local clone hard-links
+    every file of the store it clones, and git only ever adds a file to a
+    store, by rename. The exemption holds only where git never writes in
+    place, so a link that leads into a store holding shared files, or onto a
+    directory holding such a store, is refused too, as is a link to a shared
+    file.
+
+    A real `hooks` directory is part of the git directory, so its files are
+    checked like any other (without following a link in it); a `hooks` that
+    is a link or junction is not followed.
+    """
+
+    def refused(entry: str, why: str) -> ValueError:
+        return ValueError(
+            f"Repository path '{repo_path}' has '{entry}' in its git directory, "
+            f"{why}: not allowed with --repository"
+        )
+
+    # Directory links, and the store directories holding shared files,
+    # judged against each other once the walk has seen them all.
+    linked: list[tuple[str, Path]] = []
+    shared: set[Path] = set()
+    # Each directory to scan, and whether links in it are followed.
+    pending = [(d, True) for d in admitted]
+    visited = set(admitted)
+    while pending:
+        current, follow = pending.pop()
+        in_store = _in_object_store(current, admitted)
+        try:
+            with os.scandir(current) as scan:
+                entries = list(scan)
+        except OSError as err:
+            raise refused(str(current), f"which cannot be read ({err.strerror})")
+        for entry in entries:
+            if entry.is_symlink() or entry.is_dir():
+                target = Path(entry.path).resolve()
+                if not follow and (entry.is_symlink() or target != Path(entry.path)):
+                    continue
+                if current in admitted and entry.name == "hooks":
+                    if target != Path(entry.path):
+                        continue
+                    follow_inside = False
+                else:
+                    follow_inside = follow
+                if target.is_dir():
+                    if target != Path(entry.path):
+                        linked.append((entry.path, target))
+                    if target not in visited:
+                        visited.add(target)
+                        pending.append((target, follow_inside))
+                elif target.is_file() and target.stat().st_nlink > 1:
+                    raise refused(entry.path, "which leads to a shared file")
+            elif os.lstat(entry.path).st_nlink > 1:
+                if not in_store:
+                    raise refused(entry.path, "a file with more than one hard link")
+                shared.add(current)
+    for entry_path, target in linked:
+        if any(s.is_relative_to(target) or target.is_relative_to(s) for s in shared):
+            raise refused(entry_path, "which leads to a shared object store")
+
+
+def _in_object_store(path: Path, admitted: Collection[Path]) -> bool:
+    """Whether directory `path` lies in an object store of a git directory.
+
+    The store is `objects` at the top of an admitted git directory, or at the
+    top of a submodule's under its `modules` (`git submodule add` of a local
+    path hard-links that one too); nothing under a `logs` directory, where git
+    appends, counts. Judged within the innermost admitted directory holding
+    `path`: a git directory placed inside another's store (a linked
+    worktree's at `<common>/objects/<name>`) is not a store itself, so the
+    files git writes in place at its top are checked.
+    """
+    holders = [d for d in admitted if path.is_relative_to(d)]
+    if not holders:
+        return False
+    parts = path.relative_to(max(holders, key=lambda d: len(d.parts))).parts
+    return (
+        bool(parts)
+        and "logs" not in parts
+        and (parts[0] == "objects" or (parts[0] == "modules" and "objects" in parts))
+    )
 
 
 # Files in a git directory that name more object stores for git to read: an
@@ -1430,20 +2796,23 @@ def _read_own_objects_for_call(repo: git.Repo) -> None:
 
 
 def _check_git_dir_contents(
-    repo_path: Path,
-    directory: Path,
-    allowed: Path,
-    outside: Callable[[Path], ValueError],
+    repo_path: Path, directory: Path, admitted: Collection[Path]
 ) -> None:
-    """Refuse what in a git directory leads git outside the allowed repository.
+    """Refuse what in a git directory leads git outside it.
+
+    `admitted` holds the git directories `validate_opened_repo` accepted for
+    the repository (its git directory and common directory, resolved);
+    `directory` is one of them.
 
     - An alternate object store (`objects/info/alternates`, and
       `http-alternates`), of any kind: under `--repository`, a repository
       reads only its own objects.
-    - A symbolic link that resolves outside both the allowed repository and
-      `directory` itself: a link at `objects`, `refs`, `index`, `HEAD` or
-      anything else in a git directory is followed by git, for reading and
-      for writing (a linked `index` takes git_add's writes elsewhere).
+    - A symbolic link that resolves outside every admitted git directory: a
+      link at `objects`, `refs`, `logs`, `index`, `HEAD`, `hooks` or anything
+      else in a git directory is followed by git, for reading and for writing.
+      Leading into the working tree is not enough: a checkout can put a link
+      to anywhere at that spot before git writes through it in the same
+      command (a reflog appended through `logs` into the working tree).
     - A directory that resolves outside them, which is what a Windows
       directory junction is: `is_symlink()` is false for one and `is_dir()`
       true, and git follows it as it follows a link. Every directory is
@@ -1451,13 +2820,18 @@ def _check_git_dir_contents(
       (`is_junction()` exists only from Python 3.12): an ordinary directory
       resolves to itself, inside the directory being walked, and passes.
 
+    `hooks` gets no exemption: no hook runs (`HARDENED_CONFIG`), but git
+    writes through a `hooks` link like any other (a reflog, when `logs`
+    leads back into the git directory and a branch is named `hooks`).
+
     A link or directory that is allowed is walked where it resolves, since
     git follows it there and on into any link inside it; each directory is
     walked once, so a cycle of links ends, and one whose target is gone
     (a dangling link or junction) is not walked.
 
-    `hooks` is not walked: no hook runs (`HARDENED_CONFIG`), so a hooks
-    directory linked to a shared one elsewhere is harmless.
+    A refusal names the entry found in the git directory, never where it
+    resolves: resolving follows every link on the way, including ones that
+    are not the repository's, and the server would report where they lead.
     """
     for name in _ALTERNATES:
         alternates = directory / "objects" / "info" / name
@@ -1474,20 +2848,28 @@ def _check_git_dir_contents(
     visited = {directory}
     while pending:
         current = pending.pop()
-        with os.scandir(current) as entries:
-            for entry in entries:
-                if current == directory and entry.name == "hooks":
-                    continue
-                if not (entry.is_symlink() or entry.is_dir()):
-                    continue
-                target = Path(entry.path).resolve()
-                if not (
-                    target.is_relative_to(allowed) or target.is_relative_to(directory)
-                ):
-                    raise outside(target)
-                if target.is_dir() and target not in visited:
-                    visited.add(target)
-                    pending.append(target)
+        try:
+            with os.scandir(current) as scan:
+                entries = list(scan)
+        except OSError as err:
+            raise ValueError(
+                f"Repository path '{repo_path}' has '{current}' in its git "
+                f"directory, which cannot be read ({err.strerror}): not allowed "
+                "with --repository"
+            ) from err
+        for entry in entries:
+            if not (entry.is_symlink() or entry.is_dir()):
+                continue
+            target = Path(entry.path).resolve()
+            if not any(target.is_relative_to(d) for d in admitted):
+                raise ValueError(
+                    f"Repository path '{repo_path}' has '{entry.path}' in its "
+                    "git directory, which leads outside it: not allowed "
+                    "with --repository"
+                )
+            if target.is_dir() and target not in visited:
+                visited.add(target)
+                pending.append(target)
 
 
 def git_branch(
@@ -1506,32 +2888,40 @@ def git_branch(
             f"Invalid not_contains value: '{not_contains}' - cannot start with '-'"
         )
 
-    match contains:
-        case None:
-            contains_sha = (None,)
-        case _:
-            contains_sha = ("--contains", contains)
-
-    match not_contains:
-        case None:
-            not_contains_sha = (None,)
-        case _:
-            not_contains_sha = ("--no-contains", not_contains)
-
+    # `git branch` decorates its listing for a terminal: `* ` on the branch
+    # checked out here, `+ ` on one checked out in a linked worktree, ANSI
+    # color under `color.branch=always`, and a `(HEAD detached at ...)` entry
+    # that is no ref at all. None of that resolves as a revision, so a name a
+    # client kept from this tool failed in git_checkout, git_diff, git_show and
+    # git_merge (#5641). `for-each-ref` prints the full ref name and nothing
+    # else, and takes the same --contains / --no-contains filters; each name
+    # is shortened the way `git branch` shortens it (`main`, `origin/main` for
+    # 'remote', `remotes/origin/main` for 'all'), so every line is one bare,
+    # unambiguous revision. A remote's symbolic HEAD is listed as
+    # `origin/HEAD`, which resolves to the branch it points at.
     match branch_type:
         case "local":
-            b_type = None
+            namespaces = (("refs/heads/", "refs/heads/"),)
         case "remote":
-            b_type = "-r"
+            namespaces = (("refs/remotes/", "refs/remotes/"),)
         case "all":
-            b_type = "-a"
+            namespaces = (("refs/heads/", "refs/heads/"), ("refs/remotes/", "refs/"))
         case _:
             raise ValueError(f"Invalid branch type: {branch_type}")
 
-    # None value will be auto deleted by GitPython
-    branch_info = repo.git.branch(b_type, *contains_sha, *not_contains_sha)
+    filters: list[str] = []
+    if contains is not None:
+        filters += ["--contains", contains]
+    if not_contains is not None:
+        filters += ["--no-contains", not_contains]
 
-    return branch_info
+    names: list[str] = []
+    for pattern, prefix in namespaces:
+        refs = repo.git.for_each_ref("--format=%(refname)", *filters, pattern)
+        # Split on git's own LF only: str.splitlines() also breaks on U+2028,
+        # U+0085 and other separators a ref name may legally contain.
+        names += [ref.removeprefix(prefix) for ref in refs.split("\n") if ref]
+    return "\n".join(names)
 
 
 # A URL with an authority part, `scheme://...`; anything else (an scp-like
@@ -1899,6 +3289,24 @@ class _LiteralGit(git.Git):
 
     def __init__(self, working_dir: str | os.PathLike[str] | None = None) -> None:
         super().__init__(None if working_dir is None else Path(working_dir))
+        self._pinned: frozenset[str] = frozenset()
+
+    def pin(self, **variables: str) -> None:
+        """Set `variables` for every git command this runs, for good.
+
+        They describe where this repository is (`_pin_git_locations`), so
+        they are not reported by `environment()`: a git run for another
+        repository built from it (`_submodule_drivers`) must not inherit them.
+        """
+        self.update_environment(**variables)
+        self._pinned |= frozenset(variables)
+
+    def environment(self) -> dict[str, str]:
+        return {
+            name: value
+            for name, value in super().environment().items()
+            if name not in self._pinned
+        }
 
 
 class _LiteralRepo(git.Repo):
@@ -1911,6 +3319,64 @@ class _LiteralRepo(git.Repo):
     """
 
     GitCommandWrapperType = _LiteralGit
+
+
+def _pin_git_locations(repo: git.Repo, allowed_repository: Path | None) -> None:
+    """Fix where git works for the rest of the call, before it is checked.
+
+    The git directory, common directory and working tree git resolves when
+    the call opens the repository are pinned for every git command of the
+    call (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, which outrank the
+    configuration and the `.git` and `commondir` files), so configuration
+    read later cannot move them. `validate_opened_repo`, run next, checks
+    exactly what is pinned. A bare repository has no working tree to pin,
+    and no git setting keeps one from being configured later, so its working
+    tree is pinned to `_no_work_tree()`, where git refuses a command that
+    needs one, as in any bare repository. Git clears all three for the git it
+    runs inside a submodule, which finds the submodule's own repository as
+    before.
+
+    Only under `--repository`, where there is a boundary to keep.
+    """
+    if allowed_repository is None:
+        return
+    git_dir, common_dir, bare = repo.git.rev_parse(
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--is-bare-repository",
+    ).splitlines()
+    work_tree = (
+        _no_work_tree() if bare == "true" else repo.git.rev_parse("--show-toplevel")
+    )
+    # open_repo opens every repository as a _LiteralRepo.
+    assert isinstance(repo.git, _LiteralGit)
+    repo.git.pin(
+        GIT_DIR=str(Path(git_dir).resolve()),
+        GIT_COMMON_DIR=str(Path(common_dir).resolve()),
+        GIT_WORK_TREE=str(Path(work_tree).resolve()),
+    )
+
+
+def server_instructions(repository: Path | None) -> str | None:
+    """The `instructions` the server sends a client, naming `repository`.
+
+    Confined by `--repository`, the server tells the model the one
+    `repo_path` it accepts before the model's first call, so it does not have
+    to guess one and read the allowed repository back from a refusal (#5610).
+    The path named is the one `validate_repo_path` compares against (the root
+    as fixed at startup, `fixed_root`), so the exact string passes. Unconfined,
+    any repository is in scope and there is nothing to name, so the server
+    sends none.
+    """
+    if repository is None:
+        return None
+    root = fixed_root(repository)
+    return (
+        f"This server is confined to the Git repository at {root}. Pass "
+        "exactly that path as repo_path to every tool and prompt: a path "
+        "outside that repository is refused."
+    )
 
 
 def create_server(repository: Path | None) -> MCPServer:
@@ -1933,9 +3399,17 @@ def create_server(repository: Path | None) -> MCPServer:
                 raise MCPError(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
         return await call_next(ctx)
 
+    # The root is fixed now, its path and the directory there; each call
+    # checks against this, never the configured path resolved again.
+    if repository is not None:
+        record_root(repository)
+
     server = MCPServer(
         "mcp-git",
         version=SERVER_VERSION,
+        # Both eras deliver it: the 2025-11-25 `initialize` result and the
+        # 2026-07-28 `server/discover` result each carry `instructions`.
+        instructions=server_instructions(repository),
         middleware=[reject_unknown_tools],
         # The tool list never changes, so `subscriptions/listen` is not
         # served, and the 2026-07-28 capabilities say so (listChanged false).
@@ -1944,7 +3418,12 @@ def create_server(repository: Path | None) -> MCPServer:
 
     # The git directories the root may use outside itself are fixed now, not
     # read again from the root on each call.
-    if repository is not None and record_root_git_dirs(repository) is None:
+    if (
+        repository is not None
+        and record_root_git_dirs(repository) is None
+        # Not recorded when the root was refused, which is logged.
+        and repository in _ROOT_GIT_DIRS
+    ):
         logging.getLogger(__name__).warning(
             f"{repository}: its Git directory is outside it and is not a "
             "linked worktree's or a submodule's, so tool calls that use it "
@@ -1959,13 +3438,22 @@ def create_server(repository: Path | None) -> MCPServer:
         # absolute first, which leaves nothing for it to expand.
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
         try:
+            refuse_outside_includes(repo, path, repository)
             # First, so that no git command run for the repository, the
             # confinement checks' included, runs a program it names.
             harden_repo(repo)
+            _pin_git_locations(repo, repository)
             validate_opened_repo(repo, path, repository)
             if repository is not None:
                 # Last, once the directories it links to have been checked.
                 _read_own_objects_for_call(repo)
+                # Git takes a directory with no `objects` as a Git directory
+                # once GIT_OBJECT_DIRECTORY is set, so but for the pinned
+                # locations it could find a different repository than the one
+                # just hardened and checked. Checked again under the variable
+                # every later command runs with, which also confirms git and
+                # GitPython still open the same repository.
+                validate_opened_repo(repo, path, repository)
         except Exception:
             repo.close()
             raise
@@ -1980,7 +3468,7 @@ def create_server(repository: Path | None) -> MCPServer:
         description="Asks the model for a commit message for the staged changes",
     )
     def commit_message(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         with (
             _GIT_LOCK,
@@ -1999,7 +3487,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ),
     )
     def summarize_changes(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         target: Annotated[
             str | None,
             Field(
@@ -2025,7 +3513,7 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def status(repo_path: str) -> str:
+    def status(repo_path: RepoPath) -> str:
         return f"Repository status:\n{git_status(open_repo(repo_path))}"
 
     @server.tool(
@@ -2036,7 +3524,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff_unstaged(
-        repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
         diff = git_diff_unstaged(open_repo(repo_path), context_lines)
         return f"Unstaged changes:\n{diff}"
@@ -2048,7 +3536,9 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def diff_staged(repo_path: str, context_lines: int = DEFAULT_CONTEXT_LINES) -> str:
+    def diff_staged(
+        repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
+    ) -> str:
         diff = git_diff_staged(open_repo(repo_path), context_lines)
         return f"Staged changes:\n{diff}"
 
@@ -2060,7 +3550,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def diff(
-        repo_path: str, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
+        repo_path: RepoPath,
+        target: Annotated[
+            str,
+            Field(
+                description=(
+                    "A branch, tag, commit SHA or relative revision (HEAD~1) "
+                    "to diff the working tree against, or a revision range "
+                    "(main..feature, main...feature) to diff between"
+                )
+            ),
+        ],
+        context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
     ) -> str:
         result = git_diff(open_repo(repo_path), target, context_lines)
         return f"Diff with {target}:\n{result}"
@@ -2073,7 +3574,10 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def commit(repo_path: str, message: str) -> str:
+    def commit(
+        repo_path: RepoPath,
+        message: Annotated[str, Field(description="The commit message")],
+    ) -> str:
         return git_commit(open_repo(repo_path), message, allowed_repository=repository)
 
     @server.tool(
@@ -2084,7 +3588,19 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def add(repo_path: str, files: Annotated[list[str], Field(min_length=1)]) -> str:
+    def add(
+        repo_path: RepoPath,
+        files: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                description=(
+                    "Paths of the files to stage, relative to the repository "
+                    "root or absolute inside it. ['.'] stages everything"
+                ),
+            ),
+        ],
+    ) -> str:
         return git_add(open_repo(repo_path), files)
 
     @server.tool(
@@ -2095,7 +3611,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def reset(repo_path: str) -> str:
+    def reset(repo_path: RepoPath) -> str:
         return git_reset(open_repo(repo_path))
 
     @server.tool(
@@ -2115,7 +3631,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def log(
-        repo_path: str,
+        repo_path: RepoPath,
         max_count: Annotated[
             int,
             Field(
@@ -2164,8 +3680,10 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def create_branch(
-        repo_path: str,
-        branch_name: str,
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str, Field(description="The name of the new branch to create")
+        ],
         base_branch: Annotated[
             str | None,
             Field(
@@ -2187,7 +3705,18 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     @writes_objects
-    def checkout(repo_path: str, branch_name: str) -> str:
+    def checkout(
+        repo_path: RepoPath,
+        branch_name: Annotated[
+            str,
+            Field(
+                description=(
+                    "The branch to switch to. A tag, commit SHA or "
+                    "remote-tracking branch is also accepted, and detaches HEAD"
+                )
+            ),
+        ],
+    ) -> str:
         return git_checkout(
             open_repo(repo_path), branch_name, allowed_repository=repository
         )
@@ -2205,7 +3734,7 @@ def create_server(repository: Path | None) -> MCPServer:
     @reports_failures
     @writes_objects
     def merge(
-        repo_path: str,
+        repo_path: RepoPath,
         source_branch: Annotated[
             str,
             Field(
@@ -2236,7 +3765,19 @@ def create_server(repository: Path | None) -> MCPServer:
         structured_output=False,
     )
     @reports_failures
-    def show(repo_path: str, revision: str) -> str:
+    def show(
+        repo_path: RepoPath,
+        revision: Annotated[
+            str,
+            Field(
+                description=(
+                    "The commit to show: a branch, tag, commit SHA or relative "
+                    "revision (HEAD~1). <revision>:<path> shows a file's "
+                    "contents or a directory's listing at that revision"
+                )
+            ),
+        ],
+    ) -> str:
         return git_show(open_repo(repo_path), revision)
 
     @server.tool(
@@ -2247,7 +3788,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def branch(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
         branch_type: Annotated[
             str,
             Field(
@@ -2282,7 +3823,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def remote(
-        repo_path: Annotated[str, Field(description="The path to the Git repository.")],
+        repo_path: RepoPath,
     ) -> str:
         return git_remote(open_repo(repo_path))
 
@@ -2296,16 +3837,33 @@ async def serve(repository: Path | None, transport: str = "stdio") -> None:
         try:
             # Walk up to the enclosing working tree, like `git rev-parse
             # --show-toplevel`, so `--repository .` works from a subdirectory.
-            root = Path(
-                git.Repo(
-                    repository, search_parent_directories=True, expand_vars=False
-                ).working_dir
-            )
+            with git.Repo(
+                repository, search_parent_directories=True, expand_vars=False
+            ) as found:
+                root = Path(found.working_dir)
+                git_dir = Path(found.git_dir).resolve()
+                bare = found.working_tree_dir is None
         except git.NoSuchPathError:
             logger.error(f"{repository} does not exist")
             raise SystemExit(1)
         except git.InvalidGitRepositoryError:
             logger.error(f"{repository} is not a valid Git repository")
+            return
+        # The root must be the path given or one of its ancestors. A path
+        # inside a git directory (a repository's `.git`, or a directory laid
+        # out as one, which a repository can track) makes that directory the
+        # repository, and its `core.worktree` the root: any directory, `/`
+        # included. A bare repository has no working tree, so its git
+        # directory is its root.
+        given = repository.resolve()
+        if not bare and given.is_relative_to(git_dir):
+            logger.error(
+                f"{repository} is inside the Git directory {git_dir}, "
+                "not a working tree"
+            )
+            return
+        if not given.is_relative_to(root.resolve()):
+            logger.error(f"{repository} is outside the working tree {root}")
             return
         if root != repository:
             logger.info(f"Resolved --repository {repository} to repository root {root}")

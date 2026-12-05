@@ -1,5 +1,23 @@
 # @modelcontextprotocol/server-filesystem
 
+## 2.4.2
+
+### Patch Changes
+
+- [#5818](https://github.com/modelcontextprotocol/servers/pull/5818) [`06568a1`](https://github.com/modelcontextprotocol/servers/commit/06568a12026e9068bebc741c28046e546c0910a4) [@cliffhall](https://github.com/cliffhall) - Harden directory argument handling.
+
+- [#5821](https://github.com/modelcontextprotocol/servers/pull/5821) [`a095d7d`](https://github.com/modelcontextprotocol/servers/commit/a095d7d9f151ed55086b7ee408ff7c07e7ad0e28) [@cliffhall](https://github.com/cliffhall) - Require `minimatch` 11.0.8 or later, clearing two advisories against the version previously locked (11.0.5): quadratic compile time for long wildcard patterns (GHSA-cf2h-pxjq-68xw) and a global pattern cache that retains large expansions (GHSA-hqmv-qgp3-jx75).
+
+- [#5704](https://github.com/modelcontextprotocol/servers/pull/5704) [`a2cf253`](https://github.com/modelcontextprotocol/servers/commit/a2cf2533dfc1eb714d72d0d6dbf6ebe91d69a7a2) [@cliffhall](https://github.com/cliffhall) - `edit_file`'s `edits[].oldText` parameter description now states the matching rule the tool applies (exact apart from line endings, else whole lines ignoring leading and trailing whitespace), instead of "must match exactly", which contradicted the tool's own description.
+
+- [#5817](https://github.com/modelcontextprotocol/servers/pull/5817) [`61047da`](https://github.com/modelcontextprotocol/servers/commit/61047da0a646c71400c92aea39e549d7e1a167e8) [@cliffhall](https://github.com/cliffhall) - Harden path resolution.
+
+- [#5816](https://github.com/modelcontextprotocol/servers/pull/5816) [`469fa46`](https://github.com/modelcontextprotocol/servers/commit/469fa46836a7b47984cf8e14e139dfdc3d8d1ed1) [@cliffhall](https://github.com/cliffhall) - Harden read-only directory handling.
+
+- [#5712](https://github.com/modelcontextprotocol/servers/pull/5712) [`1616778`](https://github.com/modelcontextprotocol/servers/commit/1616778406737639d9d833f2824fb21a64db7632) [@cliffhall](https://github.com/cliffhall) - Ship the repository's `LICENSE` in the npm package, which `package.json` already pointed at but the tarball left out, and correct the README's license section, which said MIT only, to describe the MIT to Apache-2.0 transition terms in that file.
+
+- [#5725](https://github.com/modelcontextprotocol/servers/pull/5725) [`b626625`](https://github.com/modelcontextprotocol/servers/commit/b6266258b2791078b2cd630b4c31178537f35299) [@cliffhall](https://github.com/cliffhall) - Exit on `SIGINT` and `SIGTERM` over stdio as well as Streamable HTTP, so `docker stop` ends the container at once instead of killing it at the timeout ([#5611](https://github.com/modelcontextprotocol/servers/issues/5611)).
+
 ## 2.4.1
 
 ### Patch Changes

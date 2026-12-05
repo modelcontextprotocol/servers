@@ -8,7 +8,10 @@ disable-model-invocation: false
 
 **The rule** (stated in [`AGENTS.md`](../../../AGENTS.md#before-pushing)): run
 **`npm run local:gate`** before every push, and push only when it exits 0.
-`npm run validate` is the inner-loop check and is **not** a substitute.
+`npm run validate` is the inner-loop check and is **not** a substitute. The
+one lighter gate is **`npm run local:gate:draft`**, for a push to a PR that is
+still a draft; marking the PR ready for review needs a full `local:gate`
+first, and so does every push after that.
 
 What each stage covers, and how the gate relates to CI, is
 [`docs/quality-gate.md`](../../../docs/quality-gate.md). The stage list is
@@ -40,6 +43,33 @@ the log; see `AGENTS.md` **Waiting on long-running work**.
 The gate stops at the first failing stage, so the last stage header in the
 output is the one that failed. Fix it, then **re-run the whole gate**, not just
 that stage: the stages after it have not run yet.
+
+## Which servers it ran
+
+The per-server stages (`check`, `coverage`, `validate:py`, `coverage:py`,
+`smoke`) run through `scripts/gate-servers.mjs`, which prints its choice
+first:
+
+```
+[gate] base 002bcceed159
+[gate] servers: memory — every changed file is under `src/memory/`
+```
+
+and then one `[gate] <stage>: <command>` line per step, with `passed (Ns)` or
+`FAILED (exit N, Ns)` after it. A change confined to server directories gates
+those servers; **any file outside one gates every server**, and the line names
+the first few such files. If it gated more than you expected, that line says
+why: an untracked file in the worktree root counts too (`git status`). Do not
+work around the scope; the rule is in
+[`docs/quality-gate.md`](../../../docs/quality-gate.md#which-servers-the-gate-runs).
+
+- **"could not decide which servers to gate"**: usually `origin/v2/main` is
+  missing, so `git fetch origin v2/main`. On a stacked branch,
+  `GATE_BASE=<parent branch> npm run local:gate` scopes against the parent.
+- **Each suite runs once, under coverage.** A failing test shows up in the
+  `coverage` or `coverage:py` step, not in a plain `test` or `pytest` step;
+  fix it as under [`test`](#test-a-typescript-workspace) or `validate:py`'s
+  `pytest` below.
 
 ## Diagnosing a failing stage
 
@@ -148,7 +178,9 @@ mean a change broke one of its invariants
 - **"every CI job needs a timeout"**: a job was added without
   `timeout-minutes`.
 - **"local:gate must run …"**: a stage was dropped from `local:gate:stages`,
-  or `local:gate` is no longer exactly the lease wrapper.
+  or `local:gate` is no longer exactly the lease wrapper. The per-server
+  stages are pinned through `gatePlan` in `scripts/gate-servers.mjs` ("the
+  full gate must run …").
 
 Do not edit the guard to make these pass; the split they enforce is the design.
 
@@ -159,6 +191,12 @@ a warning fails exactly as an error does. Fix the finding. If a rule genuinely
 must be waived on one line, use its inline disable comment **with a one-line
 justification**; never widen an ignore list or turn the rule off.
 
+### `check` (a TypeScript workspace)
+
+The workspace's `validate` without its tests: `format:check`, `lint`,
+`typecheck`, `build`, in that order. The failing one is named in the npm
+output; each has its own section here.
+
 ### `typecheck` / `build`
 
 `typecheck` runs `tsc -p tsconfig.test.json` (source and tests); `build` runs
@@ -166,8 +204,10 @@ the server's own `tsc`. An error in a test file only shows in `typecheck`.
 
 ### `test` (a TypeScript workspace)
 
-Re-run just that suite to iterate: `npm test -w src/<server>`. Read the failure
-before changing a timeout: an assertion that races is a bug in the test.
+The full gate runs the suite only under `coverage`; `local:gate:draft` runs it
+plainly, inside each workspace's `validate`. Re-run just that suite to
+iterate: `npm test -w src/<server>`. Read the failure before changing a
+timeout: an assertion that races is a bug in the test.
 
 ### `coverage`
 
@@ -179,8 +219,8 @@ ERROR: Coverage for branches (71.42%) does not meet global threshold (90%) for r
 ```
 
 ("global threshold" is Vitest's wording; with `perFile: true` it is checked
-per file.) The root `npm run coverage` carries on into the remaining
-workspaces after a failure, so **the failing report is not the last thing
+per file.) Over several workspaces, `npm run coverage` carries on into the
+remaining ones after a failure, so **the failing report is not the last thing
 printed**: find the `npm ERR!` block, which names the workspace
 (`in workspace: @modelcontextprotocol/server-<name>`), and read the `ERROR:`
 lines just above it.
@@ -207,7 +247,9 @@ fix it as under `test`, above.
 
 The summary at the end names the failing server, and the step that failed is
 the last `[validate:py] <server>: <step>` line above it. Re-run one server with
-`npm run validate:py -- <server>`.
+`npm run validate:py -- <server>`. The full gate passes `--no-pytest`, since
+`coverage:py` runs the suite next; `local:gate:draft` and a bare
+`npm run validate:py` run it here.
 
 | Step | Fix |
 | --- | --- |
@@ -260,7 +302,7 @@ of the server's stderr. Re-run a subset with
 
 - **"dist/index.js does not exist — build first"**: you ran the smoke on its
   own before building. `npm run build -w src/<server>`. Inside the gate this
-  cannot happen, since `validate` builds first.
+  cannot happen, since `check` builds first.
 - **".venv does not exist — sync first"**: the same for a Python server. The
   smoke never creates an environment; `npm run validate:py -- <server>` does.
 - **The server exited before answering**: the stderr tail shows why. This is
@@ -352,7 +394,9 @@ gate-lease: pid 12345 in /path/to/other-worktree, running for 40s holds the gate
 is queued behind another worktree's gate. That is normal: it starts once the
 holder (and any gate that arrived before it) finishes. The line names the
 holder's pid and worktree, so you can tell whether to wait or to stop that
-gate.
+gate. When `SERVERS_GATE_LEASE_SLOTS` allows more than one gate at once, the
+line reads `all N gate lease slots are held (…)` and names every holder; the
+gate starts when any one of them finishes.
 
 - A holder that was **killed** stops refreshing its lock and is taken over
   after 30 seconds. Nothing needs cleaning up.

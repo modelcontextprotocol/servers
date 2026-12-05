@@ -7,6 +7,7 @@
 // repeated here; which servers a change selects is
 // `lib/interface-diff-servers.test.mjs`. Run via `npm run test:scripts`.
 
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -16,6 +17,7 @@ import {
   main,
   parseArgs,
   renderReport,
+  resolveBase,
   startCommand,
 } from "./interface-diff.mjs";
 import { SERVERS } from "./lib/interface-diff-servers.mjs";
@@ -225,4 +227,19 @@ test("the report leads with the verdict and shows each changed part", () => {
     renderReport({ status: "error", error: "boom", diffs: [] }, labels),
     /could not run[\s\S]*boom/,
   );
+});
+
+test("resolveBase: --base wins, then GATE_BASE, so one GATE_BASE scopes every gate stage (#5759)", () => {
+  const rev = (ref) =>
+    execFileSync("git", ["rev-parse", `${ref}^{commit}`], {
+      encoding: "utf8",
+    }).trim();
+  assert.equal(resolveBase(null, { GATE_BASE: "HEAD" }), rev("HEAD"));
+  // `--base` wins: an unresolvable GATE_BASE is never read. HEAD only, since
+  // CI's checkout holds a single commit.
+  assert.equal(
+    resolveBase("HEAD", { GATE_BASE: "no-such-ref-5759" }),
+    rev("HEAD"),
+  );
+  assert.throws(() => resolveBase(null, { GATE_BASE: "no-such-ref-5759" }));
 });

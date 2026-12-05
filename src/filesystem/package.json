@@ -1,6 +1,6 @@
 {
   "name": "@modelcontextprotocol/server-filesystem",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "description": "MCP server for filesystem access",
   "license": "SEE LICENSE IN LICENSE",
   "mcpName": "io.github.modelcontextprotocol/server-filesystem",
@@ -31,13 +31,14 @@
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc -p tsconfig.test.json",
     "coverage": "vitest run --coverage",
-    "validate": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test"
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run build",
+    "validate": "npm run check && npm run test"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.1",
     "@modelcontextprotocol/server": "^2.3.1",
     "diff": "^8.0.3",
-    "minimatch": "^11.0.4",
+    "minimatch": "^11.0.8",
     "zod": "^4.2.0"
   },
   "devDependencies": {

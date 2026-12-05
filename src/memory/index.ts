@@ -170,6 +170,29 @@ export function skippedEntityNames(
   return requested.filter((e) => !created.includes(e)).map((e) => e.name);
 }
 
+// The write methods match against the loaded graph through these indexes
+// rather than scanning it once per requested item (#5693).
+
+// A relation's identity as one string. JSON.stringify of the tuple is
+// collision-free: entity names are arbitrary strings, so joining the three
+// fields with any separator could make two different relations share a key.
+function relationKey(r: Relation): string {
+  return JSON.stringify([r.from, r.to, r.relationType]);
+}
+
+// Each name's FIRST entity, the one Array.prototype.find would return. A
+// hand-edited file can hold two entities with one name, and only the first
+// is ever matched by name.
+function firstEntityByName(entities: Entity[]): Map<string, Entity> {
+  const byName = new Map<string, Entity>();
+  for (const entity of entities) {
+    if (!byName.has(entity.name)) {
+      byName.set(entity.name, entity);
+    }
+  }
+  return byName;
+}
+
 // Text telling the agent which entities create_entities skipped.
 export function skippedEntitiesNotice(skipped: string[]): string {
   const one = skipped.length === 1;
@@ -177,6 +200,29 @@ export function skippedEntitiesNotice(skipped: string[]): string {
     `Skipped ${skipped.length} ${one ? "entity that already exists" : "entities that already exist"}: ` +
     `${skipped.join(", ")}. ${one ? "Its" : "Their"} observations were not added; ` +
     "use add_observations for existing entities."
+  );
+}
+
+// Requested relations that createRelations did not create: the relation
+// already existed, or repeated an earlier one in the same batch (#5654).
+// createRelations returns the requested relation objects themselves, so
+// identity tells them apart, as it does for skippedEntityNames.
+export function skippedRelations(
+  requested: Relation[],
+  created: Relation[],
+): Relation[] {
+  return requested.filter((r) => !created.includes(r));
+}
+
+// Text telling the agent which relations create_relations skipped.
+export function skippedRelationsNotice(skipped: Relation[]): string {
+  const one = skipped.length === 1;
+  const listed = skipped
+    .map((r) => `${r.from} -[${r.relationType}]-> ${r.to}`)
+    .join(", ");
+  return (
+    `Skipped ${skipped.length} ${one ? "relation that already exists" : "relations that already exist"}: ` +
+    `${listed}. ${one ? "It is" : "They are"} already in the graph, so nothing was added for ${one ? "it" : "them"}.`
   );
 }
 
@@ -352,9 +398,28 @@ async function isLockStale(
 //   holder that stops refreshing it for staleMs is presumed dead. A lock
 //   file can go no further without a lock the kernel releases itself, which
 //   Node offers only through a native dependency.
-// - A guard left by a crash is cleared by path. Two processes clearing the
-//   same one at once can remove a guard a third took in between, which
-//   leaves that third process unguarded for its few calls (#5624).
+// - A guard left by a crash is never deleted where it stands
+//   (clearCrashLeftGuard): it is renamed aside and compared with the file
+//   judged stale, as a stale lock is, so two processes clearing the same one
+//   at once cannot remove a guard a third took in between (#5624). A live
+//   guard taken aside that way is put back with an exclusive link, which
+//   never replaces a guard a fourth process created at the path in that
+//   moment. What is left, each needing a crash inside a guarded section,
+//   two clearers of that guard at once and a third process taking it
+//   between them, and then one more event within the two calls between the
+//   rename and the link:
+//   - A fourth process creates a guard at the path. The third's guard cannot
+//     go back without replacing the fourth's, so it is dropped, and the third
+//     and fourth each run believing they hold the guard.
+//   - The link fails for another reason (a filesystem without hard links,
+//     say). The third's guard is dropped, as the removal by path dropped it
+//     before.
+//   - The third finishes and drops its guard, finding the path empty. The
+//     link then puts back a guard nobody holds, and writers wait for it to
+//     go stale as for one left by a crash: a delay of at most staleMs, never
+//     two writers at once.
+//   A server from before #5624 still clears a guard by path, with the wider
+//   gap that had.
 // - A server older than this change takes the guard only to break a lock. It
 //   releases without the guard and runs as soon as it has created the lock.
 //   Sharing a memory file with one is safe in every way it was before (same
@@ -381,7 +446,8 @@ function pause(retryMs: number): Promise<void> {
 
 // Whether a guard stands at guardPath. One left by a crash (older than
 // staleMs) is cleared on the way, and still reported: the caller looks again.
-async function isGuardHeld(
+// Exported for tests, which drive two clearers of one guard in turn.
+export async function isGuardHeld(
   guardPath: string,
   staleMs: number,
 ): Promise<boolean> {
@@ -399,13 +465,51 @@ async function isGuardHeld(
     throw error;
   }
   try {
-    if ((await judgeLock(handle, staleMs)).stale) {
-      await fs.unlink(guardPath).catch(ignoreError);
+    const judged = await judgeLock(handle, staleMs);
+    if (judged.stale) {
+      await clearCrashLeftGuard(guardPath, judged);
     }
   } finally {
+    // Closed only once the clearing is done: while the judged guard is open
+    // its inode number cannot be reused by a guard created after it, so the
+    // comparison in clearCrashLeftGuard cannot mistake one for the other.
     await handle.close();
   }
   return true;
+}
+
+// Remove the guard judged stale (left by a crash) from guardPath, without
+// removing a guard that replaced it there. Another process clearing the same
+// guard can have removed it already, and a third can have taken the guard
+// since, so a removal by path could delete that live guard (#5624). Instead
+// the file at guardPath is renamed aside to a name nobody else uses, which
+// is atomic and takes whichever file stands there at that instant, and what
+// was taken is compared with the file that was judged. A live guard taken by
+// mistake is linked back to guardPath before its aside name is removed: a
+// link is created exclusively, so it never replaces a guard created at the
+// path in the meantime. What that leaves is described above guardPathOf().
+async function clearCrashLeftGuard(
+  guardPath: string,
+  judged: LockJudgement,
+): Promise<void> {
+  const asidePath = `${guardPath}.${randomBytes(8).toString("hex")}.stale`;
+  try {
+    await fs.rename(guardPath, asidePath);
+  } catch {
+    // Gone already (another process cleared it, or its holder dropped it),
+    // or it cannot be moved: either way the caller looks again.
+    return;
+  }
+  try {
+    const taken = await fs.stat(asidePath, { bigint: true });
+    if (taken.dev !== judged.dev || taken.ino !== judged.ino) {
+      // Not the guard that was judged: one taken since. Put it back.
+      await fs.link(asidePath, guardPath).catch(ignoreError);
+    }
+  } finally {
+    // The aside name only: a guard put back keeps its name at guardPath.
+    await fs.unlink(asidePath).catch(ignoreError);
+  }
 }
 
 // Take the guard if it is free, returning whether it was taken. A guard that
@@ -705,7 +809,75 @@ async function releaseLock(
 // stale while its holder is alive. Returns false once the lock holds another
 // token: it changed hands, and keeping it fresh would stop a crashed new
 // owner's lock from ever going stale.
-async function refreshLock(lockPath: string, token: string): Promise<boolean> {
+//
+// POSIX refreshes through one O_NOFOLLOW handle so the path is resolved once
+// (see below). Windows refreshes by name as the base implementation did, since
+// it does not honor a no-follow open. Exported for tests.
+export async function refreshLock(
+  lockPath: string,
+  token: string,
+): Promise<boolean> {
+  const noFollow = (fs.constants as { O_NOFOLLOW?: number }).O_NOFOLLOW;
+  // Windows does not honor a no-follow open: fs.constants.O_NOFOLLOW may be
+  // defined there (Node 24/26 expose it), but the open ignores it, and futimes
+  // on a read-only handle fails, so the single-handle path cannot work. Refresh
+  // by name there. Also fall back if the flag is absent, so the open below is
+  // never handed an undefined flag.
+  if (process.platform === "win32" || noFollow === undefined) {
+    return refreshLockByName(lockPath, token);
+  }
+
+  // The token is read and the timestamp set (futimes) through one open handle,
+  // so the path is resolved exactly once and there is no window to swap what
+  // the path names between the check and the touch. The directory holding the
+  // lock may be writable by other local users, so the path can be anything by
+  // the time a heartbeat fires:
+  //   - O_NOFOLLOW refuses a symlink (the open fails with ELOOP) rather than
+  //     following it to another file and stamping that file's times.
+  //   - O_NONBLOCK means a FIFO at the path opens at once instead of blocking
+  //     the heartbeat until someone writes the other end; the fstat below then
+  //     rejects it.
+  //   - The fstat rejects anything that is not a regular file (a FIFO, a
+  //     device, a directory): the lock this process created is a regular file.
+  const nonBlock = (fs.constants as { O_NONBLOCK?: number }).O_NONBLOCK ?? 0;
+  const openFlags = fs.constants.O_RDONLY | noFollow | nonBlock;
+
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(lockPath, openFlags);
+  } catch {
+    // ELOOP (a symlink), ENOENT (gone), or any other open failure: not a lock
+    // this process can safely refresh. A false return tells the caller the
+    // lock is no longer ours to keep fresh.
+    return false;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) {
+      return false;
+    }
+    if ((await handle.readFile("utf-8")) !== token) {
+      return false;
+    }
+    const now = new Date();
+    await handle.utimes(now, now);
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Refresh the lock by path: read the token, and if it still matches, stamp the
+// timestamp — in separate calls, as the base implementation did. Used on
+// Windows, which does not honor a no-follow open, so the single-handle
+// no-follow refresh cannot work there; holding one handle open across the
+// refresh would also block the rename and unlink the lock hand-off relies on.
+// Creating a symlink on Windows needs privilege, so the shared-directory swap
+// the no-follow path guards against does not arise the same way. Exported for
+// tests.
+export async function refreshLockByName(
+  lockPath: string,
+  token: string,
+): Promise<boolean> {
   if ((await fs.readFile(lockPath, "utf-8")) !== token) {
     return false;
   }
@@ -912,8 +1084,17 @@ export class KnowledgeGraphManager {
   private extraFields = new WeakMap<object, Record<string, unknown>>();
 
   private async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    const locked = () =>
-      withFileLock(`${this.memoryFilePath}.lock`, operation, this.lockOptions);
+    // The directory is checked before the lock is taken, since the lock file
+    // is created in it: a missing one would otherwise fail as a raw ENOENT
+    // naming the internal .lock path (#5689).
+    const locked = async () => {
+      await this.requireMemoryDirectory();
+      return withFileLock(
+        `${this.memoryFilePath}.lock`,
+        operation,
+        this.lockOptions,
+      );
+    };
     const result = this.mutationQueue.then(locked, locked);
     // Always resolve the queue itself, even if this operation failed, so a
     // single failed mutation doesn't permanently wedge every call after it.
@@ -923,6 +1104,34 @@ export class KnowledgeGraphManager {
       () => undefined,
     );
     return result;
+  }
+
+  // Throw an actionable error when the directory that holds the memory file
+  // does not exist (#5689). The server creates the memory file, never the
+  // directories above it: a missing directory is far more often a mistyped
+  // MEMORY_FILE_PATH or an unmounted volume than a request to create one, and
+  // creating it would put the graph somewhere the user did not mean. Reads and
+  // writes both call this, so a read no longer reports an empty graph for a
+  // store that no write can ever reach.
+  private async requireMemoryDirectory(): Promise<void> {
+    const directory = path.dirname(this.memoryFilePath);
+    let isDirectory: boolean;
+    try {
+      isDirectory = (await fs.stat(directory)).isDirectory();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw error;
+      }
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new Error(
+        `The directory for the memory file ${this.memoryFilePath} does not exist: ${directory}. ` +
+          "The server creates the memory file but not the directories above it. " +
+          "Create that directory, or set MEMORY_FILE_PATH to a file in a directory that exists.",
+      );
+    }
   }
 
   private async loadGraph(): Promise<KnowledgeGraph> {
@@ -936,13 +1145,33 @@ export class KnowledgeGraphManager {
   // every valid observation of an entity that has one bad field.
   // size is the graph as loaded, for the write tools' limit check (see
   // checkLimits).
+  // mode is the permission bits of the file this load actually read, captured
+  // through the open handle it read them from, for saveGraph to preserve. It
+  // is read from the handle (fstat) rather than from a second lookup of the
+  // path, so the bits saveGraph puts on the new file are always those of the
+  // file whose contents it is rewriting, even when the path is a symlink whose
+  // target changes between this load and the save. undefined when the file
+  // does not exist, which has no bits to preserve.
   private async loadGraphWithUnreadable(): Promise<{
     graph: KnowledgeGraph;
     unreadable: string[];
     size: GraphSize;
+    mode?: number;
   }> {
+    let handle: FileHandle;
     try {
-      const data = await fs.readFile(this.memoryFilePath, "utf-8");
+      handle = await fs.open(this.memoryFilePath, "r");
+    } catch (error) {
+      return this.emptyOrRethrow(error);
+    }
+    try {
+      // Read the contents and the mode through the one handle, so both
+      // describe the same file even if the path is replaced meanwhile.
+      const [data, stats] = await Promise.all([
+        handle.readFile("utf-8"),
+        handle.stat(),
+      ]);
+      const mode = stats.mode & 0o777;
       const lines = data.split("\n").filter((line) => line.trim() !== "");
       const graph: KnowledgeGraph = { entities: [], relations: [] };
       const unreadable: string[] = [];
@@ -1002,21 +1231,39 @@ export class KnowledgeGraphManager {
         relations: graph.relations.length,
         bytes: Buffer.byteLength(data, "utf-8"),
       };
-      return { graph, unreadable, size };
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
-        return {
-          graph: { entities: [], relations: [] },
-          unreadable: [],
-          size: { entities: 0, relations: 0, bytes: 0 },
-        };
-      }
+      return { graph, unreadable, size, mode };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  // The empty graph a missing file reads as, or a rethrow for anything else;
+  // shared by the open failure in loadGraphWithUnreadable.
+  private async emptyOrRethrow(error: unknown): Promise<{
+    graph: KnowledgeGraph;
+    unreadable: string[];
+    size: GraphSize;
+    mode?: number;
+  }> {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // A path component that is a file (ENOTDIR) is a missing directory too,
+    // and gets the same error; should the directory check still pass, the
+    // original error stands rather than reading as an empty graph.
+    if (code === "ENOTDIR") {
+      await this.requireMemoryDirectory();
       throw error;
     }
+    if (code === "ENOENT") {
+      // A missing file is an empty graph, but only in a directory a write
+      // can create it in (see requireMemoryDirectory).
+      await this.requireMemoryDirectory();
+      return {
+        graph: { entities: [], relations: [] },
+        unreadable: [],
+        size: { entities: 0, relations: 0, bytes: 0 },
+      };
+    }
+    throw error;
   }
 
   // Record the members of a valid stored record that are neither its type nor
@@ -1076,10 +1323,14 @@ export class KnowledgeGraphManager {
 
   // before is the graph's size as loaded; the write tools that add to the
   // graph pass it, so the save is refused if it breaks a limit (checkLimits).
+  // loadedMode is the permission bits loadGraphWithUnreadable read from the
+  // file it loaded, which this save preserves on the file it writes in its
+  // place; see the mode block below.
   private async saveGraph(
     graph: KnowledgeGraph,
     unreadable: string[],
     before?: GraphSize,
+    loadedMode?: number,
   ): Promise<void> {
     // The modelled fields come first and always hold the current values; a
     // record's extras (see extraFields) follow unchanged. A record created by
@@ -1128,15 +1379,32 @@ export class KnowledgeGraphManager {
     // bits before the rename, as src/filesystem/lib.ts preserves them for
     // the same write pattern. A graph file that does not exist yet has
     // nothing to preserve.
-    let mode: number | undefined;
-    try {
-      await fs.access(this.memoryFilePath, fs.constants.W_OK);
-      mode = (await fs.stat(this.memoryFilePath)).mode & 0o777;
-    } catch (error) {
-      if (
-        !(error instanceof Error && "code" in error && error.code === "ENOENT")
-      ) {
-        throw error;
+    //
+    // The bits to preserve are those loadGraphWithUnreadable already read,
+    // through the handle it loaded the graph from (loadedMode), never a fresh
+    // lookup of the path here. If MEMORY_FILE_PATH is a symlink whose target
+    // changes between the load and this save, a second stat of the path would
+    // take the mode from whatever the link resolves to now, so a 0600 graph
+    // could be rewritten with a world-readable file's 0644 bits. Binding the
+    // mode to the file that was read closes that. The writability check below
+    // only chooses whether to refuse; it grants no bits, so a change to what
+    // the path names there can at most turn a refusal on or off, never widen
+    // the result.
+    const mode = loadedMode;
+    if (mode !== undefined) {
+      try {
+        await fs.access(this.memoryFilePath, fs.constants.W_OK);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // ENOENT means the path resolves to nothing now, though it existed at
+        // load — a symlink whose target has since gone, say. The graph that
+        // was read still has bits to preserve, so keep loadedMode and let the
+        // rename recreate the file with them; dropping to the umask default
+        // here would widen that graph's bits. Any other error (EACCES, …)
+        // means the file may not be written: refuse, as a plain write would.
+        if (code !== "ENOENT") {
+          throw error;
+        }
       }
     }
 
@@ -1189,15 +1457,26 @@ export class KnowledgeGraphManager {
 
   async createEntities(entities: Entity[]): Promise<Entity[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
-      const newEntities = entities.filter(
-        (e, index) =>
-          !graph.entities.some(
-            (existingEntity) => existingEntity.name === e.name,
-          ) &&
-          // Also skip duplicates appearing earlier in this same batch
-          !entities.slice(0, index).some((earlier) => earlier.name === e.name),
-      );
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
+      // Seeded with the stored names, and grown as the batch is read, so a
+      // name repeating an earlier one in this same batch is skipped too. The
+      // filter keeps the requested objects themselves: skippedEntityNames
+      // tells created from skipped by identity.
+      const seen = new Set(graph.entities.map((e) => e.name));
+      const newEntities = entities.filter((e) => {
+        if (seen.has(e.name)) {
+          return false;
+        }
+        seen.add(e.name);
+        return true;
+      });
+      // A string repeated within one entity's observations is stored once, as
+      // add_observations does (#5201, #5653). In place, not mapped copies:
+      // skippedEntityNames tells created entities apart by identity.
+      for (const e of newEntities) {
+        e.observations = [...new Set(e.observations)];
+      }
       graph.entities.push(...newEntities);
       // Only a call that adds something is held to the limits: re-saving can
       // grow an existing file that was not written in this exact form.
@@ -1205,6 +1484,7 @@ export class KnowledgeGraphManager {
         graph,
         unreadable,
         newEntities.length > 0 ? size : undefined,
+        mode,
       );
       return newEntities;
     });
@@ -1212,7 +1492,8 @@ export class KnowledgeGraphManager {
 
   async createRelations(relations: Relation[]): Promise<Relation[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       const entityNames = new Set(graph.entities.map((e) => e.name));
 
       relations.forEach((r) => {
@@ -1224,24 +1505,24 @@ export class KnowledgeGraphManager {
         }
       });
 
-      const isSameRelation = (a: Relation, b: Relation) =>
-        a.from === b.from && a.to === b.to && a.relationType === b.relationType;
-      const newRelations = relations.filter(
-        (r, index) =>
-          !graph.relations.some((existingRelation) =>
-            isSameRelation(existingRelation, r),
-          ) &&
-          // Also skip duplicates appearing earlier in this same batch
-          !relations
-            .slice(0, index)
-            .some((earlier) => isSameRelation(earlier, r)),
-      );
+      // As in createEntities: stored relations, then earlier ones in this
+      // same batch, are skipped.
+      const seen = new Set(graph.relations.map(relationKey));
+      const newRelations = relations.filter((r) => {
+        const key = relationKey(r);
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
       graph.relations.push(...newRelations);
       // Held to the limits only when it adds something (see createEntities).
       await this.saveGraph(
         graph,
         unreadable,
         newRelations.length > 0 ? size : undefined,
+        mode,
       );
       return newRelations;
     });
@@ -1251,23 +1532,33 @@ export class KnowledgeGraphManager {
     observations: { entityName: string; contents: string[] }[],
   ): Promise<{ entityName: string; addedObservations: string[] }[]> {
     return this.withLock(async () => {
-      const { graph, unreadable, size } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
+      const entityByName = firstEntityByName(graph.entities);
+      // Each touched entity's observations as a Set, built on first use and
+      // kept in step with what is pushed, so a later entry for the same
+      // entity sees what an earlier one added.
+      const storedByName = new Map<string, Set<string>>();
       const results = observations.map((o) => {
-        const entity = graph.entities.find((e) => e.name === o.entityName);
+        const entity = entityByName.get(o.entityName);
         if (!entity) {
           throw new Error(`Entity with name ${o.entityName} not found`);
         }
+        const known =
+          storedByName.get(o.entityName) ?? new Set(entity.observations);
+        storedByName.set(o.entityName, known);
         // A Set keeps the first occurrence of each string, so a repeat within
         // one call is stored and reported once (#5201).
         const newObservations = [...new Set(o.contents)].filter(
-          (content) => !entity.observations.includes(content),
+          (content) => !known.has(content),
         );
         entity.observations.push(...newObservations);
+        newObservations.forEach((content) => known.add(content));
         return { entityName: o.entityName, addedObservations: newObservations };
       });
       // Held to the limits only when it adds something (see createEntities).
       const added = results.some((r) => r.addedObservations.length > 0);
-      await this.saveGraph(graph, unreadable, added ? size : undefined);
+      await this.saveGraph(graph, unreadable, added ? size : undefined, mode);
       return results;
     });
   }
@@ -1276,62 +1567,73 @@ export class KnowledgeGraphManager {
     entityNames: string[],
   ): Promise<{ deleted: string[]; notFound: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       const present = new Set(graph.entities.map((e) => e.name));
       const deleted = entityNames.filter((name) => present.has(name));
       const notFound = entityNames.filter((name) => !present.has(name));
-      graph.entities = graph.entities.filter(
-        (e) => !entityNames.includes(e.name),
-      );
+      const toDelete = new Set(entityNames);
+      graph.entities = graph.entities.filter((e) => !toDelete.has(e.name));
       graph.relations = graph.relations.filter(
-        (r) => !entityNames.includes(r.from) && !entityNames.includes(r.to),
+        (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
       );
-      await this.saveGraph(graph, unreadable);
+      await this.saveGraph(graph, unreadable, undefined, mode);
       return { deleted, notFound };
     });
   }
 
+  // deletedCount is how many distinct requested (entityName, observation)
+  // pairs matched a stored observation, not how many stored records went:
+  // a pair repeated in the request counts once, and so does a pair that
+  // matched a stored duplicate (#5655). It never exceeds
+  // countDistinctObservations(deletions), which the tool compares it with.
   async deleteObservations(
     deletions: { entityName: string; observations: string[] }[],
   ): Promise<{ deletedCount: number; missingEntities: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       let deletedCount = 0;
       const missingEntities: string[] = [];
+      const entityByName = firstEntityByName(graph.entities);
       deletions.forEach((d) => {
-        const entity = graph.entities.find((e) => e.name === d.entityName);
+        const entity = entityByName.get(d.entityName);
         if (entity) {
-          const before = entity.observations.length;
+          // A pair an earlier entry already removed is no longer stored, so
+          // it is not counted twice.
+          const toDelete = new Set(d.observations);
+          const stored = new Set(entity.observations);
+          deletedCount += [...toDelete].filter((o) => stored.has(o)).length;
           entity.observations = entity.observations.filter(
-            (o) => !d.observations.includes(o),
+            (o) => !toDelete.has(o),
           );
-          deletedCount += before - entity.observations.length;
         } else {
           missingEntities.push(d.entityName);
         }
       });
-      await this.saveGraph(graph, unreadable);
+      await this.saveGraph(graph, unreadable, undefined, mode);
       return { deletedCount, missingEntities };
     });
   }
 
+  // deletedCount is how many distinct requested relations matched a stored
+  // one, not how many stored records went: a relation repeated in the
+  // request counts once, and so does one that matched a stored duplicate
+  // (#5655). It never exceeds countDistinctRelations(relations), which the
+  // tool compares it with.
   async deleteRelations(
     relations: Relation[],
   ): Promise<{ deletedCount: number }> {
     return this.withLock(async () => {
-      const { graph, unreadable } = await this.loadGraphWithUnreadable();
-      const before = graph.relations.length;
+      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
+      const stored = new Set(graph.relations.map(relationKey));
+      const toDelete = new Set(relations.map(relationKey));
+      const deletedCount = [...toDelete].filter((key) =>
+        stored.has(key),
+      ).length;
       graph.relations = graph.relations.filter(
-        (r) =>
-          !relations.some(
-            (delRelation) =>
-              r.from === delRelation.from &&
-              r.to === delRelation.to &&
-              r.relationType === delRelation.relationType,
-          ),
+        (r) => !toDelete.has(relationKey(r)),
       );
-      await this.saveGraph(graph, unreadable);
-      return { deletedCount: before - graph.relations.length };
+      await this.saveGraph(graph, unreadable, undefined, mode);
+      return { deletedCount };
     });
   }
 
@@ -1468,6 +1770,30 @@ function limitObservations(
     observations: e.observations.slice(0, observationLimit),
     observationCount: e.observations.length,
   }));
+}
+
+// How many distinct relations a delete_relations request names: the same
+// relation listed twice is one request item, so it can match only once
+// (#5655).
+function countDistinctRelations(relations: Relation[]): number {
+  return new Set(relations.map(relationKey)).size;
+}
+
+// How many distinct (entityName, observation) pairs a delete_observations
+// request names, whether repeated inside one entry or across entries for the
+// same entity (#5655).
+function countDistinctObservations(
+  deletions: { entityName: string; observations: string[] }[],
+): number {
+  const byEntity = new Map<string, Set<string>>();
+  for (const d of deletions) {
+    const observations = byEntity.get(d.entityName) ?? new Set<string>();
+    d.observations.forEach((o) => observations.add(o));
+    byEntity.set(d.entityName, observations);
+  }
+  let total = 0;
+  byEntity.forEach((observations) => (total += observations.size));
+  return total;
 }
 
 // Zod schemas for entities and relations
@@ -1646,7 +1972,7 @@ export function createServer(
     {
       title: "Create Relations",
       description:
-        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+        "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice. A relation already in the graph, or that repeats an earlier relation in the same call, is skipped; the result lists the skipped relations in `skipped`.",
       inputSchema: z.object({
         relations: z
           .array(RelationSchema)
@@ -1656,6 +1982,8 @@ export function createServer(
       }),
       outputSchema: z.object({
         relations: z.array(RelationSchema),
+        // Present only when at least one requested relation was skipped.
+        skipped: z.array(RelationSchema).optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -1667,11 +1995,24 @@ export function createServer(
     async ({ relations }) => {
       const result = await knowledgeGraphManager.createRelations(relations);
       notifyGraphUpdated();
+      // Existing relations are ignored. Say so, as create_entities does:
+      // otherwise an empty result reads as nothing having happened (#5654).
+      const skipped = skippedRelations(relations, result);
+      const content = [
+        { type: "text" as const, text: JSON.stringify(result, null, 2) },
+      ];
+      if (skipped.length > 0) {
+        content.push({
+          type: "text" as const,
+          text: skippedRelationsNotice(skipped),
+        });
+      }
       return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(result, null, 2) },
-        ],
-        structuredContent: { relations: result },
+        content,
+        structuredContent:
+          skipped.length > 0
+            ? { relations: result, skipped }
+            : { relations: result },
       };
     },
   );
@@ -1802,10 +2143,7 @@ export function createServer(
       const { deletedCount, missingEntities } =
         await knowledgeGraphManager.deleteObservations(deletions);
       notifyGraphUpdated();
-      const requested = deletions.reduce(
-        (total, d) => total + d.observations.length,
-        0,
-      );
+      const requested = countDistinctObservations(deletions);
       const message =
         deletedCount === requested
           ? "Observations deleted successfully"
@@ -1847,10 +2185,11 @@ export function createServer(
       const { deletedCount } =
         await knowledgeGraphManager.deleteRelations(relations);
       notifyGraphUpdated();
+      const requested = countDistinctRelations(relations);
       const message =
-        deletedCount === relations.length
+        deletedCount === requested
           ? "Relations deleted successfully"
-          : `Deleted ${deletedCount} of ${relations.length} relations. The rest matched nothing.`;
+          : `Deleted ${deletedCount} of ${requested} relations. The rest matched nothing.`;
       return {
         content: [{ type: "text" as const, text: message }],
         structuredContent: { success: true, message },

@@ -48,7 +48,9 @@
     "pack:verify": "node scripts/pack-and-verify.mjs",
     "release:notes": "node scripts/release-notes.mjs",
     "local:gate": "node scripts/gate-lease.mjs npm run local:gate:stages",
-    "local:gate:stages": "npm run verify:install-fresh && npm run verify:dco && npm run validate && npm run coverage && npm run validate:py && npm run coverage:py && npm run verify:skills:cli && npm run smoke && npm run interface-diff && npm run image-smoke"
+    "local:gate:stages": "npm run verify:install-fresh && npm run verify:dco && npm run validate:guards && node scripts/gate-servers.mjs && npm run verify:skills:cli && npm run interface-diff && npm run image-smoke",
+    "local:gate:draft": "node scripts/gate-lease.mjs npm run local:gate:draft:stages",
+    "local:gate:draft:stages": "npm run verify:dco && node scripts/gate-servers.mjs --draft"
   },
   "dependencies": {
     "@modelcontextprotocol/server-everything": "*",
@@ -80,6 +82,8 @@
     "fast-uri": "^3.1.9",
     "nanoid": "^3.3.18",
     "source-map-js": "^1.2.2",
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.8",
+    "cross-spawn@^6": "^6.0.8",
+    "cross-spawn@^7": "^7.1.1"
   }
 }

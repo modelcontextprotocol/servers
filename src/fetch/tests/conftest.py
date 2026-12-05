@@ -5,6 +5,20 @@ The fixtures live in harness.py beside the helpers the tests import from it
 so this file re-exports them.
 """
 
-from .harness import node_readability, private_tempdir, python_readability, web
+from .harness import (
+    generous_subprocess_timeouts,
+    in_process_worker,
+    node_readability,
+    private_tempdir,
+    python_readability,
+    web,
+)
 
-__all__ = ["node_readability", "private_tempdir", "python_readability", "web"]
+__all__ = [
+    "generous_subprocess_timeouts",
+    "in_process_worker",
+    "node_readability",
+    "private_tempdir",
+    "python_readability",
+    "web",
+]

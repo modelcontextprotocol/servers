@@ -25,10 +25,11 @@
 //      (#5485): after a write and that stop, the graph's directory holds the
 //      graph and nothing else, so no lock or temporary save file was left.
 //
-// `cleanStop` is in the table, not read from the image's `STOPSIGNAL`: the
-// regression worth catching is that line being dropped, which would also drop
-// a check derived from it. The other five images do not stop on their own
-// today (#5611), so nothing is asserted of them.
+// `cleanStop` is in the table, not read from the image's `STOPSIGNAL` or its
+// init process: the regression worth catching is that line being dropped,
+// which would also drop a check derived from it. Every image sets it since
+// #5611; the script tests require it of every entry, so a new image gains the
+// check with its entry.
 //
 // Which images it builds is decided from the files changed since the base,
 // as the interface diff decides which servers to diff: a server's own
@@ -53,6 +54,7 @@
 // Usage:
 //   npm run image-smoke                      # base: merge-base with origin/v2/main
 //   npm run image-smoke -- --base <ref>      # any commit, tag or branch
+//   GATE_BASE=<ref> npm run image-smoke      # the same, as the gate passes it
 //   npm run image-smoke -- --server <name>   # this image, changed or not (repeatable)
 //   npm run image-smoke -- --all             # every image, changed or not
 //   npm run image-smoke -- --list            # print the selected images as JSON; build nothing
@@ -107,6 +109,7 @@ export const IMAGES = [
     // It refuses to start without an allowed directory; the image has /tmp.
     args: ["/tmp"],
     tool: "list_allowed_directories",
+    cleanStop: true,
   },
   {
     name: "memory",
@@ -126,10 +129,15 @@ export const IMAGES = [
     },
     leaves: { dir: "/data", files: ["memory.jsonl"] },
   },
-  { name: "sequentialthinking", language: "ts", tool: "sequentialthinking" },
-  { name: "fetch", language: "py", tool: "fetch" },
-  { name: "git", language: "py", tool: "git_status" },
-  { name: "time", language: "py", tool: "get_current_time" },
+  {
+    name: "sequentialthinking",
+    language: "ts",
+    tool: "sequentialthinking",
+    cleanStop: true,
+  },
+  { name: "fetch", language: "py", tool: "fetch", cleanStop: true },
+  { name: "git", language: "py", tool: "git_status", cleanStop: true },
+  { name: "time", language: "py", tool: "get_current_time", cleanStop: true },
 ];
 
 /** Files whose change selects every image: this tooling itself. */

@@ -19,6 +19,7 @@
 # claim 01:30 UTC on 2024-10-27 is 01:30+01:00 in London).
 
 import json
+import zoneinfo
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, tzinfo
@@ -35,7 +36,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import INVALID_PARAMS, JSONRPCRequest
 from pydantic import BaseModel
 
-from mcp_server_time.server import serve
+from mcp_server_time.server import known_timezones, serve
 
 
 @contextmanager
@@ -1473,3 +1474,191 @@ async def test_server_discover_answers_the_2026_07_28_era() -> None:
             },
         },
     }
+
+
+@pytest.fixture(params=["host", "tzdata-package"])
+def tz_data_source(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Run a test against the host's tz database, then the PyPI `tzdata` one.
+
+    The two can disagree on the sign of a zone's DST: the PyPI package (and
+    Debian, so the Docker image) ship the main format, where Irish winter
+    time is a negative DST, while macOS ships the rearguard format, where it
+    is positive (#5686). An empty TZPATH makes zoneinfo read the package.
+    """
+    if request.param == "tzdata-package":
+        zoneinfo.reset_tzpath(to=[])
+    zoneinfo.ZoneInfo.clear_cache()
+    known_timezones.cache_clear()
+    try:
+        yield request.param
+    finally:
+        zoneinfo.reset_tzpath()
+        zoneinfo.ZoneInfo.clear_cache()
+        known_timezones.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "instant,timezone,expected_datetime,is_dst",
+    [
+        # Ireland: GMT in winter, IST (+01:00) in summer. The main format
+        # calls winter the negative-DST half, but summer is the DST half.
+        (
+            "2026-01-15 12:00:00+00:00",
+            "Europe/Dublin",
+            "2026-01-15T12:00:00+00:00",
+            False,
+        ),
+        (
+            "2026-07-15 12:00:00+00:00",
+            "Europe/Dublin",
+            "2026-07-15T13:00:00+01:00",
+            True,
+        ),
+        # Morocco: +01:00 most of the year, +00:00 over Ramadan (negative DST
+        # in the main format).
+        (
+            "2026-02-25 12:00:00+00:00",
+            "Africa/Casablanca",
+            "2026-02-25T12:00:00+00:00",
+            False,
+        ),
+        (
+            "2026-07-01 12:00:00+00:00",
+            "Africa/Casablanca",
+            "2026-07-01T13:00:00+01:00",
+            True,
+        ),
+        # Morocco's last +01:00 summer before it settled on +00:00 (tzdata
+        # 2026f) is still DST; the +00:00 after it is not.
+        (
+            "2026-10-15 12:00:00+00:00",
+            "Africa/Casablanca",
+            "2026-10-15T12:00:00+00:00",
+            False,
+        ),
+        # Namibia: +02:00 summers with +01:00 negative-DST winters until it
+        # kept +02:00 for good in 2017. Once no winter follows, +02:00 is
+        # standard time, not DST, however recent the last winter was.
+        (
+            "2016-12-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2016-12-01T14:00:00+02:00",
+            True,
+        ),
+        (
+            "2017-07-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2017-07-01T13:00:00+01:00",
+            False,
+        ),
+        (
+            "2018-07-01 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2018-07-01T14:00:00+02:00",
+            False,
+        ),
+        (
+            "2018-09-15 12:00:00+00:00",
+            "Africa/Windhoek",
+            "2018-09-15T14:00:00+02:00",
+            False,
+        ),
+        # Lithuania's 1998-99 summers (+02:00 over a +01:00 winter): the main
+        # format writes them as a negative DST against a +03:00 the zone never
+        # had, but they are summer time.
+        (
+            "1998-07-15 12:00:00+00:00",
+            "Europe/Vilnius",
+            "1998-07-15T14:00:00+02:00",
+            True,
+        ),
+        (
+            "1998-12-15 12:00:00+00:00",
+            "Europe/Vilnius",
+            "1998-12-15T13:00:00+01:00",
+            False,
+        ),
+        # A standard offset that changed partway through a year is not DST.
+        (
+            "2018-08-02 12:00:00+00:00",
+            "Asia/Pyongyang",
+            "2018-08-02T21:00:00+09:00",
+            False,
+        ),
+        (
+            "2016-06-01 12:00:00+00:00",
+            "America/Caracas",
+            "2016-06-01T08:00:00-04:00",
+            False,
+        ),
+        # Positive-DST and no-DST zones are unchanged.
+        (
+            "2026-07-01 12:00:00+00:00",
+            "Europe/London",
+            "2026-07-01T13:00:00+01:00",
+            True,
+        ),
+        (
+            "2026-01-15 12:00:00+00:00",
+            "Europe/London",
+            "2026-01-15T12:00:00+00:00",
+            False,
+        ),
+        ("2026-07-01 12:00:00+00:00", "Asia/Tokyo", "2026-07-01T21:00:00+09:00", False),
+    ],
+)
+async def test_is_dst_agrees_across_tz_data_sources(
+    tz_data_source: str,
+    instant: str,
+    timezone: str,
+    expected_datetime: str,
+    is_dst: bool,
+) -> None:
+    async with connected() as session:
+        with frozen_at(instant):
+            result = await call_json(
+                session, "get_current_time", {"timezone": timezone}
+            )
+    assert (result["datetime"], result["is_dst"]) == (expected_datetime, is_dst)
+
+
+async def test_convert_time_reports_london_and_dublin_alike(
+    tz_data_source: str,
+) -> None:
+    # The reported case (#5686): both on winter time, so neither is DST.
+    async with connected() as session:
+        with frozen_at("2026-11-27 10:00:00+00:00"):
+            winter = await call_json(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": "Europe/London",
+                    "time": "12:00",
+                    "target_timezone": "Europe/Dublin",
+                },
+            )
+        with frozen_at("2026-07-15 10:00:00+00:00"):
+            summer = await call_json(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": "Europe/London",
+                    "time": "12:00",
+                    "target_timezone": "Europe/Dublin",
+                },
+            )
+    assert (winter["source"]["is_dst"], winter["target"]["is_dst"]) == (False, False)
+    assert (summer["source"]["is_dst"], summer["target"]["is_dst"]) == (True, True)
+    assert winter["time_difference"] == summer["time_difference"] == "+0.0h"
+
+
+async def test_get_time_ago_reports_dublin_summer_as_dst(tz_data_source: str) -> None:
+    async with connected() as session:
+        with frozen_at("2026-11-27 12:00:00+00:00"):
+            result = await call_json(
+                session, "get_time_ago", {"timezone": "Europe/Dublin", "days_ago": 135}
+            )
+    assert (result["datetime"], result["is_dst"]) == (
+        "2026-07-15T13:00:00+01:00",
+        True,
+    )

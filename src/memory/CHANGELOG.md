@@ -1,5 +1,27 @@
 # @modelcontextprotocol/server-memory
 
+## 2.2.3
+
+### Patch Changes
+
+- [#5707](https://github.com/modelcontextprotocol/servers/pull/5707) [`9167dc5`](https://github.com/modelcontextprotocol/servers/commit/9167dc56c9e68c355c6cf79e1eca48e120e9fb6f) [@cliffhall](https://github.com/cliffhall) - `create_entities` now stores a string repeated within one entity's observations once, as `add_observations` does, so a later `delete_observations` reports the count it was asked for.
+
+- [#5708](https://github.com/modelcontextprotocol/servers/pull/5708) [`edb349e`](https://github.com/modelcontextprotocol/servers/commit/edb349e3cf443893df273538957cc504810ed940) [@cliffhall](https://github.com/cliffhall) - `create_relations` now reports the relations it skipped because they already exist (or repeat an earlier relation in the same call): the structured result lists them in a new optional `skipped` array, a second text item names them, and the tool description says so. Skipped relations are still not added again ([#5654](https://github.com/modelcontextprotocol/servers/issues/5654)).
+
+- [#5711](https://github.com/modelcontextprotocol/servers/pull/5711) [`2b64c89`](https://github.com/modelcontextprotocol/servers/commit/2b64c89517c87398d61723a3e896c3b1022ae137) [@cliffhall](https://github.com/cliffhall) - `delete_relations` and `delete_observations` count a request item listed more than once as one item, so a repeated relation or observation no longer reports "Deleted 1 of 2" as if part of the deletion missed. A requested observation or relation stored more than once also counts once.
+
+- [#5719](https://github.com/modelcontextprotocol/servers/pull/5719) [`b076e50`](https://github.com/modelcontextprotocol/servers/commit/b076e507fddcd0b1635fd4fe2d218ef2541940e7) [@cliffhall](https://github.com/cliffhall) - Clearing a lock guard (`<memory file>.lock.break`) left by a crash no longer deletes it by path. It is renamed aside and checked to be the file judged stale, so when two servers clear the same crash-left guard at once, the second no longer removes a live guard a third server took in between ([#5624](https://github.com/modelcontextprotocol/servers/issues/5624)).
+
+- [#5770](https://github.com/modelcontextprotocol/servers/pull/5770) [`22e6d1f`](https://github.com/modelcontextprotocol/servers/commit/22e6d1f7b8d771f69e05067cedd4f44f90a8e452) [@cliffhall](https://github.com/cliffhall) - Hardens the memory server's lock-file heartbeat. It now refreshes the lock through a single open file handle — opening the lock path once, confirming the lock is a regular file, and reading the owner token and updating its timestamp through that handle — rather than operating on the path by name in separate steps.
+
+- [#5713](https://github.com/modelcontextprotocol/servers/pull/5713) [`90e20f7`](https://github.com/modelcontextprotocol/servers/commit/90e20f77340eb9dcc1c1239128d91457b67d4e1a) [@cliffhall](https://github.com/cliffhall) - When the directory holding `MEMORY_FILE_PATH` does not exist, every tool now fails with an error naming the memory file and its directory, instead of reads returning an empty graph while writes failed with a raw `ENOENT` on the internal `.lock` file.
+
+- [#5769](https://github.com/modelcontextprotocol/servers/pull/5769) [`5fb78f3`](https://github.com/modelcontextprotocol/servers/commit/5fb78f3e935928e575050699ec34823201b17deb) [@cliffhall](https://github.com/cliffhall) - Hardens how the memory server preserves the memory file's permission bits when it saves. The bits are now read from the same file handle the graph is loaded through, rather than from a separate lookup of the path at save time, so a saved file reliably keeps the mode of the file it replaces.
+
+- [#5714](https://github.com/modelcontextprotocol/servers/pull/5714) [`ac38a2c`](https://github.com/modelcontextprotocol/servers/commit/ac38a2c3036f2b5e6c919df51e203f9032aa029d) [@cliffhall](https://github.com/cliffhall) - Ship the repository's `LICENSE` in the npm package, which `package.json` already pointed at but the tarball left out, and correct the README's license section, which said MIT only, to describe the MIT to Apache-2.0 transition terms in that file.
+
+- [#5724](https://github.com/modelcontextprotocol/servers/pull/5724) [`f7adcea`](https://github.com/modelcontextprotocol/servers/commit/f7adcea5f00cbbc2d1fb67f10b5f54c7845a3339) [@cliffhall](https://github.com/cliffhall) - The write tools (`create_entities`, `create_relations`, `add_observations`, `delete_entities`, `delete_observations`, `delete_relations`) match requested items against the graph through Set and Map lookups instead of a scan per item, so large graphs and batches write much faster and hold the file lock for less time. Results, their order and every message are unchanged.
+
 ## 2.2.2
 
 ### Patch Changes

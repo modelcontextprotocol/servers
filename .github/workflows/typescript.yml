@@ -1,9 +1,10 @@
 name: TypeScript
 
 on:
-  # Push only, as in the Inspector: with pull_request as well, every commit on a
-  # PR branch ran each workflow twice (once per event). PR checks still report
-  # from the push run of the head commit.
+  # Push, as in the Inspector: with every pull_request event as well, every
+  # commit on a PR branch ran each workflow twice (once per event). PR checks
+  # still report from the push run of the head commit. The one pull_request
+  # event taken, `ready_for_review` below, runs only what a draft skipped.
   push:
   # A push made with the workflow token starts no workflow, so the version PRs
   # that automation opens (Version Packages, Prepare Python Release) get no
@@ -13,6 +14,11 @@ on:
   # leaves dispatched checks out, so the `dispatch-status` jobs below report
   # the run as a commit status instead.
   workflow_dispatch:
+  # A draft pull request's pushes skip the coverage gate and the boot smoke
+  # (#5759; see the `draft` job). Marking it ready for review runs exactly
+  # those, against the PR's merge commit; every later push runs them too.
+  pull_request:
+    types: [ready_for_review]
 
 # Superseded runs on the same ref are cancelled (e.g. rapid amend-pushes),
 # except on main, where every merge keeps its own CI run
@@ -28,6 +34,39 @@ permissions:
   contents: read
 
 jobs:
+  # Whether this push goes to a draft pull request's branch (#5759). A draft
+  # still gets format, lint, typecheck, build and tests on every push; the
+  # coverage gate and the boot smoke wait until it is marked ready, which
+  # starts this workflow again (`ready_for_review` above). A branch with no
+  # open PR, `v2/main`, `main`, a dispatch and the ready event itself all read
+  # as not a draft, and so does a failed lookup: when in doubt, run it all.
+  draft:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      draft: ${{ steps.state.outputs.draft }}
+    steps:
+      - name: Look up the branch's pull request
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          DRAFT=false
+          # v2/main is the head of the release merge PR into main, which can
+          # be a draft; neither long-lived branch is ever a draft's branch.
+          if [ "$EVENT" = push ] && [ "$BRANCH" != v2/main ] && [ "$BRANCH" != main ]; then
+            DRAFT=$(gh pr list --head "$BRANCH" --state open --json isDraft \
+              --jq 'if length > 0 and all(.[]; .isDraft) then "true" else "false" end') \
+              || DRAFT=false
+          fi
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          echo "draft pull request: $DRAFT"
+
   # Root-level guards: the checks over repo-wide tooling that no per-package
   # matrix leg covers. Created by #4863 for the skills gates; #4864 extended it
   # to run the root's whole `validate:guards` — the root tooling's format and
@@ -75,9 +114,14 @@ jobs:
           echo "packages=$PACKAGES" >> $GITHUB_OUTPUT
 
   # One leg per TypeScript server, each running ONLY its own package's
-  # `validate` (format:check -> lint -> typecheck -> build -> test). What no
-  # leg covers — the root tooling and the cross-workspace guards — is the
-  # root-guards job above; together they are the root `npm run validate`.
+  # `check` (format:check -> lint -> typecheck -> build) and then its tests.
+  # What no leg covers — the root tooling and the cross-workspace guards — is
+  # the root-guards job above; together they are the root `npm run validate`.
+  #
+  # Each suite runs once (#5759): the Node 24 leg leaves the tests to the
+  # `coverage` job, which runs the same suite instrumented, except on a draft,
+  # where `coverage` is skipped and this leg runs them. The Node 26 leg always
+  # runs them. The ready event skips this job: the draft's last push ran it.
   #
   # Each package is also validated on every Node line it supports (#5068):
   # 24, the oldest supported (#5168), through 26. The `node` axis multiplies
@@ -86,7 +130,8 @@ jobs:
   # oldest supported, so an API only newer Node has cannot slip in unnoticed.
   validate:
     timeout-minutes: 15
-    needs: [detect-packages]
+    needs: [detect-packages, draft]
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -109,20 +154,27 @@ jobs:
       - name: Install dependencies
         run: npm ci --workspace src/${{ matrix.package }} --include-workspace-root
 
-      - name: Validate package
+      - name: Check package
         working-directory: src/${{ matrix.package }}
-        run: npm run validate
+        run: npm run check
+
+      - name: Run tests
+        if: matrix.node != 24 || needs.draft.outputs.draft == 'true'
+        working-directory: src/${{ matrix.package }}
+        run: npm test
 
   # The per-file coverage gate (#4854): one leg per TypeScript server, beside
   # `validate` rather than inside it, as the Inspector's CI does (inspector#2159).
   # Each server's `coverage` (`vitest run --coverage`) fails when any file is
   # below 90% on lines, statements, functions or branches; the thresholds live
-  # in the server's `vitest.config.ts`. It re-runs the suite instrumented, so it
-  # is kept out of the fast `test`/`validate` loop and given its own runner.
-  # `npm run local:gate` runs the same check through the root `npm run coverage`.
+  # in the server's `vitest.config.ts`. It runs the suite instrumented, so it
+  # is kept out of the fast `test`/`validate` loop and given its own runner,
+  # and it is the Node 24 run of the suite (see `validate`). Skipped on a
+  # draft (#5759). `npm run local:gate` runs the same `coverage` per server.
   coverage:
     timeout-minutes: 15
-    needs: [detect-packages]
+    needs: [detect-packages, draft]
+    if: needs.draft.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -155,6 +207,9 @@ jobs:
   test-windows:
     timeout-minutes: 20
     needs: [detect-packages]
+    # The draft's last push ran it; the ready event re-runs only what a
+    # draft skips.
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -183,9 +238,12 @@ jobs:
   # then one tool call. It is one job rather than a step in each matrix leg
   # because it is a single client driving all seven servers, and it lives in
   # this workflow because that client is Node. `npm run local:gate` runs the
-  # same `npm run smoke` as its last stage.
+  # same `npm run smoke`, for the servers its change touches. Skipped on a
+  # draft (#5759).
   smoke:
     name: Boot smoke
+    needs: [draft]
+    if: needs.draft.outputs.draft != 'true'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -262,6 +320,7 @@ jobs:
     needs:
       [
         dispatch-status-pending,
+        draft,
         root-guards,
         detect-packages,
         validate,

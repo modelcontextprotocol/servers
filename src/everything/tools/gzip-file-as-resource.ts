@@ -36,14 +36,53 @@ import {
 import type { ServerContext } from "../server/context.js";
 import { RESOURCE_ICONS, TOOL_ICONS } from "../server/icons.js";
 
-// Maximum input file size - 10 MB default
-const GZIP_MAX_FETCH_SIZE = Number(
-  process.env.GZIP_MAX_FETCH_SIZE ?? String(10 * 1024 * 1024),
+// The longest delay setTimeout honors. A larger one is silently replaced
+// with 1 ms, which would abort every fetch at once.
+const MAX_TIMER_MILLIS = 2 ** 31 - 1;
+
+/**
+ * Reads a numeric limit from an environment variable's raw value (#5642).
+ * Unset means the default. A value that is not a whole number from 0 to
+ * `max` (an empty string, text such as "10MB", a negative, a fraction,
+ * Infinity) cannot be used as a limit: comparing against NaN is always
+ * false, so it would silently remove the cap. Such a value is replaced by
+ * the default, with a one-line warning on stderr, never stdout, which
+ * carries the stdio transport's messages.
+ *
+ * @param name The variable's name, for the warning.
+ * @param raw The variable's value, or undefined when it is unset.
+ * @param fallback The documented default.
+ * @param max The largest usable value.
+ * @returns The limit to apply.
+ */
+export function limitFromEnv(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  max: number = Number.MAX_SAFE_INTEGER,
+): number {
+  if (raw === undefined) return fallback;
+  const value = raw.trim() === "" ? NaN : Number(raw);
+  if (Number.isSafeInteger(value) && value >= 0 && value <= max) return value;
+  process.stderr.write(
+    `Warning: ${name}=${JSON.stringify(raw)} is not a whole number from 0 to ${max}; using the default, ${fallback}.\n`,
+  );
+  return fallback;
+}
+
+// Maximum input file size - 10 MiB default.
+const GZIP_MAX_FETCH_SIZE = limitFromEnv(
+  "GZIP_MAX_FETCH_SIZE",
+  process.env.GZIP_MAX_FETCH_SIZE,
+  10 * 1024 * 1024,
 );
 
 // Maximum fetch time - 30 seconds default.
-const GZIP_MAX_FETCH_TIME_MILLIS = Number(
-  process.env.GZIP_MAX_FETCH_TIME_MILLIS ?? String(30 * 1000),
+const GZIP_MAX_FETCH_TIME_MILLIS = limitFromEnv(
+  "GZIP_MAX_FETCH_TIME_MILLIS",
+  process.env.GZIP_MAX_FETCH_TIME_MILLIS,
+  30 * 1000,
+  MAX_TIMER_MILLIS,
 );
 
 // Comma-separated list of allowed domains, matched by name on every request
@@ -459,7 +498,11 @@ async function fetchSafely(
 
     // Read the fetched data from the response body
     const reader = response.body.getReader();
-    const chunks = [];
+    // Each chunk is copied into one buffer as it arrives, rather than kept
+    // until the end, so what is held tracks the bytes received and not the
+    // number of chunks they came in. The buffer doubles as it fills, never
+    // past maxBytes.
+    let buffer = new Uint8Array(0);
     let totalSize = 0;
 
     // Read chunks until done
@@ -482,21 +525,24 @@ async function fetchSafely(
           throw new Error(`Response from ${url} exceeds ${maxBytes} bytes`);
         }
 
-        chunks.push(value);
+        if (totalSize > buffer.length) {
+          const grown = new Uint8Array(
+            Math.min(maxBytes, Math.max(totalSize, buffer.length * 2)),
+          );
+          grown.set(buffer.subarray(0, totalSize - value.length));
+          buffer = grown;
+        }
+        buffer.set(value, totalSize - value.length);
       }
     } finally {
       reader.releaseLock();
     }
 
-    // Combine chunks into a single buffer
-    const buffer = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const chunk of chunks) {
-      buffer.set(chunk, offset);
-      offset += chunk.length;
-    }
-
-    return buffer.buffer;
+    // `buffer` is always a fresh Uint8Array(n), so its ArrayBuffer is exactly
+    // n bytes: when it is full, hand it over as it is rather than copy it.
+    return totalSize === buffer.length
+      ? buffer.buffer
+      : buffer.buffer.slice(0, totalSize);
   } finally {
     clearTimeout(timeout);
   }

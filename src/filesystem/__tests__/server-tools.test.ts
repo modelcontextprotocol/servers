@@ -273,7 +273,12 @@ describe("server identity and tool list", () => {
             properties: {
               oldText: {
                 type: "string",
-                description: "Text to search for - must match exactly",
+                description:
+                  "Text to search for. It matches the file's text exactly, except that line " +
+                  "endings (LF or CRLF) never matter; when there is no exact match, a run of " +
+                  "whole lines matches if each line is equal once leading and trailing " +
+                  "whitespace is ignored, and newText then takes the file's indentation. " +
+                  "Whitespace inside a line must match.",
               },
               newText: {
                 type: "string",
@@ -796,11 +801,17 @@ describe("write_file", () => {
   // something swapped what is at the path before the write opened it. The swap
   // is staged inside the server's own lstat call, so it lands in that window.
   describe("a path swapped after validation", () => {
+    // Validation lstats every component too, so the swap waits for the
+    // write's own lstat, the one that reads inode numbers as BigInts.
     const swapAfterLstat = (swap: () => Promise<void>) => {
       const realLstat = fs.lstat.bind(fs);
-      vi.spyOn(fs, "lstat").mockImplementationOnce(async (p, opts) => {
+      let swapped = false;
+      vi.spyOn(fs, "lstat").mockImplementation(async (p, opts) => {
         const stats = await realLstat(p, opts);
-        await swap();
+        if (!swapped && opts?.bigint) {
+          swapped = true;
+          await swap();
+        }
         return stats;
       });
     };

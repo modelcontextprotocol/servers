@@ -23,6 +23,8 @@ import {
   type StdioServerHandle,
 } from "@modelcontextprotocol/server/stdio";
 import {
+  assertRepresentableDirectoryArgument,
+  assertRepresentableDirectoryPath,
   normalizePathFormat,
   expandHome,
   realpathWithRetry,
@@ -37,12 +39,15 @@ import { describeAllowedDirectories } from "./allowed-directories.js";
 import {
   describeReadOnlyDirectories,
   resolveReadOnlyDirectories,
+  type ReadOnlyDirectories,
 } from "./read-only-directories.js";
 
 /**
  * Resolve the allowed directories given on the command line, warning about and
  * dropping any that are missing or not directories. Exits the process when
- * directories were given and none of them is usable.
+ * directories were given and none of them is usable. Rejects, so the server
+ * does not start, when a directory's absolute or resolved path is not valid
+ * UTF-8 text (assertRepresentableDirectoryPath).
  */
 export async function resolveAllowedDirectories(
   args: string[],
@@ -63,22 +68,30 @@ export async function resolveAllowedDirectories(
         // shell-quoting leftovers at the start, so the argument is taken
         // exactly as the shell passed it.
         const normalizedOriginal = normalizePathFormat(absolute);
+        // The working directory and HOME are decoded as lossily as the
+        // argument, so the path is checked again once they are spliced in.
+        assertRepresentableDirectoryPath(absolute, dir);
+        let resolved: string;
         try {
           // Security: Resolve symlinks in allowed directories during startup
           // This ensures we know the real paths and can validate against them later
-          const resolved = await realpathWithRetry(absolute);
-          const normalizedResolved = normalizePathFormat(resolved);
-          // Return both original and resolved paths if they differ
-          // This allows matching against either /tmp or /private/tmp on macOS
-          if (normalizedOriginal !== normalizedResolved) {
-            return [normalizedOriginal, normalizedResolved];
-          }
-          return [normalizedResolved];
+          resolved = await realpathWithRetry(absolute);
         } catch {
           // If we can't resolve (doesn't exist), use the normalized absolute path
           // This allows configuring allowed dirs that will be created later
           return [normalizedOriginal];
         }
+        // realpath's result is decoded lossily too: a symlink to a directory
+        // whose name is not valid UTF-8 resolves to a name that may be
+        // another entry. Refuse rather than allow that entry.
+        assertRepresentableDirectoryPath(resolved, dir);
+        const normalizedResolved = normalizePathFormat(resolved);
+        // Return both original and resolved paths if they differ
+        // This allows matching against either /tmp or /private/tmp on macOS
+        if (normalizedOriginal !== normalizedResolved) {
+          return [normalizedOriginal, normalizedResolved];
+        }
+        return [normalizedResolved];
       }),
     )
   ).flat();
@@ -146,7 +159,10 @@ function transportName(value: string): TransportName {
  * every argument was before options existed. `--read-only-dir` takes the next
  * argument as its directory, whatever it looks like, and throws when there is
  * none. `--transport` takes the next argument (or `--transport=<name>`) and
- * throws when it is missing or names no transport.
+ * throws when it is missing or names no transport. A directory, either kind,
+ * that is not valid UTF-8 text throws too (assertRepresentableDirectoryArgument):
+ * Node has already replaced what it could not decode, so the string may name
+ * a different directory from the one given.
  */
 export function parseArgs(args: string[]): ParsedArgs {
   const parsed: ParsedArgs = {
@@ -170,6 +186,7 @@ export function parseArgs(args: string[]): ParsedArgs {
       if (index >= args.length) {
         throw new Error("--read-only-dir needs a directory after it");
       }
+      assertRepresentableDirectoryArgument(args[index], index + 1);
       parsed.readOnlyDirectories.push(args[index]);
     } else if (options && arg === "--transport") {
       index++;
@@ -180,6 +197,7 @@ export function parseArgs(args: string[]): ParsedArgs {
     } else if (options && arg.startsWith("--transport=")) {
       parsed.transport = transportName(arg.slice("--transport=".length));
     } else {
+      assertRepresentableDirectoryArgument(arg, index + 1);
       parsed.directories.push(arg);
     }
   }
@@ -235,11 +253,11 @@ export async function main(
     console.error(
       `Secure MCP Filesystem Server running on Streamable HTTP at ${running.url}`,
     );
-    announceOptions(readOnly, resolvedReadOnlyDirectories);
+    announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
     console.error(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
     );
-    return running;
+    return releasingOnClose(running, resolvedReadOnlyDirectories);
   }
   if (directories.length === 0 && readOnlyDirectories.length === 0) {
     console.error(
@@ -288,7 +306,7 @@ export async function main(
     },
   );
   console.error("Secure MCP Filesystem Server running on stdio");
-  announceOptions(readOnly, resolvedReadOnlyDirectories);
+  announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
   if (confineRoots && allowedDirectories.length === 0) {
     console.error(
       "Warning: --confine-roots has no effect without command-line directories; a client's Roots will set the allowed directories",
@@ -305,7 +323,26 @@ export async function main(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
     );
   }
-  return handle;
+  return releasingOnClose(handle, resolvedReadOnlyDirectories);
+}
+
+/**
+ * `running`, whose close() also releases the directories the read-only
+ * record holds open, after the transport has closed.
+ */
+function releasingOnClose<T extends { close(): Promise<void> }>(
+  running: T,
+  readOnlyDirectories: ReadOnlyDirectories,
+): T {
+  const closeTransport = running.close.bind(running);
+  running.close = async () => {
+    try {
+      await closeTransport();
+    } finally {
+      await readOnlyDirectories.close();
+    }
+  };
+  return running;
 }
 
 /** Announce the options that narrow what the server may do, on stderr. */
@@ -343,8 +380,9 @@ export function isEntryPoint(
 if (isEntryPoint(process.argv[1], import.meta.url)) {
   main().then(
     (running) => {
-      // Streamable HTTP keeps the process up on its port; stop it cleanly.
-      if (!("handler" in running)) return;
+      // Stop cleanly on either transport. As PID 1 in its Docker image the
+      // process gets no default signal disposition, so without these a
+      // `docker stop` is dropped and the container is killed (#5611).
       const stop = () => {
         running.close().then(
           () => process.exit(0),

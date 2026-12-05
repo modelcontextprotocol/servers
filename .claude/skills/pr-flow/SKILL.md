@@ -146,10 +146,25 @@ npm run format                    # TypeScript; in a Python server: uv run --fro
 npm run local:gate; echo "EXIT=$?"
 ```
 
-`local:gate` runs every check CI runs, for both languages, whatever the change
-touched. Verify by the exit code, not by grepping the output. What each stage
-checks and how to fix a red one is `/pre-push-gate`; the stage list is
+`local:gate` runs every check CI runs, for both languages. Its per-server
+stages run for the servers the change touches, and for every server when any
+file outside a server directory changed; it prints which, and why. Verify by
+the exit code, not by grepping the output. What each stage checks and how to
+fix a red one is `/pre-push-gate`; the stage list and the scope rule are in
 [`docs/quality-gate.md`](../../../docs/quality-gate.md).
+
+**A draft PR** (`gh pr create --draft`) needs less until it is marked ready
+(`AGENTS.md` **Before pushing**):
+
+| The PR is | Before each push | In CI |
+| --- | --- | --- |
+| A draft | `npm run local:gate:draft` (exit 0): `verify:dco` and the touched servers' full `validate` / `validate:py` | Format, lint, typecheck, build and tests; coverage, the boot smoke, the interface diff and the image smoke are skipped |
+| Being marked ready | A full `npm run local:gate` (exit 0), then `gh pr ready <PR>` | `ready_for_review` runs what the draft skipped |
+| Ready | `npm run local:gate`, as above | Everything |
+
+A draft is for work still moving, when you want CI or a reviewer's eye before
+it settles. A PR that is finished when it opens is opened ready, after a full
+gate, as above; the Copilot loop (step 7) starts once it is ready.
 
 One thing the gate deliberately leaves out:
 
@@ -338,7 +353,7 @@ worth doing on its own. Implementing a suggestion differently is fine.
   ```
 
   A round with many comments is a bulk write: send the replies one at a time,
-  paced by `AGENTS.md` **Pacing GitHub writes**.
+  paced by `AGENTS.md` **Pacing GitHub calls**.
 
 - ⚠️ **Then post a PR-level summary of the round, in addition, never instead.**
   Inline replies go hidden once the fix is pushed, because the threads become

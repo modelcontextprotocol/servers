@@ -40,7 +40,7 @@ from mcp.types import (
 )
 
 import mcp_server_fetch.server as server_module
-from mcp_server_fetch import readability_js
+from mcp_server_fetch import readability_js, simplify
 
 Responder = httpx.Response | Callable[[httpx.Request], httpx.Response]
 
@@ -178,6 +178,59 @@ def private_tempdir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     page, so this now only keeps each test's temporary files to itself.
     """
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+# How far the subprocess budgets are stretched for tests (#5658).
+SUBPROCESS_TIMEOUT_SCALE = 10
+
+
+@pytest.fixture(autouse=True)
+def generous_subprocess_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stretch the subprocess timeouts for every test.
+
+    The real ``node -v`` probe, npm install, extraction and simplification
+    worker run under budgets sized for an idle machine (10 s, 120 s, 30 s,
+    30 s). On a saturated one (a gate
+    run beside another worktree's build) a healthy child can outlast them, is
+    killed, and a test of something else entirely (stderr routing,
+    simplification) fails on the wall clock (#5658). Retries are forbidden, so
+    the budget is raised instead. A test of the timeout path itself sets its
+    own short timeout with ``monkeypatch.setattr`` in its body, which runs
+    after this autouse fixture and so overrides it.
+    """
+    for name in (
+        "VERSION_TIMEOUT_SECONDS",
+        "INSTALL_TIMEOUT_SECONDS",
+        "EXTRACT_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.setattr(
+            readability_js,
+            name,
+            getattr(readability_js, name) * SUBPROCESS_TIMEOUT_SCALE,
+        )
+    monkeypatch.setattr(
+        simplify,
+        "WORKER_TIMEOUT_SECONDS",
+        simplify.WORKER_TIMEOUT_SECONDS * SUBPROCESS_TIMEOUT_SCALE,
+    )
+
+
+@pytest.fixture
+def in_process_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the simplification worker's job in the test process.
+
+    For tests that patch what the worker calls (an extractor, a
+    beautifulsoup4 method): a worker process would not see the patch. The
+    worker's process, limits and timeout are tested in
+    test_extraction_limits.py.
+    """
+
+    def run_worker(
+        html: str, article: str | None, recovered: str | None = None
+    ) -> simplify.Simplified:
+        return simplify.convert(html, article, recovered, simplify.OUTPUT_LIMIT_BYTES)
+
+    monkeypatch.setattr(simplify, "run_worker", run_worker)
 
 
 async def raw_request(

@@ -356,3 +356,71 @@ def test_old_git_reports_a_failing_git(repo: git.Repo):
         pytest.raises(git.GitCommandError, match="bad config"),
     ):
         harden_repo(repo)
+
+
+# --------------------------------------------------------------------------
+# A checked-out submodule with a promisor remote, on a git too old
+# --------------------------------------------------------------------------
+
+
+def embed(repo: git.Repo, path: str) -> git.Repo:
+    """A repository checked out at `path` inside `repo`, committed as a gitlink."""
+    inner = make_repo(root_of(repo) / path)
+    repo.git.update_index(
+        "--add", "--cacheinfo", f"160000,{inner.head.commit.hexsha},{path}"
+    )
+    repo.git.commit("-m", f"add {path}")
+    return inner
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_old_git_refuses_a_submodule_with_a_promisor_remote(tmp_path: Path, depth: int):
+    # `git add .` runs git inside each checked-out submodule, at every depth,
+    # and that git fetches what the submodule is missing from its own
+    # promisor remote.
+    repo = make_repo(tmp_path / "repo")
+    inner = embed(repo, "sm")
+    if depth == 2:
+        innermost = embed(inner, "deeper")
+        innermost.git.config("remote.origin.promisor", "true")
+        innermost.close()
+    else:
+        inner.git.config("extensions.partialClone", "origin")
+    inner.close()
+    where = "sm" if depth == 1 else "sm/deeper"
+    with old_git(), pytest.raises(git.GitError, match=f"submodule '{where}' has"):
+        harden_repo(repo)
+    repo.close()
+
+
+def test_old_git_opens_a_submodule_without_one(tmp_path: Path):
+    repo = make_repo(tmp_path / "repo")
+    embed(repo, "sm").close()
+    with old_git():
+        harden_repo(repo)
+    repo.close()
+
+
+@posix_only
+async def test_old_git_add_runs_no_submodule_transport(tmp_path: Path, canary: Canary):
+    # The submodule's HEAD tree is gone, so the git that `git add .` runs
+    # inside it would fetch it, through the submodule's own ssh command.
+    repo = make_repo(tmp_path / "repo")
+    inner = embed(repo, "sm")
+    drop(inner, "HEAD^{tree}")
+    promisor_ssh(inner, canary)
+    inner.close()
+    repo.close()
+
+    with old_git():
+        result = await call(
+            "git_add", {"repo_path": str(tmp_path / "repo"), "files": ["."]}
+        )
+
+    assert result["isError"] is True, result
+    assert "submodule 'sm' has a promisor remote" in result["content"][0]["text"]
+    # Only the version is mocked, so a git that honors GIT_NO_LAZY_FETCH
+    # (2.45.1+) would not fetch even without the refusal: here the refusal
+    # above is what this test proves. That the canary stays silent on a git
+    # that really fetches was checked by hand on Git 2.39.2.
+    assert not canary.ran()

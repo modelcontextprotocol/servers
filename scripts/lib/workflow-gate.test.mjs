@@ -30,6 +30,8 @@ import {
   reachableScripts,
   scriptChainRuns,
 } from "./npm-scripts.mjs";
+import { gatePlan } from "../gate-servers.mjs";
+import { SERVERS } from "./interface-diff-servers.mjs";
 
 const repoRoot = join(import.meta.dirname, "..", "..");
 const workflowDir = join(repoRoot, ".github", "workflows");
@@ -379,19 +381,15 @@ describe("the gate's name", () => {
 
   // The stages by name. The CI-parity test under `.github/workflows` derives
   // the same requirement from what the workflows actually run; this list also
-  // pins the stage that has no CI counterpart (`verify:install-fresh`), the
-  // root `coverage` (#4854), whose CI legs run each workspace's `coverage`, and
-  // `verify:dco` (#4919), which CI runs only on a pull request.
+  // pins the stage that has no CI counterpart (`verify:install-fresh`) and
+  // `verify:dco` (#4919), which CI runs only on a pull request. The
+  // per-server stages run through `scripts/gate-servers.mjs` (#5759), pinned
+  // below.
   for (const stage of [
     "verify:install-fresh",
     "verify:dco",
-    "validate",
     "validate:guards",
-    "coverage",
-    "validate:py",
-    "coverage:py",
     "verify:skills:cli",
-    "smoke",
     "interface-diff",
     "image-smoke",
   ]) {
@@ -402,6 +400,52 @@ describe("the gate's name", () => {
       );
     });
   }
+
+  it("runs the per-server stages as a step of their own, unmasked", () => {
+    // A `|| true` or a pipe beside it would swallow every server's verdict.
+    const segments = scripts["local:gate:stages"]
+      .split(/&&/)
+      .map((s) => s.trim());
+    assert.ok(
+      segments.includes("node scripts/gate-servers.mjs"),
+      `local:gate:stages must run \`node scripts/gate-servers.mjs\` as a segment of its own: ${scripts["local:gate:stages"]}`,
+    );
+  });
+
+  // Each suite runs once, under coverage (#5759): the TypeScript `check` and
+  // `coverage` (#4854), the Python chain without pytest and `coverage:py`
+  // (#4855), and the boot smoke, for every server in the full scope.
+  it("runs every server's checks, coverage and smoke in the full scope", () => {
+    const plan = gatePlan({ servers: SERVERS });
+    for (const name of [
+      "check",
+      "coverage",
+      "validate:py",
+      "coverage:py",
+      "smoke",
+    ])
+      assert.ok(
+        plan.some((step) => step.argv[2] === name),
+        `the full gate must run ${name}`,
+      );
+  });
+
+  for (const file of ["typescript.yml", "python.yml"])
+    it(`${file}: the draft lookup never reads v2/main or main as a draft (#5759)`, () => {
+      // v2/main heads the release merge PR into main, which can be a draft;
+      // reading it as one would skip coverage and the smoke on v2/main.
+      const text = readFileSync(join(workflowDir, file), "utf8");
+      assert.match(text, /\[ "\$BRANCH" != v2\/main \]/);
+      assert.match(text, /\[ "\$BRANCH" != main \]/);
+    });
+
+  it("puts the draft gate under the same lease, with verify:dco", () => {
+    assert.equal(
+      scripts["local:gate:draft"],
+      `${GATE_LEASE_WRAPPER}npm run local:gate:draft:stages`,
+    );
+    assert.ok(scriptChainRuns(scripts, "local:gate:draft", "verify:dco"));
+  });
 });
 
 describe(".github/workflows", () => {
@@ -435,7 +479,14 @@ describe(".github/workflows", () => {
     const { scripts } = JSON.parse(
       readFileSync(join(repoRoot, "package.json"), "utf8"),
     );
+    // What the gate reaches through its npm chain, plus the scripts the
+    // per-server stage runs (`scripts/gate-servers.mjs`, #5759) in the full
+    // scope. Their names may be workspace scripts (`check`, `coverage`), which
+    // CI runs from a workspace directory under the same name.
     const reached = reachableScripts(scripts, "local:gate");
+    for (const step of gatePlan({ servers: SERVERS }))
+      for (const name of reachableScripts(scripts, step.argv[2]))
+        reached.add(name);
     const reachedBodies = [...reached].map((n) => scripts[n] ?? "");
     const missing = [];
     let checked = 0;

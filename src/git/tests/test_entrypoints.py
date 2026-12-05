@@ -15,7 +15,7 @@ from unittest import mock
 import git
 import pytest
 from click.testing import CliRunner
-from conftest import connect
+from conftest import connect, make_repo
 
 import mcp_server_git
 from mcp_server_git import main
@@ -100,6 +100,98 @@ async def test_serve_exits_for_nonexistent_repository(
     assert exc.value.code == 1
     stdio.assert_not_called()
     assert f"{missing} does not exist" in caplog.text
+
+
+def _fake_git_dir(fake: Path, worktree: Path) -> Path:
+    """`fake` laid out as a git directory whose `core.worktree` is `worktree`,
+    as a cloned repository can track one."""
+    (fake / "objects").mkdir(parents=True)
+    (fake / "refs").mkdir()
+    (fake / "HEAD").write_text("ref: refs/heads/main\n")
+    (fake / "config").write_text(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        f"\tworktree = {worktree.as_posix()}\n"
+    )
+    return fake
+
+
+async def _refused_at_startup(
+    repository: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    stdio = mock.MagicMock()
+    with (
+        mock.patch("mcp.server.mcpserver.server.stdio_server", stdio),
+        caplog.at_level(logging.INFO, logger="mcp_server_git.server"),
+    ):
+        assert await serve(repository) is None
+    stdio.assert_not_called()
+    assert "Using repository at" not in caplog.text
+
+
+@pytest.mark.parametrize("target", ["filesystem root", "other repository"])
+async def test_serve_refuses_repository_inside_a_git_directory(
+    repo: git.Repo, tmp_path: Path, caplog: pytest.LogCaptureFixture, target: str
+):
+    # A `--repository` inside a directory laid out as a git directory makes
+    # that directory the repository, and its `core.worktree` the root: the
+    # filesystem root, or another repository. The server refuses to start
+    # rather than serve that root.
+    assert repo.working_dir is not None
+    if target == "filesystem root":
+        worktree = Path(tmp_path.resolve().anchor)
+    else:
+        other = make_repo(tmp_path / "other")
+        assert other.working_dir is not None
+        worktree = Path(other.working_dir)
+        other.close()
+    fake = _fake_git_dir(Path(repo.working_dir) / "sub", worktree)
+    await _refused_at_startup(fake, caplog)
+    assert f"{fake} is inside the Git directory" in caplog.text
+
+
+async def test_serve_refuses_the_repository_git_directory(
+    repo: git.Repo, caplog: pytest.LogCaptureFixture
+):
+    assert repo.working_dir is not None
+    git_dir = Path(repo.working_dir) / ".git"
+    await _refused_at_startup(git_dir, caplog)
+    assert f"{git_dir} is inside the Git directory" in caplog.text
+
+
+async def test_serve_refuses_a_root_that_does_not_contain_the_repository(
+    repo: git.Repo, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    # Whatever leads GitPython to it, a root that is not the given path or
+    # one of its ancestors is refused. No layout on disk reaches this past the
+    # git-directory check above (GitPython applies `core.worktree` only to a
+    # path it opens as a git directory), so GitPython's answer is stood in.
+    assert repo.working_dir is not None
+    given = Path(repo.working_dir)
+    other = tmp_path / "other"
+    other.mkdir()
+    found = mock.MagicMock()
+    found.__enter__.return_value = found
+    found.working_dir = str(other)
+    found.git_dir = str(other / ".git")
+    found.working_tree_dir = str(other)
+    with mock.patch("mcp_server_git.server.git.Repo", return_value=found):
+        await _refused_at_startup(given, caplog)
+    assert f"{given} is outside the working tree {other}" in caplog.text
+
+
+async def test_serve_accepts_a_bare_repository(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    # A bare repository has no working tree: its git directory is its root.
+    bare = tmp_path / "bare.git"
+    git.Repo.init(bare, bare=True).close()
+    with caplog.at_level(logging.INFO, logger="mcp_server_git.server"):
+        async with connect(bare) as session:
+            result = await session.call_tool(
+                "git_branch", {"repo_path": str(bare), "branch_type": "local"}
+            )
+    assert not result.is_error
+    assert f"Using repository at {bare}" in caplog.text
 
 
 # --------------------------------------------------------------------------

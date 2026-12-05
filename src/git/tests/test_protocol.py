@@ -111,6 +111,19 @@ async def test_list_tools_names_in_order():
     ]
 
 
+async def test_every_tool_input_property_has_a_description():
+    # #5647: a property with no description shows the model only its name.
+    async with connect(None) as session:
+        tools = wire(await session.list_tools())["tools"]
+    missing = [
+        f"{tool['name']}.{name}"
+        for tool in tools
+        for name, schema in tool["inputSchema"]["properties"].items()
+        if not schema.get("description")
+    ]
+    assert missing == []
+
+
 # --------------------------------------------------------------------------
 # Protocol-level errors common to every tool
 # --------------------------------------------------------------------------
@@ -1194,7 +1207,7 @@ async def test_git_branch_local(repo: git.Repo):
     repo.git.branch("feature")
     assert await call(
         None, "git_branch", {"repo_path": str(root_of(repo)), "branch_type": "local"}
-    ) == text_result("  feature\n* main")
+    ) == text_result("feature\nmain")
 
 
 async def test_git_branch_remote_and_all(tmp_path: Path, repo: git.Repo):
@@ -1205,15 +1218,15 @@ async def test_git_branch_remote_and_all(tmp_path: Path, repo: git.Repo):
         remote = await call(
             None, "git_branch", {"repo_path": str(clone_root), "branch_type": "remote"}
         )
-        assert remote == text_result(clone.git.branch("-r"))
-        assert "origin/main" in remote["content"][0]["text"]
-        assert "local-only" not in remote["content"][0]["text"]
+        # The remote's symbolic HEAD is one bare name too, not `git branch`'s
+        # `origin/HEAD -> origin/main` (#5641).
+        assert remote == text_result("origin/HEAD\norigin/main")
         everything = await call(
             None, "git_branch", {"repo_path": str(clone_root), "branch_type": "all"}
         )
-        text = everything["content"][0]["text"]
-        assert "local-only" in text
-        assert "remotes/origin/main" in text
+        assert everything == text_result(
+            "local-only\nmain\nremotes/origin/HEAD\nremotes/origin/main"
+        )
     finally:
         clone.close()
 
@@ -1228,13 +1241,64 @@ async def test_git_branch_contains_and_not_contains(repo: git.Repo):
         "git_branch",
         {"repo_path": root, "branch_type": "local", "contains": commit.hexsha},
     )
-    assert contains == text_result("  feature")
+    assert contains == text_result("feature")
     not_contains = await call(
         None,
         "git_branch",
         {"repo_path": root, "branch_type": "local", "not_contains": commit.hexsha},
     )
-    assert not_contains == text_result("* main")
+    assert not_contains == text_result("main")
+
+
+async def test_git_branch_keeps_names_holding_unicode_line_separators(
+    repo: git.Repo,
+):
+    # Git allows U+2028 and U+0085 in a ref name; a listing split with
+    # str.splitlines() would cut such a name into pieces that resolve to nothing.
+    root = str(root_of(repo))
+    name = "a\u2028b\u0085c"
+    repo.git.branch(name)
+    listed = await call(None, "git_branch", {"repo_path": root, "branch_type": "local"})
+    assert listed == text_result(f"{name}\nmain")
+    assert (await call(None, "git_show", {"repo_path": root, "revision": name}))[
+        "isError"
+    ] is False
+
+
+async def test_git_branch_names_are_bare_refs_downstream_tools_accept(
+    tmp_path: Path, repo: git.Repo
+):
+    # #5641: `git branch` marked the current branch `* `, a branch checked out
+    # in a linked worktree `+ `, colored both under `color.branch=always`, and
+    # listed a detached HEAD as `(HEAD detached at ...)`. None of that is a
+    # ref, so a name kept from git_branch failed in every tool that takes one.
+    root = str(root_of(repo))
+    repo.git.branch("in-worktree")
+    repo.git.branch("topic")
+    repo.git.worktree("add", str(tmp_path / "linked"), "in-worktree")
+    with repo.config_writer() as config:
+        config.set_value("color", "branch", "always")
+    repo.git.checkout("--detach")
+
+    listed = await call(None, "git_branch", {"repo_path": root, "branch_type": "all"})
+    assert listed == text_result("in-worktree\nmain\ntopic")
+    names = listed["content"][0]["text"].splitlines()
+
+    # Out of the detached HEAD by name, so git_merge has a branch to merge into.
+    # `in-worktree` is checked out in the linked worktree, so git refuses it here.
+    for name in ("topic", "main"):
+        assert name in names
+        assert await call(
+            None, "git_checkout", {"repo_path": root, "branch_name": name}
+        ) == text_result(f"Switched to branch '{name}'")
+    for name in names:
+        for tool, arguments in (
+            ("git_show", {"revision": name}),
+            ("git_diff", {"target": name}),
+            ("git_merge", {"source_branch": name}),
+        ):
+            result = await call(None, tool, {"repo_path": root, **arguments})
+            assert result["isError"] is False, (tool, name, result)
 
 
 async def test_git_branch_unknown_type_is_error(repo: git.Repo):
@@ -1357,13 +1421,28 @@ async def test_restricted_server_rejects_symlink_escape(tmp_path: Path, repo: gi
         other.close()
 
 
-def uses_outside(result: dict[str, Any], used: Path, allowed: Path) -> bool:
-    """The result is the error for a repository git opened outside `allowed`."""
+def uses_outside(
+    result: dict[str, Any], used: Path, allowed: Path, kind: str = "git directory"
+) -> bool:
+    """The error for a repository git opened outside `allowed`.
+
+    It names the kind of directory, never `used`, where git resolved it.
+    """
     text = result["content"][0]["text"]
     return (
         result["isError"] is True
-        and f"uses '{used}'" in text
-        and f"which is outside the allowed repository '{allowed}'" in text
+        and f"uses a {kind} outside the allowed repository '{allowed}'" in text
+        and str(used) not in text
+        and str(used.resolve()) not in text
+    )
+
+
+def refuses_entry(result: dict[str, Any], entry: Path) -> bool:
+    """The result is the refusal of `entry`, a link in a git directory."""
+    text = result["content"][0]["text"]
+    return (
+        result["isError"] is True
+        and f"has '{entry}' in its git directory, which leads outside it" in text
     )
 
 
@@ -1433,7 +1512,7 @@ async def test_restricted_server_rejects_worktree_config_pointing_outside(
         config.set_value("core", "worktree", str(elsewhere))
     nested.close()
     result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert uses_outside(result, elsewhere, root)
+    assert uses_outside(result, elsewhere, root, "working tree")
 
 
 async def test_restricted_server_serves_a_linked_worktree(tmp_path: Path):
@@ -1462,7 +1541,9 @@ async def test_restricted_server_rejects_alternate_object_stores(
     nested = make_repo(root / "nested")
     alternates = Path(nested.git_dir) / "objects" / "info" / name
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text(f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n")
+    alternates.write_text(
+        f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n", newline="\n"
+    )
     nested.close()
     try:
         shown = await call(
@@ -1482,7 +1563,7 @@ async def test_restricted_server_accepts_empty_alternates(repo: git.Repo):
     root = root_of(repo)
     alternates = Path(repo.git_dir) / "objects" / "info" / "alternates"
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text("# no alternates\n\n")
+    alternates.write_text("# no alternates\n\n", newline="\n")
     result = await call(root, "git_status", {"repo_path": str(root)})
     assert result["isError"] is False
 
@@ -1520,9 +1601,10 @@ async def test_restricted_server_rejects_git_dir_symlink_pointing_outside(
             result = await call(
                 root, tool, {"repo_path": str(root / "nested"), **arguments}
             )
-            assert uses_outside(
-                result, (Path(other.git_dir) / entry).resolve(), root
-            ), (tool, result)
+            assert refuses_entry(result, nested_git.resolve() / entry), (
+                tool,
+                result,
+            )
         assert (Path(other.git_dir) / "index").read_bytes() == index_before
     finally:
         other.close()
@@ -1531,15 +1613,15 @@ async def test_restricted_server_rejects_git_dir_symlink_pointing_outside(
 async def test_restricted_server_follows_an_allowed_git_dir_symlink(
     tmp_path: Path, repo: git.Repo
 ):
-    # A link that stays inside the allowed repository is followed by git, so
-    # what it leads to is checked too: here `.git/objects` names an object
-    # store in the working tree holding a link outside.
+    # A link that stays inside the git directory is followed by git, so what
+    # it leads to is checked too: here `.git/objects` names an object store
+    # elsewhere in the git directory, holding a link outside.
     root = root_of(repo)
     other = make_repo(tmp_path / "other")
     nested = make_repo(root / "nested")
-    nested_git = Path(nested.git_dir)
+    nested_git = Path(nested.git_dir).resolve()
     nested.close()
-    store = root / "store"
+    store = nested_git / "store"
     shutil.copytree(nested_git / "objects", store, symlinks=True)
     rmtree(nested_git / "objects")
     (nested_git / "objects").symlink_to(store, target_is_directory=True)
@@ -1549,21 +1631,35 @@ async def test_restricted_server_follows_an_allowed_git_dir_symlink(
     (store / "loop").symlink_to(store, target_is_directory=True)
     try:
         result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-        assert uses_outside(result, escape.resolve(), root), result
+        assert refuses_entry(result, store / "elsewhere"), result
     finally:
         other.close()
 
 
 async def test_restricted_server_accepts_git_dir_symlinks_that_stay_inside(
-    tmp_path: Path, repo: git.Repo
+    repo: git.Repo,
 ):
-    # A link within the git directory, or to elsewhere in the allowed
-    # repository, leads nowhere new; nor does a hooks directory linked to a
-    # shared one outside, since no hook runs.
+    # A link within the git directory leads nowhere new.
     root = root_of(repo)
     git_dir = Path(repo.git_dir)
     (git_dir / "head-link").symlink_to(git_dir / "HEAD")
-    (git_dir / "readme-link").symlink_to(root / "test.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert result["isError"] is False
+
+
+async def test_restricted_server_rejects_git_dir_symlinks_into_the_working_tree(
+    tmp_path: Path, repo: git.Repo
+):
+    # A link into the working tree, or a hooks directory linked anywhere
+    # outside the git directory, is refused: git writes through either, and a
+    # checkout can replace what a working-tree path holds before it does.
+    root = root_of(repo)
+    git_dir = Path(repo.git_dir).resolve()
+    readme = git_dir / "readme-link"
+    readme.symlink_to(root / "test.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert refuses_entry(result, readme), result
+    readme.unlink()
     shared_hooks = tmp_path / "shared-hooks"
     shared_hooks.mkdir()
     hooks = git_dir / "hooks"
@@ -1571,7 +1667,7 @@ async def test_restricted_server_accepts_git_dir_symlinks_that_stay_inside(
         rmtree(hooks)
     hooks.symlink_to(shared_hooks, target_is_directory=True)
     result = await call(root, "git_status", {"repo_path": str(root)})
-    assert result["isError"] is False
+    assert refuses_entry(result, hooks), result
 
 
 async def test_restricted_server_rejects_nested_gitdir_naming_main_of_worktree(

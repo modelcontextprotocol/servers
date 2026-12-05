@@ -16,14 +16,16 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import git
 import pytest
-from conftest import connect, make_repo, wire
+from conftest import connect, make_repo, rmtree, wire
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 from test_eras import MODERN
 from test_eras import connect as connect_era
+from test_junction import junction, windows_only
 
 from mcp_server_git.server import _unsafe_index_entry
 
@@ -259,3 +261,172 @@ async def test_untracked_cache_naming_outside_is_ignored(tmp_path: Path):
 def test_unsafe_index_entry(entry: bytes, posix: bool, windows: bool):
     assert _unsafe_index_entry(entry, windows=False) is posix
     assert _unsafe_index_entry(entry, windows=True) is windows
+
+
+# An unmerged entry behind a symbolic link.
+#
+# The spelling of `link/secret.txt` is fine, but with `link` a symbolic link in
+# the working tree, git's combined diff (`git diff` on an entry with stages 2
+# and 3) reads the file through it, wherever it points. Git checks the path
+# when it writes the file and when it compares a stage-0 entry, which it shows
+# as deleted; the combined diff does not. So an unmerged entry whose leading
+# component is a link is refused, and a stage-0 one, which a repository that
+# replaced a directory with a link holds until it commits, is not.
+
+BEHIND = "that git would read through a symbolic link in the working tree"
+
+
+def unmerged(repo: git.Repo, path: str, stages: str = "123") -> None:
+    """Record `path` as unmerged in `repo`'s index, at each stage in `stages`."""
+
+    def git_in(*args: str, stdin: str) -> str:
+        # Bytes, not text: a text-mode pipe on Windows would write each "\n"
+        # as "\r\n", which git would take as part of the path.
+        return (
+            subprocess.run(
+                ["git", *args],
+                cwd=repo.working_dir,
+                input=stdin.encode(),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+
+    lines = ""
+    for stage in stages:
+        blob = git_in("hash-object", "-w", "--stdin", stdin=f"stage {stage}\n")
+        lines += f"100644 {blob} {stage}\t{path}\n"
+    git_in("update-index", "--index-info", stdin=lines)
+
+
+def linked_repo(tmp_path: Path) -> Path:
+    """A repository whose working tree holds `link`, a link to `outside`."""
+    outside_marker(tmp_path)
+    root = tmp_path / "repo"
+    make_repo(root).close()
+    (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    return root
+
+
+@pytest.mark.parametrize(("tool", "extra"), TOOLS)
+async def test_unmerged_entry_behind_a_symlink_is_refused(
+    tmp_path: Path, tool: str, extra: dict[str, Any]
+):
+    root = linked_repo(tmp_path)
+    with git.Repo(root) as repo:
+        unmerged(repo, "link/secret.txt")
+        # Unchecked, git reads the outside file: the precondition.
+        assert MARKER in repo.git.diff()
+    result = await call(root, tool, {"repo_path": str(root), **extra})
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert f"has an index entry 'link/secret.txt' {BEHIND}" in text
+    assert MARKER not in text
+
+
+async def test_unmerged_entry_behind_a_nested_symlink_is_refused(tmp_path: Path):
+    root = linked_repo(tmp_path)
+    (root / "dir").mkdir()
+    (root / "dir" / "deeper").symlink_to(tmp_path / "outside", target_is_directory=True)
+    with git.Repo(root) as repo:
+        # Two entries under the same ordinary directory, the plain one listed
+        # first (the index is sorted): `dir` is looked up once for both.
+        unmerged(repo, "dir/a-plain.txt")
+        unmerged(repo, "dir/deeper/secret.txt")
+    looked_up: list[bytes] = []
+    lstat = os.lstat
+
+    def recording_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        looked_up.append(os.fsencode(path))
+        return lstat(path, *args, **kwargs)
+
+    with mock.patch("mcp_server_git.server.os.lstat", recording_lstat):
+        result = await call(root, "git_diff_unstaged", {"repo_path": str(root)})
+    # By name: git may spell the working tree differently from `root`.
+    assert [os.path.basename(p) for p in looked_up].count(b"dir") == 1
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert f"'dir/deeper/secret.txt' {BEHIND}" in text
+    assert MARKER not in text
+
+
+@pytest.mark.parametrize("prompt", ["git_commit_message", "git_summarize_changes"])
+async def test_prompts_refuse_an_unmerged_entry_behind_a_symlink(
+    tmp_path: Path, prompt: str
+):
+    root = linked_repo(tmp_path)
+    with git.Repo(root) as repo:
+        unmerged(repo, "link/secret.txt")
+    async with connect_era(MODERN, root) as client:
+        with pytest.raises(MCPError) as excinfo:
+            await client.get_prompt(prompt, {"repo_path": str(root)})
+    assert excinfo.value.error.code == INVALID_PARAMS
+    assert BEHIND in excinfo.value.error.message
+    assert MARKER not in excinfo.value.error.message
+
+
+async def test_directory_replaced_by_a_symlink_is_accepted(tmp_path: Path):
+    # The ordinary state the rule leaves alone: `link/secret.txt` committed,
+    # then the directory replaced by a link and not yet committed. Git shows
+    # the stage-0 entry as deleted and reads nothing through the link.
+    outside_marker(tmp_path)
+    root = tmp_path / "repo"
+    with make_repo(root) as repo:
+        (root / "link").mkdir()
+        (root / "link" / "secret.txt").write_text("tracked\n")
+        repo.git.add("link")
+        repo.git.commit("-m", "link")
+        rmtree(root / "link")
+        (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    result = await call(root, "git_diff_unstaged", {"repo_path": str(root)})
+    assert result["isError"] is False
+    text = result["content"][0]["text"]
+    assert "deleted file mode" in text
+    assert MARKER not in text
+
+
+async def test_conflicts_git_makes_are_accepted(tmp_path: Path):
+    # One side replaces a directory with a link, the other edits a file in
+    # it: git keeps the directory and moves the link aside (`link~HEAD`), so
+    # its unmerged entries are not behind a link. An entry under a regular
+    # file or a missing directory reads nothing either.
+    outside_marker(tmp_path)
+    root = tmp_path / "repo"
+    with make_repo(root) as repo:
+        (root / "link").mkdir()
+        (root / "link" / "secret.txt").write_text("base\n")
+        repo.git.add("link")
+        repo.git.commit("-m", "base")
+        repo.git.checkout("-b", "theirs")
+        (root / "link" / "secret.txt").write_text("theirs\n")
+        repo.git.commit("-am", "theirs")
+        repo.git.checkout("main")
+        repo.git.rm("-r", "-q", "link")
+        (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+        repo.git.add("link")
+        repo.git.commit("-m", "link")
+        with pytest.raises(git.GitCommandError):
+            repo.git.merge("theirs")
+        assert "link/secret.txt" in repo.git.ls_files("-u")
+        assert (root / "link").is_dir() and not (root / "link").is_symlink()
+        unmerged(repo, "test.txt/under-a-file.txt")
+        unmerged(repo, "missing/file.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert result["isError"] is False
+    assert MARKER not in result["content"][0]["text"]
+
+
+@windows_only
+async def test_unmerged_entry_behind_a_junction_is_refused(tmp_path: Path):
+    # A directory junction is not a symbolic link to Python, but `lstat`
+    # reports it by its reparse tag, and the path is read through it alike.
+    outside_marker(tmp_path)
+    root = tmp_path / "repo"
+    with make_repo(root) as repo:
+        junction(root / "link", tmp_path / "outside")
+        unmerged(repo, "link/secret.txt")
+    result = await call(root, "git_status", {"repo_path": str(root)})
+    assert result["isError"] is True
+    assert f"'link/secret.txt' {BEHIND}" in result["content"][0]["text"]
