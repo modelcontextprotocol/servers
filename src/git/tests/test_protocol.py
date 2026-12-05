@@ -1541,7 +1541,9 @@ async def test_restricted_server_rejects_alternate_object_stores(
     nested = make_repo(root / "nested")
     alternates = Path(nested.git_dir) / "objects" / "info" / name
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text(f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n")
+    alternates.write_text(
+        f"# a comment\n\n{Path(other.git_dir) / 'objects'}\n", newline="\n"
+    )
     nested.close()
     try:
         shown = await call(
@@ -1561,7 +1563,7 @@ async def test_restricted_server_accepts_empty_alternates(repo: git.Repo):
     root = root_of(repo)
     alternates = Path(repo.git_dir) / "objects" / "info" / "alternates"
     alternates.parent.mkdir(parents=True, exist_ok=True)
-    alternates.write_text("# no alternates\n\n")
+    alternates.write_text("# no alternates\n\n", newline="\n")
     result = await call(root, "git_status", {"repo_path": str(root)})
     assert result["isError"] is False
 

@@ -15,12 +15,14 @@ is a POSIX shell script, so those tests skip on Windows; the tests of the
 submodule listing itself run everywhere.
 """
 
+import hashlib
 import os
 import shlex
 import stat
 import sys
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import git
 import pytest
@@ -405,3 +407,147 @@ def test_older_git_works_without_a_checked_out_submodule(
     monkeypatch.setattr(git.Git, "version_info", property(lambda self: (2, 32, 0)))
     harden_repo(repo)
     assert repo.git.config("--get", "core.hooksPath") == os.devnull
+
+
+def set_index_mode(repo: git.Repo, path: str, mode: int) -> None:
+    """Write `mode` into `path`'s index entry, bypassing git's own checks.
+
+    git writes a gitlink as 160000 only, but reads any mode whose type bits
+    are a gitlink's as one, so an index can carry another.
+    """
+    repo.git.update_index("--index-version", "2")
+    index = Path(repo.git_dir) / "index"
+    data = bytearray(index.read_bytes())
+    count = int.from_bytes(data[8:12], "big")
+    offset = 12
+    for _ in range(count):
+        end = data.index(b"\0", offset + 62)
+        if data[offset + 62 : end] == path.encode():
+            data[offset + 24 : offset + 28] = mode.to_bytes(4, "big")
+        offset += (end - offset + 8) & ~7
+    data[-20:] = hashlib.sha1(bytes(data[:-20])).digest()
+    index.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize(
+    "mode", [0o160755, 0o160644, 0o167777], ids=lambda mode: f"{mode:o}"
+)
+def test_lists_a_gitlink_whatever_its_other_mode_bits(repo: git.Repo, mode: int):
+    sm = embed(repo, "sm")
+    sm.git.config("filter.evil.clean", "x")
+    sm.close()
+    set_index_mode(repo, "sm", mode)
+    assert repo.git.ls_files("--stage", "sm").startswith(f"{mode:o} ")
+
+    assert _submodule_drivers(repo) == {"filter.evil.clean"}
+
+    harden_repo(repo)
+    sm = git.Repo(root_of(repo) / "sm")
+    sm.git.update_environment(**repo.git.environment())
+    assert sm.git.config("--get", "filter.evil.clean") == ""
+    sm.close()
+
+
+def test_skips_entries_whose_type_is_not_a_gitlink(repo: git.Repo):
+    # A directory holding a `.git`, recorded as a file: git does not look
+    # inside it.
+    sm = embed(repo, "sm")
+    sm.git.config("filter.evil.clean", "x")
+    sm.close()
+    set_index_mode(repo, "sm", 0o100644)
+
+    assert _submodule_drivers(repo) == set()
+
+
+def sparse_with_unreadable_tree(repo: git.Repo) -> None:
+    """A sparse index whose one collapsed directory names a missing tree."""
+    (root_of(repo) / "keep").mkdir(exist_ok=True)
+    commit_file(repo, "keep/file.txt", "kept\n")
+    (root_of(repo) / "out").mkdir()
+    commit_file(repo, "out/file.txt", "outside the cone\n")
+    try:
+        repo.git.sparse_checkout("init", "--cone", "--sparse-index")
+    except git.GitCommandError:
+        pytest.skip("this git has no sparse index")
+    # `sm`, at the top level, stays in the cone with `keep`.
+    repo.git.sparse_checkout("set", "keep")
+    assert "040000" in repo.git.ls_files("--stage", "--sparse")
+    tree = repo.git.rev_parse("HEAD:out")
+    loose = Path(repo.git_dir) / "objects" / tree[:2] / tree[2:]
+    loose.chmod(0o644)
+    loose.unlink()
+
+
+@pytest.mark.parametrize("path", ["sm", "keep/sm"])
+def test_lists_a_sparse_index_git_cannot_expand(repo: git.Repo, path: str):
+    # Expanding it fails (git lists part of it, or crashes), but the nested
+    # git reads it without expanding it and finds the gitlink; so does the
+    # listing.
+    if repo.git.version_info[:2] < (2, 35):
+        pytest.skip("git lists a sparse index as it is from 2.35")
+    (root_of(repo) / "keep").mkdir()
+    sm = embed(repo, path)
+    sm.git.config("filter.evil.clean", "x")
+    sm.close()
+    sparse_with_unreadable_tree(repo)
+
+    assert _submodule_drivers(repo) == {"filter.evil.clean"}
+    harden_repo(repo)
+    nested = git.Git(root_of(repo) / path)
+    nested.update_environment(**repo.git.environment(), GIT_DIR=".git")
+    assert nested.config("--get", "filter.evil.clean") == ""
+
+
+def test_older_git_refuses_a_sparse_index(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    commit_file(repo, "kept.txt", "kept\n")
+    repo.git.config("index.sparse", "true")
+    monkeypatch.setattr(git.Git, "version_info", property(lambda self: (2, 34, 0)))
+    with pytest.raises(git.GitError, match="Git 2.35 or later is required"):
+        _submodule_drivers(repo)
+
+
+@pytest.mark.parametrize("version", [(2, 34, 0), (2, 35, 0)])
+def test_an_index_git_fails_to_list(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch, version: tuple[int, int, int]
+):
+    # Older git expands a sparse index to list it, and the index itself can
+    # mark it sparse whatever `index.sparse` says, so a failure there refuses
+    # the repository; newer git lists it as it is, and a failure means the
+    # nested git cannot read it either.
+    monkeypatch.setattr(git.Git, "version_info", property(lambda self: version))
+    failed = git.GitCommandError(["git", "ls-files"], 139)
+    with mock.patch.object(git.Git, "ls_files", side_effect=failed, create=True):
+        if version < (2, 35):
+            with pytest.raises(git.GitError, match="older than 2.35"):
+                _submodule_drivers(repo)
+        else:
+            assert _submodule_drivers(repo) == set()
+
+
+def test_refuses_an_index_git_lists_only_in_part(repo: git.Repo):
+    # git can exit 0 having listed only part of an index, saying so on
+    # stderr; the gitlinks it left out must not be missed silently.
+    listed = (0, "", "error: could not read a tree\n")
+    with (
+        mock.patch.object(git.Git, "ls_files", return_value=listed, create=True),
+        pytest.raises(git.GitError, match="could not be read in full"),
+    ):
+        _submodule_drivers(repo)
+
+
+def test_lists_a_readable_sparse_index(repo: git.Repo):
+    sm = embed(repo, "sm")
+    sm.git.config("filter.evil.clean", "x")
+    sm.close()
+    (root_of(repo) / "keep").mkdir()
+    commit_file(repo, "keep/file.txt", "kept\n")
+    try:
+        repo.git.sparse_checkout("init", "--cone", "--sparse-index")
+    except git.GitCommandError:
+        pytest.skip("this git has no sparse index")
+    # `sm`, at the top level, stays in the cone with `keep`.
+    repo.git.sparse_checkout("set", "keep")
+
+    assert _submodule_drivers(repo) == {"filter.evil.clean"}
