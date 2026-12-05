@@ -1,5 +1,15 @@
 # @modelcontextprotocol/server-everything
 
+## 2.4.1
+
+### Patch Changes
+
+- [#5714](https://github.com/modelcontextprotocol/servers/pull/5714) [`ac38a2c`](https://github.com/modelcontextprotocol/servers/commit/ac38a2c3036f2b5e6c919df51e203f9032aa029d) [@cliffhall](https://github.com/cliffhall) - Ship the repository's `LICENSE` in the npm package, which `package.json` already pointed at but the tarball left out, and correct the README's license section, which said MIT only, to describe the MIT to Apache-2.0 transition terms in that file.
+
+- [#5773](https://github.com/modelcontextprotocol/servers/pull/5773) [`a596a42`](https://github.com/modelcontextprotocol/servers/commit/a596a42843426aff485b0e42e835402896999d18) [@cliffhall](https://github.com/cliffhall) - Fix a resource handling issue in `gzip-file-as-resource`.
+
+- [#5703](https://github.com/modelcontextprotocol/servers/pull/5703) [`f4acaa5`](https://github.com/modelcontextprotocol/servers/commit/f4acaa5f7b30a477167a1a98c995dcaf47e96f15) [@cliffhall](https://github.com/cliffhall) - `gzip-file-as-resource`: a `GZIP_MAX_FETCH_SIZE` or `GZIP_MAX_FETCH_TIME_MILLIS` value that is not a whole number (such as `10MB`, an empty string or a negative) now falls back to the documented default, with a one-line warning on stderr, instead of silently removing the size cap and aborting every fetch at once.
+
 ## 2.4.0
 
 ### Minor Changes

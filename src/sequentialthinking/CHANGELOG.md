@@ -1,5 +1,13 @@
 # @modelcontextprotocol/server-sequential-thinking
 
+## 2.2.1
+
+### Patch Changes
+
+- [#5714](https://github.com/modelcontextprotocol/servers/pull/5714) [`ac38a2c`](https://github.com/modelcontextprotocol/servers/commit/ac38a2c3036f2b5e6c919df51e203f9032aa029d) [@cliffhall](https://github.com/cliffhall) - Ship the repository's `LICENSE` in the npm package, which `package.json` already pointed at but the tarball left out, and correct the README's license section, which said MIT only, to describe the MIT to Apache-2.0 transition terms in that file.
+
+- [#5725](https://github.com/modelcontextprotocol/servers/pull/5725) [`b626625`](https://github.com/modelcontextprotocol/servers/commit/b6266258b2791078b2cd630b4c31178537f35299) [@cliffhall](https://github.com/cliffhall) - Exit on `SIGINT` and `SIGTERM` over stdio as well as Streamable HTTP, so `docker stop` ends the container at once instead of killing it at the timeout ([#5611](https://github.com/modelcontextprotocol/servers/issues/5611)).
+
 ## 2.2.0
 
 ### Minor Changes
