@@ -56,10 +56,20 @@ describe("KnowledgeGraphManager persistence durability", () => {
       },
     ]);
 
+    // A read-only open of the live file (the load before each save) is not
+    // destructive: it cannot truncate. Only a write to it, or an open with a
+    // writing flag, would. So the live path may be opened "r", never anything
+    // that could replace its bytes in place.
+    const isWritingOpen = (flags: unknown): boolean =>
+      flags !== undefined && flags !== "r";
     const destructiveTargets = [
-      ...writeFileSpy.mock.calls.map((call) => call[0]),
-      ...openSpy.mock.calls.map((call) => call[0]),
-    ].filter((target) => target === testFilePath);
+      ...writeFileSpy.mock.calls
+        .filter((call) => call[0] === testFilePath)
+        .map((call) => call[0]),
+      ...openSpy.mock.calls
+        .filter((call) => call[0] === testFilePath && isWritingOpen(call[1]))
+        .map((call) => call[0]),
+    ];
 
     expect(destructiveTargets).toEqual([]);
   });
