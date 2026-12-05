@@ -2574,16 +2574,33 @@ async def serve(repository: Path | None, transport: str = "stdio") -> None:
         try:
             # Walk up to the enclosing working tree, like `git rev-parse
             # --show-toplevel`, so `--repository .` works from a subdirectory.
-            root = Path(
-                git.Repo(
-                    repository, search_parent_directories=True, expand_vars=False
-                ).working_dir
-            )
+            with git.Repo(
+                repository, search_parent_directories=True, expand_vars=False
+            ) as found:
+                root = Path(found.working_dir)
+                git_dir = Path(found.git_dir).resolve()
+                bare = found.working_tree_dir is None
         except git.NoSuchPathError:
             logger.error(f"{repository} does not exist")
             raise SystemExit(1)
         except git.InvalidGitRepositoryError:
             logger.error(f"{repository} is not a valid Git repository")
+            return
+        # The root must be the path given or one of its ancestors. A path
+        # inside a git directory (a repository's `.git`, or a directory laid
+        # out as one, which a repository can track) makes that directory the
+        # repository, and its `core.worktree` the root: any directory, `/`
+        # included. A bare repository has no working tree, so its git
+        # directory is its root.
+        given = repository.resolve()
+        if not bare and given.is_relative_to(git_dir):
+            logger.error(
+                f"{repository} is inside the Git directory {git_dir}, "
+                "not a working tree"
+            )
+            return
+        if not given.is_relative_to(root.resolve()):
+            logger.error(f"{repository} is outside the working tree {root}")
             return
         if root != repository:
             logger.info(f"Resolved --repository {repository} to repository root {root}")
