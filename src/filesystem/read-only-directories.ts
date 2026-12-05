@@ -57,6 +57,7 @@ import fsSync, { type BigIntStats } from "fs";
 import fs from "fs/promises";
 import path from "path";
 import {
+  assertRepresentableDirectoryPath,
   expandHome,
   normalizePathFormat,
   realpathWithRetry,
@@ -268,8 +269,20 @@ async function resolveReadOnlyDirectory(
   held: number[],
 ): Promise<ResolvedDirectory> {
   const absolute = path.resolve(expandHome(dir));
+  assertRepresentableDirectoryPath(absolute, dir);
+  const notExisting = (error: unknown): Error =>
+    new Error(
+      `--read-only-dir ${dir} is not an existing directory (${error instanceof Error ? error.message : String(error)}); a read-only directory must exist when the server starts`,
+      { cause: error },
+    );
+  let resolved: string;
   try {
-    const resolved = await realpathWithRetry(absolute);
+    resolved = await realpathWithRetry(absolute);
+  } catch (error) {
+    throw notExisting(error);
+  }
+  assertRepresentableDirectoryPath(resolved, dir);
+  try {
     const stats = await holdDirectory(resolved, held);
     if (!stats.isDirectory()) {
       throw new Error("not a directory");
@@ -289,10 +302,7 @@ async function resolveReadOnlyDirectory(
       containers,
     };
   } catch (error) {
-    throw new Error(
-      `--read-only-dir ${dir} is not an existing directory (${error instanceof Error ? error.message : String(error)}); a read-only directory must exist when the server starts`,
-      { cause: error },
-    );
+    throw notExisting(error);
   }
 }
 

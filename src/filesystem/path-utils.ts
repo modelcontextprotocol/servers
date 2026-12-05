@@ -170,3 +170,76 @@ export async function realpathWithRetry(
     return await fs.realpath(p);
   }
 }
+
+/** U+FFFD, what Node decodes an invalid UTF-8 sequence to. */
+const REPLACEMENT_CHARACTER = String.fromCharCode(0xfffd);
+
+/**
+ * True when `p` is exactly the name it came from. Node decodes the command
+ * line, the environment (HOME, so `~`), the working directory and every name
+ * realpath returns as UTF-8, and replaces each byte sequence that is not
+ * valid UTF-8 with U+FFFD. A string holding U+FFFD may therefore stand for
+ * different bytes on disk, and the name it spells instead can be a different
+ * entry altogether. A string holding an unpaired surrogate (possible on
+ * Windows, whose command line is UTF-16) cannot be encoded back for the
+ * filesystem either; it does not survive the round trip through UTF-8. A
+ * directory whose real name contains U+FFFD is refused as well: the server
+ * cannot tell it apart from a lossily decoded one.
+ */
+export function isRepresentablePath(p: string): boolean {
+  return (
+    !p.includes(REPLACEMENT_CHARACTER) &&
+    Buffer.from(p, "utf8").toString("utf8") === p
+  );
+}
+
+/** Why an unrepresentable directory is refused, and what to do about it. */
+const UNREPRESENTABLE_REMEDY =
+  "it is not valid UTF-8 text, so the server cannot name that directory exactly. Rename the directory, and any directory above it, so that its whole path is valid UTF-8.";
+
+/**
+ * Throws, naming the argument's 1-based position on the command line, when a
+ * directory argument is not representable (see isRepresentablePath).
+ * Startup stops rather than skipping it, so the operator sees the problem.
+ */
+export function assertRepresentableDirectoryArgument(
+  arg: string,
+  position: number,
+): void {
+  if (!isRepresentablePath(arg)) {
+    throw new Error(
+      `Command-line argument ${position} (${JSON.stringify(arg)}) cannot be used as a directory: ${UNREPRESENTABLE_REMEDY}`,
+    );
+  }
+}
+
+/**
+ * Throws when `p`, a path derived from the directory argument `arg` (made
+ * absolute against the working directory or HOME, or resolved by realpath),
+ * is not representable (see isRepresentablePath). Checking the argument
+ * alone is not enough: each of those steps splices in a string Node decoded
+ * the same lossy way.
+ */
+export function assertRepresentableDirectoryPath(p: string, arg: string): void {
+  if (!isRepresentablePath(p)) {
+    throw new Error(
+      `Directory ${JSON.stringify(arg)} resolves to ${JSON.stringify(p)}, which cannot be used as a directory: ${UNREPRESENTABLE_REMEDY}`,
+    );
+  }
+}
+
+/**
+ * Throws when `p`, a path a client asked for or the real path it resolved to,
+ * is not representable (see isRepresentablePath). The names realpath returns
+ * are decoded as lossily as the command line, so a symlink to an entry whose
+ * name is not valid UTF-8 would otherwise resolve to a different entry; and a
+ * requested name holding U+FFFD cannot be told apart from such a decoding.
+ * The message starts "Access denied", as validatePath's other refusals do.
+ */
+export function assertRepresentableRequestPath(p: string): void {
+  if (!isRepresentablePath(p)) {
+    throw new Error(
+      `Access denied - path ${JSON.stringify(p)} cannot be used: it is not valid UTF-8 text, so the server cannot name that file exactly. Rename it, and any directory above it, so that its whole path is valid UTF-8.`,
+    );
+  }
+}

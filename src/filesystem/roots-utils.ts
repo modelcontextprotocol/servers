@@ -1,6 +1,7 @@
 import { promises as fs, type Stats } from "fs";
 import path from "path";
 import {
+  isRepresentablePath,
   normalizePathFormat,
   realpathWithRetry,
   expandHome,
@@ -92,6 +93,21 @@ export async function getValidRootDirectories(
     }
 
     const { advertised, resolved: resolvedPath } = rootPaths;
+    // realpath decodes a name that is not valid UTF-8 lossily, so the
+    // resolved path could name a different entry from the root's own.
+    if (
+      !isRepresentablePath(advertised) ||
+      !isRepresentablePath(resolvedPath)
+    ) {
+      console.error(
+        formatDirectoryError(
+          requestedRoot.uri,
+          undefined,
+          "root whose path is not valid UTF-8 text",
+        ),
+      );
+      continue;
+    }
     try {
       const stats: Stats = await fs.stat(resolvedPath);
       if (stats.isDirectory()) {
