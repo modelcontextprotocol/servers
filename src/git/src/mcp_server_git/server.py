@@ -742,6 +742,28 @@ def git_create_branch(
     return f"Created branch '{branch_name}' from {base_label}"
 
 
+def _recheck_includes(
+    repo: git.Repo, command: str, allowed_repository: Path | None
+) -> None:
+    """`refuse_outside_includes` again, after git `command` wrote the tree.
+
+    A write can change an included file inside the repository so that it
+    includes one outside, and `harden_repo` reads the configuration with its
+    includes, so this runs first. A refusal stops the call as
+    `_rewrite_tree`'s re-check does.
+    """
+    try:
+        refuse_outside_includes(repo, Path(repo.working_dir), allowed_repository)
+    except (ValueError, git.GitCommandError) as e:
+        raise git.GitError(
+            f"Stopped: after git {command} changed the working tree, the "
+            "repository no longer passes the --repository check. The "
+            f"working tree was left as git {command} wrote it (a merge may "
+            "still be in progress), and no further git command was run: "
+            f"{e}"
+        ) from e
+
+
 def _rewrite_tree(
     repo: git.Repo,
     command: str,
@@ -785,6 +807,7 @@ def _rewrite_tree(
         runner = repo.git(c=config) if config is not None else repo.git
         return getattr(runner, command)(*args)
     finally:
+        _recheck_includes(repo, command, allowed_repository)
         try:
             harden_repo(repo)
         except git.GitCommandError as e:
@@ -1617,6 +1640,8 @@ def validate_opened_repo(
         _check_index_entries(repo, repo_path, Path(working_trees[0]))
         _check_submodule_git_dirs(repo, repo_path, allowed, outside)
 
+    _check_outside_path_settings(repo, repo_path, allowed, git_dirs + common_dirs)
+
 
 def _in_working_tree_path(directory: Path, allowed: Path) -> bool:
     """Whether `directory`, resolved, is inside `allowed` but under no `.git`."""
@@ -1720,6 +1745,279 @@ def _check_submodule_git_dirs(
                     "working tree is not its own directory: not allowed with "
                     "--repository"
                 )
+            pending.append((submodule, sub_git))
+
+
+# Settings naming a file git reads as it works, keyed by the lowercase name
+# `git config` lists them under.
+_PATH_SETTINGS = {
+    "core.attributesfile": "core.attributesFile",
+    "core.excludesfile": "core.excludesFile",
+    "diff.orderfile": "diff.orderFile",
+}
+
+
+def _expand_config_path(value: str, windows: bool = os.name == "nt") -> str | None:
+    """`value` expanded the way git expands a configuration path, or None.
+
+    Git drops a leading `:(optional)`, replaces a leading `~` or `~/` with
+    `HOME` and `~user/` with that user's home directory, and a leading
+    `%(prefix)/` with its own installation prefix. None stands for a value
+    whose expansion is not known here (no `HOME`, an unknown user, git's
+    prefix), which the caller refuses. Git for Windows looks up no named
+    user, so `~user` is refused there.
+    """
+    value = value.removeprefix(":(optional)")
+    if value.startswith("%(prefix)/"):
+        return None
+    if not value.startswith("~"):
+        return value
+    user, separator, rest = value[1:].partition("/")
+    if not user:
+        home = os.environ.get("HOME")
+        return None if home is None else home + separator + rest
+    if windows:
+        return None
+    expanded = os.path.expanduser(value)
+    return None if expanded.startswith("~") else expanded
+
+
+# Git 2.32 stopped following an in-tree `.gitattributes` that is a symbolic
+# link (git/git 2ef579e2).
+_MIN_REPOSITORY_GIT = (2, 32)
+
+
+def _outside_path_setting(
+    runner: git.Git, bases: list[Path], inside: list[Path]
+) -> str | None:
+    """The first of `_PATH_SETTINGS` `runner`'s repository sets outside `inside`.
+
+    Only the repository's own scopes are read: the same settings in the
+    user's global or system configuration are the user's own. A relative
+    value is resolved from each of `bases` (the working tree and the git
+    directory, where git may run) and must stay inside from every one.
+    """
+    try:
+        listed = runner.config(
+            "--show-scope",
+            "-z",
+            "--get-regexp",
+            r"^(core\.attributesfile|core\.excludesfile|diff\.orderfile)$",
+        )
+    except git.GitCommandError as e:
+        if e.status != 1:  # 1 is "nothing matched"
+            raise
+        return None
+    fields = listed.split("\0")
+    # -z prints `<scope>\0<key>\n<value>\0` for each entry.
+    for scope, entry in zip(fields[0::2], fields[1::2]):
+        key, _, value = entry.partition("\n")
+        if scope in _TRUSTED_SCOPES:
+            continue
+        expanded = _expand_config_path(value)
+        if expanded is None or not all(
+            any((base / expanded).resolve().is_relative_to(p) for p in inside)
+            for base in bases
+        ):
+            return _PATH_SETTINGS[key]
+    return None
+
+
+def _outside_include(files: list[Path], inside: list[Path]) -> bool:
+    """Whether an include in `files` names a target outside `inside`.
+
+    Each `include.path` and `includeIf.<condition>.path` counts, whatever its
+    condition and whether or not its target exists, so a refusal says nothing
+    about the file. A value is expanded as git expands a path
+    (`_expand_config_path`; one whose expansion is not known counts as
+    outside) and taken relative to the directory of the file that holds it,
+    with symbolic links resolved. A target inside is read in turn, for the
+    includes it holds.
+
+    Each file is read with `--no-includes` by a git started in an empty
+    directory that is no repository, so git reads that file and nothing the
+    repository's own configuration names: an outside file it includes is
+    never opened.
+    """
+    with tempfile.TemporaryDirectory(prefix="mcp-git-config-") as empty:
+        reader = git.Git(empty)
+        reader.update_environment(GIT_CEILING_DIRECTORIES=str(Path(empty).parent))
+        pending = list(files)
+        seen: set[Path] = set()
+        while pending:
+            file = pending.pop()
+            resolved = file.resolve()
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
+            try:
+                listed = reader.config(
+                    "--file",
+                    str(file),
+                    "--no-includes",
+                    "-z",
+                    "--get-regexp",
+                    r"^include(if\..*)?\.path$",
+                )
+            except git.GitCommandError as e:
+                if e.status != 1:  # 1 is "nothing matched"
+                    raise
+                continue
+            # -z prints `<key>\n<value>\0` for each entry.
+            for entry in filter(None, listed.split("\0")):
+                value = entry.partition("\n")[2]
+                expanded = _expand_config_path(value)
+                if expanded is None:
+                    return True
+                target = file.parent / expanded
+                if not any(target.resolve().is_relative_to(p) for p in inside):
+                    return True
+                pending.append(target)
+    return False
+
+
+def refuse_outside_includes(
+    repo: git.Repo, repo_path: Path, allowed_repository: Path | None
+) -> None:
+    """Refuse a repository whose own configuration includes a file outside it.
+
+    Under `--repository`, the repository's `.git/config` and a worktree's
+    `config.worktree` may include files only inside the allowed repository
+    or its git directories (`_outside_include`); includes belong in the
+    user's global configuration. Run before any git command reads the
+    configuration, so none reads an outside file first. The directories are
+    GitPython's, read from the repository's files without running git;
+    `validate_opened_repo` checks them afterwards.
+    """
+    if allowed_repository is None:
+        return
+    git_dir, common_dir = Path(repo.git_dir), Path(repo.common_dir)
+    inside = [allowed_repository.resolve(), git_dir.resolve(), common_dir.resolve()]
+    if _outside_include([common_dir / "config", git_dir / "config.worktree"], inside):
+        raise ValueError(
+            f"Repository path '{repo_path}' includes configuration from a file "
+            f"outside the allowed repository '{allowed_repository}'"
+        )
+
+
+def _submodule_git_dirs(submodule: Path) -> tuple[Path, Path] | None:
+    """The git and common directories of the submodule checked out at `submodule`.
+
+    Read from its `.git` (a directory, or a file naming one with `gitdir:`)
+    and that directory's `commondir`, without running git, so nothing in the
+    submodule's configuration is read yet. None when `.git` names no
+    directory, which git cannot open either.
+    """
+    dot_git = submodule / ".git"
+    if dot_git.is_dir():
+        git_dir = dot_git
+    else:
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if not text.startswith("gitdir: "):
+            return None
+        git_dir = submodule / text[len("gitdir: ") :].strip()
+        if not git_dir.is_dir():
+            return None
+    common_file = git_dir / "commondir"
+    if common_file.is_file():
+        text = common_file.read_text(encoding="utf-8", errors="replace").strip()
+        return git_dir, git_dir / text
+    return git_dir, git_dir
+
+
+def _check_outside_path_settings(
+    repo: git.Repo, repo_path: Path, allowed: Path, git_dirs: list[Path]
+) -> None:
+    """Refuse a repository whose own configuration points git at files outside it.
+
+    `_PATH_SETTINGS` make git read a file, so the repository's own
+    configuration (its `.git/config`, a worktree's `config.worktree`, or a
+    file either includes) may name one only inside the allowed repository
+    or the repository's git directories, like every other path git uses for
+    it (`_outside_path_setting`).
+
+    Git also runs inside each checked-out submodule, under the submodule's
+    own configuration (see `_submodule_drivers`), so each one, and each one
+    inside it, is held to the same rule. A submodule is found the way
+    `_submodule_drivers` finds it, at each gitlink in the index whose
+    directory has a `.git`, and opened as the nested git opens it
+    (`GIT_DIR=.git`). One whose configuration or index git cannot read is
+    refused: the nested git would stop there with an error naming what it
+    could not read.
+
+    Git older than 2.32 follows an in-tree `.gitattributes` that is a
+    symbolic link, tracked or not, wherever it leads, so it is refused
+    (`_MIN_REPOSITORY_GIT`); later git ignores such a link.
+    """
+    if repo.git.version_info[:2] < _MIN_REPOSITORY_GIT:
+        raise git.GitError(
+            "Git 2.32 or later is required with --repository: older git reads "
+            "a .gitattributes that is a symbolic link from wherever it leads"
+        )
+    inside = [allowed, *(p.resolve() for p in git_dirs)]
+
+    def refuse(where: str, what: str) -> ValueError:
+        return ValueError(f"Repository path '{repo_path}'{where} {what}")
+
+    outside = f"to a file outside the allowed repository '{allowed}'"
+
+    key = _outside_path_setting(
+        repo.git, [Path(repo.working_dir), Path(repo.git_dir)], inside
+    )
+    if key is not None:
+        raise refuse("", f"sets {key} {outside}")
+    if repo.working_tree_dir is None:
+        return
+    top = Path(repo.working_tree_dir)
+    pending = [(top, repo.git)]
+    seen: set[Path] = set()
+    while pending:
+        directory, runner = pending.pop()
+        where = (
+            ""
+            if directory == top
+            else f" has a submodule at {directory.relative_to(top).as_posix()!r} that"
+        )
+        try:
+            # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
+            listing = runner.ls_files("-z", "--stage")
+        except git.GitCommandError as e:
+            if directory == top:
+                raise
+            raise refuse(where, "has an index git cannot read") from e
+        for entry in listing.split("\0"):
+            info, _, path = entry.partition("\t")
+            if not info.startswith("160000 "):
+                continue
+            submodule = directory / path
+            dirs = _submodule_git_dirs(submodule)
+            if dirs is None:
+                continue  # not checked out, or not a repository git can open
+            resolved = submodule.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            sub_where = (
+                f" has a submodule at {submodule.relative_to(top).as_posix()!r} that"
+            )
+            sub_files = [dirs[1] / "config", dirs[0] / "config.worktree"]
+            try:
+                outside_include = _outside_include(sub_files, inside)
+            except git.GitCommandError as e:
+                raise refuse(sub_where, "has a configuration git cannot read") from e
+            if outside_include:
+                raise refuse(sub_where, f"includes configuration from a file {outside}")
+            sub_git = git.Git(submodule)
+            sub_git.update_environment(**repo.git.environment(), GIT_DIR=".git")
+            try:
+                key = _outside_path_setting(sub_git, [submodule, dirs[0]], inside)
+            except git.GitCommandError as e:
+                raise refuse(sub_where, "has a configuration git cannot read") from e
+            if key is not None:
+                raise refuse(sub_where, f"sets {key} {outside}")
             pending.append((submodule, sub_git))
 
 
@@ -2669,6 +2967,7 @@ def create_server(repository: Path | None) -> MCPServer:
         # absolute first, which leaves nothing for it to expand.
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
         try:
+            refuse_outside_includes(repo, path, repository)
             # First, so that no git command run for the repository, the
             # confinement checks' included, runs a program it names.
             harden_repo(repo)

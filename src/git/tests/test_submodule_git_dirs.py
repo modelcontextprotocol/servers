@@ -389,14 +389,16 @@ def test_a_submodule_git_cannot_open_is_skipped(repo: git.Repo):
     validate_opened_repo(repo, root_of(repo), root_of(repo))
 
 
-def test_a_submodule_index_git_cannot_read_is_not_descended(repo: git.Repo):
-    # Its git directory is still checked; the submodules its index would
-    # name are not looked for, since the nested git cannot read it either.
+def test_a_submodule_index_git_cannot_read_is_refused(repo: git.Repo):
+    # Its git directory is still checked; an index git cannot read is then
+    # refused, since the settings the submodule's own checks need cannot be
+    # read through it.
     embed(repo, "sm").close()
     (root_of(repo) / "sm" / ".git" / "index").write_bytes(b"not an index")
     git_server._ROOT_GIT_DIRS.pop(root_of(repo), None)
 
-    validate_opened_repo(repo, root_of(repo), root_of(repo))
+    with pytest.raises(ValueError, match="has an index git cannot read"):
+        validate_opened_repo(repo, root_of(repo), root_of(repo))
 
 
 @needs_symlinks
