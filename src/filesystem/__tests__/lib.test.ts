@@ -18,6 +18,7 @@ import {
   createUnifiedDiff,
   // Security & validation functions
   validatePath,
+  FsTimeoutError,
   // File operations
   getFileStats,
   readFileContent,
@@ -56,6 +57,12 @@ const mockReaddir = vi.mocked(
 // The path resolver calls the plain overload, which lists names as strings.
 const mockReaddirNames = vi.mocked(
   fs.readdir as (path: PathLike) => Promise<string[]>,
+);
+
+// fs.readlink is overloaded too; the resolver calls the plain one, which
+// answers a string.
+const mockReadlink = vi.mocked(
+  fs.readlink as (path: PathLike) => Promise<string>,
 );
 
 // The case respelling (#470) lstats with { bigint: true }, to compare inodes
@@ -329,16 +336,6 @@ describe("Lib Functions", () => {
           process.platform === "win32"
             ? "C:\\Users\\test\\newfile.txt"
             : "/home/user/newfile.txt";
-        const parentPath =
-          process.platform === "win32" ? "C:\\Users\\test" : "/home/user";
-
-        // Create an error with the ENOENT code that the implementation checks for
-        const enoentError = new Error("ENOENT") as NodeJS.ErrnoException;
-        enoentError.code = "ENOENT";
-
-        mockFs.realpath
-          .mockRejectedValueOnce(enoentError)
-          .mockResolvedValueOnce(parentPath);
 
         const result = await validatePath(newFilePath, allowedDirs, "read");
         expect(result).toBe(path.resolve(newFilePath));
@@ -347,56 +344,21 @@ describe("Lib Functions", () => {
       it("walks past multiple missing ancestors to an existing allowed directory", async () => {
         // e.g. create_directory('/home/user/nonexistent/nested/newfile.txt') when
         // neither 'nonexistent' nor 'nonexistent/nested' exist yet, but '/home/user'
-        // (an allowed directory) does. Regression test for #4629.
+        // (an allowed directory) does. Regression test for #4629. Every lstat
+        // misses (beforeEach) and readdir is mocked to undefined, so the first
+        // component below the allowed directory starts the missing tail.
         const newFilePath =
           process.platform === "win32"
             ? "C:\\Users\\test\\nonexistent\\nested\\newfile.txt"
             : "/home/user/nonexistent/nested/newfile.txt";
 
-        const enoentError = new Error("ENOENT") as NodeJS.ErrnoException;
-        enoentError.code = "ENOENT";
-
-        // The path itself is missing. The resolver then realpaths the allowed
-        // directory ('/home/user'), which falls through to the beforeEach base
-        // implementation and echoes the path back as-is. readdir is mocked to
-        // undefined, so every component below it counts as missing.
-        mockFs.realpath.mockRejectedValueOnce(enoentError);
-
         const result = await validatePath(newFilePath, allowedDirs, "read");
         expect(result).toBe(path.resolve(newFilePath));
       });
 
-      it("checks a component no entry matches by spelling when the OS still finds it", async () => {
-        // On a case-insensitive file system "LINK" opens the symlink listed as
-        // "link"; it must be resolved and checked, not treated as missing.
+      it("reports an lstat failure other than ENOENT as is", async () => {
         const base =
           process.platform === "win32" ? "C:\\Users\\test" : "/home/user";
-        const outsideDir =
-          process.platform === "win32" ? "C:\\outside" : "/outside";
-        const enoentError = new Error("ENOENT") as NodeJS.ErrnoException;
-        enoentError.code = "ENOENT";
-        mockFs.realpath
-          .mockRejectedValueOnce(enoentError)
-          .mockResolvedValueOnce(base)
-          .mockResolvedValueOnce(outsideDir);
-        mockReaddirNames.mockResolvedValueOnce(["link"]);
-        mockFs.lstat.mockResolvedValueOnce({} as Stats);
-
-        await expect(
-          validatePath(path.join(base, "LINK", "a"), allowedDirs, "read"),
-        ).rejects.toThrow(
-          `Access denied - symlink target outside allowed directories: ${outsideDir}`,
-        );
-        expect(mockFs.lstat).toHaveBeenCalledWith(path.join(base, "LINK"));
-      });
-
-      it("reports an lstat failure other than ENOENT on an unmatched component as is", async () => {
-        const base =
-          process.platform === "win32" ? "C:\\Users\\test" : "/home/user";
-        const enoentError = new Error("ENOENT") as NodeJS.ErrnoException;
-        enoentError.code = "ENOENT";
-        mockFs.realpath.mockRejectedValueOnce(enoentError);
-        mockReaddirNames.mockResolvedValueOnce([]);
         mockFs.lstat.mockRejectedValueOnce(new Error("EACCES lstat"));
 
         await expect(
@@ -404,22 +366,191 @@ describe("Lib Functions", () => {
         ).rejects.toThrow("EACCES lstat");
       });
 
-      // #5191: only an ENOENT from an existing entry's realpath means a
-      // broken symlink; any other failure is reported as it is.
-      it("reports a realpath failure other than ENOENT on an existing component as is", async () => {
-        const base =
-          process.platform === "win32" ? "C:\\Users\\test" : "/home/user";
-        const enoentError = new Error("ENOENT") as NodeJS.ErrnoException;
-        enoentError.code = "ENOENT";
-        mockFs.realpath
-          .mockRejectedValueOnce(enoentError)
-          .mockResolvedValueOnce(base)
-          .mockRejectedValueOnce(new Error("EACCES realpath"));
-        mockReaddirNames.mockResolvedValueOnce(["link"]);
+      // The walk resolves each symlink itself, by reading it, so it never
+      // looks past one that leaves the allowed directories.
+      describe("symlinks on the path", () => {
+        const win = process.platform === "win32";
+        const base = win ? "C:\\Users\\test" : "/home/user";
+        const outsideDir = win ? "C:\\outside" : "/outside";
+        const refusal = (requested: string) =>
+          `Access denied - path outside allowed directories: ${requested} not in ${allowedDirs.join(", ")}`;
+        const errno = (code: string) =>
+          Object.assign(new Error(code), { code }) as NodeJS.ErrnoException;
+        const entry = {
+          isSymbolicLink: () => false,
+          isDirectory: () => true,
+        } as Stats;
+        const symlink = { isSymbolicLink: () => true } as Stats;
 
-        await expect(
-          validatePath(path.join(base, "link", "a"), allowedDirs, "read"),
-        ).rejects.toThrow("EACCES realpath");
+        it("checks a name the OS finds in other letter case, without listing", async () => {
+          // On a case-insensitive file system "LINK" opens the symlink listed
+          // as "link"; it must be resolved and checked, not treated as missing.
+          const requested = path.join(base, "LINK", "a");
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockResolvedValueOnce(outsideDir);
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).rejects.toThrow(refusal(requested));
+          expect(mockFs.lstat).toHaveBeenCalledWith(path.join(base, "LINK"));
+          expect(mockReaddirNames).not.toHaveBeenCalled();
+        });
+
+        it("refuses a symlink that leaves without looking past it", async () => {
+          const requested = path.join(base, "link", "missing", "deeper");
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockResolvedValueOnce(outsideDir);
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).rejects.toThrow(refusal(requested));
+          // The allowed directory, the link's target, and nothing below it.
+          expect(mockFs.realpath.mock.calls.map(([p]) => p)).toEqual([
+            base,
+            outsideDir,
+          ]);
+          expect(mockFs.lstat).toHaveBeenCalledTimes(1);
+        });
+
+        it("refuses a target spelled outside that cannot be resolved", async () => {
+          const requested = path.join(base, "dangling");
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockResolvedValueOnce(path.join(outsideDir, "gone"));
+          mockFs.realpath
+            .mockResolvedValueOnce(base)
+            .mockRejectedValueOnce(errno("ENOENT"));
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).rejects.toThrow(refusal(requested));
+        });
+
+        it("follows a target spelled outside whose real path is inside", async () => {
+          const real = path.join(base, "real");
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockResolvedValueOnce(path.join(outsideDir, "alias"));
+          mockFs.realpath
+            .mockResolvedValueOnce(base)
+            .mockResolvedValueOnce(real);
+
+          await expect(
+            validatePath(path.join(base, "link", "a"), allowedDirs, "read"),
+          ).resolves.toBe(path.join(real, "a"));
+        });
+
+        it("follows a symlink whose target is inside", async () => {
+          const target = path.join(base, "target");
+          mockFs.lstat
+            .mockResolvedValueOnce(symlink)
+            .mockResolvedValueOnce(entry);
+          mockReadlink.mockResolvedValueOnce("target");
+
+          await expect(
+            validatePath(path.join(base, "link", "a"), allowedDirs, "read"),
+          ).resolves.toBe(path.join(target, "a"));
+          expect(mockFs.lstat).toHaveBeenCalledWith(target);
+        });
+
+        it("names a symlink whose target inside is missing as broken", async () => {
+          const link = path.join(base, "link");
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockResolvedValueOnce(path.join(base, "gone"));
+
+          await expect(
+            validatePath(path.join(link, "a"), allowedDirs, "read"),
+          ).rejects.toThrow(
+            `Broken symlink: ${link} points to a target that does not exist`,
+          );
+        });
+
+        it("reports a symlink that cannot be read as is", async () => {
+          mockFs.lstat.mockResolvedValueOnce(symlink);
+          mockReadlink.mockRejectedValueOnce(new Error("EACCES readlink"));
+
+          await expect(
+            validatePath(path.join(base, "link"), allowedDirs, "read"),
+          ).rejects.toThrow("EACCES readlink");
+        });
+
+        it("reports a chain longer than any OS follows as a loop", async () => {
+          const link = path.join(base, "link");
+          mockFs.lstat.mockResolvedValue(symlink);
+          mockReadlink.mockResolvedValue(link);
+
+          await expect(
+            validatePath(link, allowedDirs, "read"),
+          ).rejects.toMatchObject({ code: "ELOOP" });
+          expect(mockReadlink).toHaveBeenCalledTimes(64);
+          mockFs.lstat.mockReset();
+          mockReadlink.mockReset();
+        });
+
+        it("refuses when an allowed directory resolves outside", async () => {
+          const requested = path.join(base, "a");
+          mockFs.realpath.mockResolvedValueOnce(outsideDir);
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).rejects.toThrow(refusal(requested));
+        });
+
+        it("refuses when the path's real location is outside", async () => {
+          const requested = path.join(base, "a");
+          mockFs.lstat.mockResolvedValueOnce(entry);
+          mockFs.realpath
+            .mockResolvedValueOnce(base)
+            .mockResolvedValueOnce(path.join(outsideDir, "a"));
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).rejects.toThrow(refusal(requested));
+        });
+
+        it("passes on a timeout resolving an allowed directory", async () => {
+          mockFs.realpath.mockRejectedValueOnce(
+            new FsTimeoutError("realpath", base),
+          );
+          await expect(
+            validatePath(path.join(base, "a"), allowedDirs, "read"),
+          ).rejects.toThrow("timed out");
+        });
+
+        it("treats a directory it cannot list as holding no other spelling", async () => {
+          const requested = path.join(base, "new.txt");
+          mockReaddirNames.mockRejectedValueOnce(errno("EPERM"));
+
+          await expect(
+            validatePath(requested, allowedDirs, "read"),
+          ).resolves.toBe(requested);
+        });
+
+        it("reports any other listing failure as is", async () => {
+          mockReaddirNames.mockRejectedValueOnce(errno("ENOTDIR"));
+
+          await expect(
+            validatePath(path.join(base, "new.txt"), allowedDirs, "read"),
+          ).rejects.toThrow("ENOTDIR");
+        });
+
+        it("respells a name missing as requested onto its one equivalent entry", async () => {
+          const onDisk = "cafe\u0301";
+          mockFs.lstat
+            .mockRejectedValueOnce(errno("ENOENT"))
+            .mockResolvedValueOnce(entry);
+          mockReaddirNames.mockResolvedValueOnce([onDisk]);
+
+          await expect(
+            validatePath(path.join(base, "caf\u00e9"), allowedDirs, "read"),
+          ).resolves.toBe(path.join(base, onDisk));
+        });
+
+        it("refuses a name with two equivalent entries", async () => {
+          mockReaddirNames.mockResolvedValueOnce(["a\u00a0b", "a\u202fb"]);
+
+          await expect(
+            validatePath(path.join(base, "a b"), allowedDirs, "read"),
+          ).rejects.toThrow("Ambiguous Unicode path component: a b");
+        });
       });
 
       it("rejects when no ancestor directory exists at all", async () => {
@@ -489,6 +620,7 @@ describe("Lib Functions", () => {
               ({
                 dev: 1n,
                 ino: BigInt(p.toString().toLowerCase().length),
+                isSymbolicLink: () => false,
               }) as BigIntStats,
           );
         }
@@ -771,6 +903,11 @@ describe("Lib Functions", () => {
         mockFs.realpath.mockImplementation(async (path: PathLike) =>
           path.toString(),
         );
+        // Validation lstats each component of the root; each is a directory.
+        mockFs.lstat.mockResolvedValue({
+          isSymbolicLink: () => false,
+          isDirectory: () => true,
+        } as Stats);
       });
 
       it("excludes files matching exclude patterns", async () => {
