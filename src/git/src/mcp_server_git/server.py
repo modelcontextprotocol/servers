@@ -145,7 +145,9 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 #
 # - `core.fsmonitor` is run on every index refresh (status, diff, add).
 # - `core.hooksPath` pointing at the null device leaves no hook to find, so
-#   no hook runs (post-checkout, pre-merge-commit, reference-transaction, ...).
+#   no hook script runs (post-checkout, pre-merge-commit, reference-transaction,
+#   ...). Hooks defined in configuration (git 2.54+) are turned off by name
+#   instead (`_LISTED_KEYS`).
 #   GitPython's `index.commit` runs hooks itself; git_commit skips them.
 # - `core.pager` is never started without a terminal; pinned all the same.
 # - `commit.gpgSign` and `merge.verifySignatures` would run `gpg.program` on
@@ -197,6 +199,11 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
 # overrides above (`--gpg-sign` there would run `gpg.program` whatever
 # `commit.gpgSign` says). Drivers and options from the user's global or
 # system configuration (git-lfs, say) are the user's own and keep working.
+# A hook defined in configuration (`hook.<name>.command`, run on the event
+# `hook.<name>.event` names, git 2.54+) is a command too, and `core.hooksPath`
+# does not reach it: each hook name the repository's own configuration gives
+# a command or an event is turned off with `hook.<name>.enabled=false`
+# (`_override`), an empty command being an error rather than a no-op.
 # `harden_repo` lists these keys, and `core.hooksPath`, whose command-scope
 # value shows that git applied the overrides. A driver's name may be empty
 # (`[filter ""]`, read back as `filter..clean`, selected by `filter=`), so
@@ -214,8 +221,21 @@ HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
 _LISTED_KEYS = (
     r"^(core\.hookspath|filter\..*\.(clean|smudge|process)|merge\..*\.driver"
     r"|branch\..+\.mergeoptions|lfs\.extension\..*\.(clean|smudge)"
-    r"|lfs\.customtransfer\..*\.(path|args)|lfs\.standalonetransferagent)$"
+    r"|lfs\.customtransfer\..*\.(path|args)|lfs\.standalonetransferagent"
+    r"|hook\..*\.(command|event))$"
 )
+
+
+def _override(key: str) -> tuple[str, str]:
+    """The override that disarms `key`, one `_LISTED_KEYS` lists.
+
+    A configured hook's `command` or `event` turns the whole hook off; every
+    other key is emptied.
+    """
+    if key.startswith("hook.") and key.endswith((".command", ".event")):
+        return (f"{key.rpartition('.')[0]}.enabled", "false")
+    return (key, "")
+
 
 # GIT_LFS_SKIP_SMUDGE=1 makes Git LFS's smudge filter write each file's
 # pointer instead of its content, so a checkout or merge never downloads an
@@ -312,7 +332,11 @@ _MIN_SUBMODULE_GIT = (2, 33)
 
 
 def _submodule_drivers(repo: git.Repo) -> set[str]:
-    """The filter and merge driver keys each checked-out submodule defines.
+    """The `_LISTED_KEYS` each checked-out submodule defines.
+
+    Those are its filter and merge drivers, Git LFS programs and configured
+    hooks, which `harden_repo` disarms (`_override`) as it does the opened
+    repository's own.
 
     `git_add ["."]` and `git_checkout` make git run `git status` inside a
     checked-out submodule, under the submodule's own configuration, where a
@@ -392,10 +416,12 @@ def harden_repo(repo: git.Repo) -> None:
     """Keep every git command run for `repo` from running a program it names.
 
     Sets `HARDENED_CONFIG` and `_LFS_ENV` on the repository's git, then reads
-    which filter and merge drivers (and Git LFS programs, `_LISTED_KEYS`) the
+    which filter and merge drivers, Git LFS programs and configured hooks
+    (`_LISTED_KEYS`) the
     repository's own configuration (its `.git/config`,
     a worktree's `config.worktree`, and files they include) defines, and
-    overrides each with an empty command. The same read checks that git
+    overrides each with an empty command, or turns the hook off
+    (`_override`). The same read checks that git
     applied the overrides: git older than 2.31 ignores GIT_CONFIG_COUNT, and
     is refused rather than run unprotected; so is git older than 2.33 for a
     repository with a checked-out submodule (`_submodule_drivers`). Lazy
@@ -433,7 +459,7 @@ def harden_repo(repo: git.Repo) -> None:
         )
     drivers |= _submodule_drivers(repo)
     if drivers:
-        entries += [(key, "") for key in sorted(drivers)]
+        entries += sorted({_override(key) for key in drivers})
         repo.git.update_environment(**_config_env(entries))
     if not _honors_no_lazy_fetch(repo.git.version_info):
         _refuse_promisor_remote(repo.git)
