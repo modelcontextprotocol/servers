@@ -51,16 +51,24 @@ def outside(tmp_path: Path) -> Path:
 def rewrite_after_check(
     monkeypatch: pytest.MonkeyPatch, rewrite: Callable[[], None]
 ) -> list[int]:
-    """Run `rewrite` each time `validate_opened_repo` has passed.
+    """Run `rewrite` each time `validate_opened_repo` has passed, but the first.
+
+    Under `--repository` a call checks the repository it opens twice, the
+    second time once its own object directory is in place; the rewrite comes
+    after the last of those checks, and after each later one.
 
     Returns a list that counts the rewrites, so a test can show its injection
     happened.
     """
     original = git_server.validate_opened_repo
     done: list[int] = []
+    opened: list[git.Repo] = []
 
-    def checked_then_rewritten(*args: Any, **kwargs: Any) -> None:
-        original(*args, **kwargs)
+    def checked_then_rewritten(repo: git.Repo, *args: Any, **kwargs: Any) -> None:
+        original(repo, *args, **kwargs)
+        if not any(seen is repo for seen in opened):
+            opened.append(repo)
+            return
         rewrite()
         done.append(1)
 
