@@ -329,6 +329,17 @@ def _config_env(entries: list[tuple[str, str]]) -> dict[str, str]:
 # they run inside a submodule (fixed upstream in 2.33), so none of the
 # overrides would reach it.
 _MIN_SUBMODULE_GIT = (2, 33)
+# `git ls-files --sparse` (2.35) lists a sparse index as it is, without
+# expanding it, as the nested `git status` reads it.
+_MIN_SPARSE_GIT = (2, 35)
+
+
+def _is_true(repo_git: git.Git, key: str) -> bool:
+    """Whether boolean `key` is set to true in `repo_git`'s configuration."""
+    try:
+        return repo_git.config("--type=bool", "--get", key) == "true"
+    except git.GitCommandError:
+        return False  # unset
 
 
 def _submodule_drivers(repo: git.Repo) -> set[str]:
@@ -343,13 +354,21 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     filter driver its `.gitattributes` selects would run. The overrides are
     inherited by that nested git, so emptying the drivers by name works there
     too once their names are known. A submodule is found at each gitlink in
-    the index, then inside it at each of its own, the way git descends.
+    the index, then inside it at each of its own, the way git descends: by
+    the type bits of each entry's mode, as git tests them. A sparse index is
+    listed without expanding it (`--sparse`), as the nested git reads it, so
+    an expansion that would fail leaves nothing out; git older than 2.35,
+    which cannot list it that way, is refused for an index `index.sparse`
+    marks sparse, and for any index it fails to list. An index git lists
+    only in part (reported on stderr) is refused, since the gitlinks it
+    leaves out could still be checked out.
     Listing them runs only `git config` and `git ls-files`, which start no
     program. Each submodule is opened the way the nested git opens it, with
     `GIT_DIR=.git` in its directory, so no upward search or ownership check
-    makes the two disagree. A submodule whose configuration or index git
-    cannot read is skipped: the nested git cannot read it either, and stops
-    before it runs anything there.
+    makes the two disagree. A submodule whose configuration git cannot
+    read, or (on git 2.35 or later) whose index it cannot read, is skipped:
+    the nested git cannot read it either, and stops before it runs anything
+    there.
 
     Raises `git.GitError` when a checked-out submodule is found and git is
     older than `_MIN_SUBMODULE_GIT`, whose nested git would not inherit the
@@ -366,14 +385,45 @@ def _submodule_drivers(repo: git.Repo) -> set[str]:
     seen: set[Path] = set()
     while pending:
         top, top_git = pending.pop()
+        sparse_aware = repo.git.version_info[:2] >= _MIN_SPARSE_GIT
+        if not sparse_aware and _is_true(top_git, "index.sparse"):
+            raise git.GitError(
+                f"Git 2.35 or later is required for '{top}', whose index is "
+                "sparse: older git cannot list it as the git it runs inside "
+                "a submodule reads it"
+            )
         try:
             # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
-            listing = top_git.ls_files("-z", "--stage")
-        except git.GitCommandError:
-            continue  # an index git cannot read
+            _, listing, errors = top_git.ls_files(
+                "-z",
+                "--stage",
+                *(["--sparse"] if sparse_aware else []),
+                with_extended_output=True,
+            )
+        except git.GitCommandError as e:
+            if sparse_aware:
+                continue  # an index git cannot read
+            # Older git expands a sparse index to list it, and the index
+            # itself, not only `index.sparse`, can mark it sparse; the nested
+            # git reads it without expanding, so a failure here proves nothing.
+            raise git.GitError(
+                f"The index of '{top}' could not be listed by this Git, which "
+                "is older than 2.35, so its submodules cannot be checked; "
+                "Git 2.35 or later lists it"
+            ) from e
+        if any(line.startswith(("error:", "fatal:")) for line in errors.splitlines()):
+            # git can list part of an index and still exit 0, so entries may
+            # be missing that the nested git still sees.
+            raise git.GitError(
+                f"The index of '{top}' could not be read in full, so its "
+                f"submodules cannot be checked: {errors.strip()}"
+            )
         for entry in listing.split("\0"):
             info, _, path = entry.partition("\t")
-            if not info.startswith("160000 "):
+            mode = info.partition(" ")[0]
+            # Git takes any mode whose type bits are a gitlink's as one
+            # (S_ISGITLINK), whatever the other bits say.
+            if not mode or (int(mode, 8) & 0o170000) != 0o160000:
                 continue
             submodule = top / path
             if not (submodule / ".git").exists():
