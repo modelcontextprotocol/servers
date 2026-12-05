@@ -82,6 +82,8 @@
     "fast-uri": "^3.1.9",
     "nanoid": "^3.3.18",
     "source-map-js": "^1.2.2",
-    "minimatch": "^11.0.8"
+    "minimatch": "^11.0.8",
+    "cross-spawn@^6": "^6.0.8",
+    "cross-spawn@^7": "^7.1.1"
   }
 }
