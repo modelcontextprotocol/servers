@@ -816,6 +816,16 @@ def git_checkout(
     repo.rev_parse(
         branch_name
     )  # Validates branch_name is a real git ref, throws BadName if not
+    if repo.head.is_valid():
+        # A checkout that replaces a submodule deletes its directory, which
+        # git does not count as local changes; see _submodules_replaced.
+        _refuse_replacing_submodules(
+            repo,
+            [repo.head.commit.hexsha],
+            repo.commit(branch_name).hexsha,
+            f"Checkout of '{branch_name}'",
+            "check it out again",
+        )
     # --quiet: without it, git checks each checked-out submodule of the new
     # branch for local changes, running git inside it under its own
     # configuration; the reply below does not use git's output.
@@ -1036,7 +1046,9 @@ def git_merge(
             "A merge is already in progress; conclude it with git_commit first"
         )
     # Not `repo.is_dirty()`, whose `git diff` looks inside submodules
-    # (_NO_SUBMODULE_STATUS); a merge never touches a submodule's working tree.
+    # (_NO_SUBMODULE_STATUS), running git under each one's own configuration.
+    # A submodule's local work is therefore invisible here; a merge that would
+    # delete it is refused below (`_refuse_replacing_submodules`).
     if repo.git.status("--porcelain", "--untracked-files=no", _NO_SUBMODULE_STATUS):
         raise ValueError(
             f"Cannot merge into '{target}': the working tree has uncommitted "
@@ -1055,6 +1067,18 @@ def git_merge(
             "have diverged. Nothing was changed. Pass fast_forward_only=false "
             "to create a merge commit."
         )
+    _refuse_replacing_submodules(
+        repo,
+        _merge_bases(
+            repo,
+            head.hexsha,
+            source.hexsha,
+            what=f"Merge of '{source_branch}' into '{target}'",
+        ),
+        source.hexsha,
+        f"Merge of '{source_branch}' into '{target}'",
+        "merge again",
+    )
     # The flags pin the outcome this tool describes, whatever the user's
     # config says (merge.ff, branch.<name>.mergeOptions): --ff/--ff-only
     # choose fast-forwarding, --commit and --no-squash make a merge that
@@ -1117,6 +1141,129 @@ def git_merge(
     return (
         f"Merged '{source_branch}' into '{target}' with merge commit "
         f"{merged.hexsha[:7]}"
+    )
+
+
+def _submodules_replaced(
+    repo: git.Repo, head: str, bases: list[str], target: str
+) -> list[str]:
+    """The checked-out submodules moving the working tree to `target` deletes.
+
+    Where `target` has something other than a directory at a submodule's
+    path (a file, a link), or at a directory above it, git deletes the
+    submodule's directory to write it, with every file in it: edits, untracked
+    and ignored files, and a `.git` directory that is not absorbed. The
+    clean-tree check cannot see any of these, since it does not look inside a
+    submodule. A submodule that is only removed, or replaced by a directory,
+    keeps its directory, and one that is not checked out has an empty one.
+
+    The paths written are those `target` changed since each of `bases`: for a
+    merge, the merge bases (on a fast-forward, HEAD itself), not a diff of
+    HEAD against the source, which would count the current branch's own
+    changes as the source's; for a checkout, HEAD. Each is matched to a submodule's directory, or a directory above
+    it, by identity on disk (`os.path.samestat`), so a spelling a case- or
+    normalization-insensitive filesystem treats as the same name (`SUB` for
+    `sub`) matches too, as it does for git.
+
+    Returns each such submodule whose directory is not empty. Git is never run
+    inside one: the paths come from the superproject's trees alone.
+    """
+    root = Path(repo.working_dir)
+    # Each checked-out submodule HEAD tracks, with the identity of its
+    # directory and of each directory above it, outermost first.
+    chains: dict[str, list[os.stat_result]] = {}
+    listed = repo.git.ls_tree("-r", "-z", "--full-tree", head)
+    for entry in listed.split("\0"):
+        info, _, path = entry.partition("\t")
+        if not info.startswith("160000 "):
+            continue
+        # HEAD's tree matches the index (the tree is clean), and every index
+        # entry was checked when the repository was opened.
+        unsafe = _unsafe_index_entry(os.fsencode(path))
+        if unsafe:  # pragma: no cover  # ruled out on open, see above
+            raise ValueError(f"Invalid submodule path {path!r}")
+        directory = root / path
+        if (
+            directory.is_dir()
+            and not directory.is_symlink()
+            and any(directory.iterdir())
+        ):
+            parts = path.split("/")
+            chains[path] = [
+                os.lstat(root / "/".join(parts[:depth]))
+                for depth in range(1, len(parts) + 1)
+            ]
+    if not chains:
+        return []
+    replaced: set[str] = set()
+    for base in bases:
+        changes = repo.git.diff_tree(
+            "-r", "-z", "--no-renames", "--raw", base, target
+        ).split("\0")
+        for info, path in zip(changes[0::2], changes[1::2]):
+            # `:<old mode> <new mode> <old sha> <new sha> <status>`
+            new_mode = info.removeprefix(":").split(" ")[1]
+            # A deletion writes nothing, and a path git refuses to write is
+            # never looked up: git stops the merge on it anyway.
+            if new_mode == "000000" or _unsafe_index_entry(os.fsencode(path)):
+                continue
+            try:
+                written = os.lstat(root / path)
+            except OSError:
+                continue  # nothing there to be replaced
+            for submodule, chain in chains.items():
+                for depth, directory in enumerate(chain, 1):
+                    # A gitlink written at the submodule's own path updates
+                    # it; git leaves its working tree alone.
+                    if os.path.samestat(written, directory) and not (
+                        depth == len(chain) and new_mode == "160000"
+                    ):
+                        replaced.add(submodule)
+    return sorted(replaced)
+
+
+def _refuse_replacing_submodules(
+    repo: git.Repo, bases: list[str], target: str, what: str, retry: str
+) -> None:
+    """Refuse a working-tree write that would delete a submodule's files.
+
+    `what` names the operation ("Merge of 'x' into 'y'"), and `retry` is what
+    to do once the submodule is out of the way. See `_submodules_replaced`.
+    """
+    submodules = _submodules_replaced(repo, repo.head.commit.hexsha, bases, target)
+    if submodules:
+        path = submodules[0]
+        raise ValueError(
+            f"{what} refused: it would replace the checked-out submodule "
+            f"{path!r} and delete the files in its directory. Nothing was "
+            "changed. Save any work in it, then deinitialize it (git submodule "
+            f"deinit {path}) and {retry}."
+        )
+
+
+def _merge_bases(repo: git.Repo, head: str, source: str, *, what: str) -> list[str]:
+    """Every merge base of `head` and `source`, for `_submodules_replaced`.
+
+    Every base, so a criss-cross merge counts each side's changes. None for
+    unrelated histories (`git merge-base` exits 1 with no output), which git
+    refuses to merge itself, so there is nothing to check. Any other failure
+    (an unreadable object, say) leaves the check undone, so the merge is
+    refused rather than run unchecked.
+    """
+    status, out, err = repo.git.merge_base(
+        "--all",
+        head,
+        source,
+        with_exceptions=False,
+        with_extended_output=True,
+    )
+    if status == 0:
+        return out.split()
+    if status == 1 and not out:
+        return []
+    raise ValueError(
+        f"{what} refused: could not determine the merge base to check it "
+        f"against. Nothing was changed. Git reported:\n{err.strip()}"
     )
 
 
