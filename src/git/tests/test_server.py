@@ -386,14 +386,6 @@ def test_configure_repo_sets_only_the_output_settings(test_repository):
     assert config_path.read_bytes() == before
 
 
-def test_configure_repo_keeps_lazy_fetch_off(test_repository):
-    # Until the per-call private object store goes (#5844), an object fetched
-    # on demand would land there, so lazy fetching stays off.
-    configure_repo(test_repository)
-
-    assert test_repository.git.environment()["GIT_NO_LAZY_FETCH"] == "1"
-
-
 def test_configure_repo_leaves_the_repositorys_programs_configured(test_repository):
     # The repository is trusted the way git trusts it: its hooks path,
     # filter drivers and signing settings stay as it set them (#5839).

@@ -21,6 +21,7 @@ from conftest import connect, make_repo, text_result, tool_error, wire
 from mcp_server_git.server import (
     _merge_failure,
     _on_disk_spelling,
+    _submodules_replaced,
     _unsafe_index_entry,
 )
 
@@ -903,3 +904,20 @@ async def test_merge_is_refused_when_the_merge_base_cannot_be_read(
 def test_unsafe_index_entry(entry: bytes, posix: bool, windows: bool):
     assert _unsafe_index_entry(entry, windows=False) is posix
     assert _unsafe_index_entry(entry, windows=True) is windows
+
+
+def test_a_gitlink_at_a_path_git_never_writes_is_not_looked_up(repo: git.Repo):
+    # A tree can record a gitlink at `..`, which git never checks out. The
+    # submodule guard skips it rather than look at the directory above the
+    # working tree, which is not empty.
+    commit = repo.head.commit.hexsha
+    tree = subprocess.run(
+        ["git", "mktree"],
+        cwd=repo.working_dir,
+        input=f"160000 commit {commit}\t..\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    head = repo.git.commit_tree(tree, "-m", "gitlink at ..")
+    assert _submodules_replaced(repo, head, [head], commit) == []
