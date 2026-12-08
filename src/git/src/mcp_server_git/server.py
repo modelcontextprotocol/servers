@@ -30,7 +30,7 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import Enum
 from functools import wraps
@@ -177,9 +177,15 @@ _DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
 _NO_SUBMODULE_STATUS = "--ignore-submodules=dirty"
 
 
-def _config_env(entries: tuple[tuple[str, str], ...]) -> dict[str, str]:
-    """GIT_CONFIG_COUNT variables for `entries`, after any the user set."""
-    base = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+def _config_env(
+    entries: Sequence[tuple[str, str]], base: int | None = None
+) -> dict[str, str]:
+    """GIT_CONFIG_COUNT variables for `entries`, after the first `base` entries.
+
+    `base` defaults to the entries the user set in the server's environment.
+    """
+    if base is None:
+        base = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
     env = {"GIT_CONFIG_COUNT": str(base + len(entries))}
     for i, (key, value) in enumerate(entries, start=base):
         env[f"GIT_CONFIG_KEY_{i}"] = key
@@ -841,10 +847,10 @@ def git_merge(
                 "them first."
             )
     try:
-        # The `-c` goes before the subcommand, for this one command only.
-        repo.git(
-            c=["merge.directoryRenames=false", f"branch.{target}.mergeOptions="]
-        ).merge(
+        # The two settings are for this command only, through
+        # GIT_CONFIG_COUNT after the entries `configure_repo` set, so a branch
+        # name may hold any character (`git -c` splits at the first `=`).
+        repo.git.merge(
             mode,
             "--commit",
             "--no-squash",
@@ -856,6 +862,13 @@ def git_merge(
             "-m",
             f"Merge '{source_branch}' into '{target}'",
             source.hexsha,
+            env=_config_env(
+                [
+                    ("merge.directoryRenames", "false"),
+                    (f"branch.{target}.mergeOptions", ""),
+                ],
+                base=int(repo.git.environment().get("GIT_CONFIG_COUNT", "0")),
+            ),
         )
     except git.GitCommandError as e:
         raise ValueError(_merge_failure(repo, e, what)) from e
