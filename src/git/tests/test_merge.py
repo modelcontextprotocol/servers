@@ -170,7 +170,9 @@ async def test_conflict_is_aborted_and_reported(repo: git.Repo):
     assert await merge(repo, "feature", fast_forward_only=False) == tool_error(
         "git_merge",
         "Merge of 'feature' into 'main' stopped on conflicts in: test.txt. "
-        "The merge was aborted and the repository is unchanged. "
+        "The merge was aborted: HEAD and the tracked files are as they were, "
+        "but, as with `git merge --abort`, an ignored file the merge "
+        "overwrote or a replaced submodule's files are not restored. "
         "Resolve the conflicts by hand.",
     )
     assert_untouched(repo, head)
@@ -189,7 +191,9 @@ async def test_conflict_in_non_ascii_file_names_it_as_written(repo: git.Repo):
     assert await merge(repo, "feature", fast_forward_only=False) == tool_error(
         "git_merge",
         f"Merge of 'feature' into 'main' stopped on conflicts in: {name}. "
-        "The merge was aborted and the repository is unchanged. "
+        "The merge was aborted: HEAD and the tracked files are as they were, "
+        "but, as with `git merge --abort`, an ignored file the merge "
+        "overwrote or a replaced submodule's files are not restored. "
         "Resolve the conflicts by hand.",
     )
     assert_untouched(repo, head)
@@ -239,8 +243,10 @@ def test_failed_merge_commit_is_aborted(repo: git.Repo):
     message = _merge_failure(repo, error, "Merge of 'feature' into 'main'")
 
     assert message == (
-        "Merge of 'feature' into 'main' failed. The merge was aborted and the "
-        "repository is unchanged. Git reported:\nfatal: merge refused"
+        "Merge of 'feature' into 'main' failed. The merge was aborted: HEAD "
+        "and the tracked files are as they were, but, as with `git merge "
+        "--abort`, an ignored file the merge overwrote or a replaced "
+        "submodule's files are not restored. Git reported:\nfatal: merge refused"
     )
     assert_untouched(repo, head)
 
@@ -361,6 +367,46 @@ async def test_merge_commit_over_an_ignored_file_does_what_git_merge_does(
         assert len(repo.head.commit.parents) == 2
         assert (root_of(repo) / ".env").read_text() == "tracked\n"
     assert by_tool.head.commit.tree == by_git.head.commit.tree
+    by_tool.close()
+    by_git.close()
+
+
+async def test_conflict_after_overwriting_an_ignored_file_says_it_is_not_restored(
+    tmp_path: Path,
+):
+    # The source tracks `.env`, ignored and present locally, and conflicts in
+    # another file: the merge can overwrite `.env` before it stops, and the
+    # abort does not bring the local one back. The tool ends as plain git
+    # does, and its reply does not claim the repository is unchanged (#5854).
+    repos = []
+    for name in ("tool", "git"):
+        repo = ignored_env(tmp_path / name)
+        repo.git.checkout("feature")
+        commit_file(repo, "main.txt", "feature\n")
+        repo.git.checkout("main")
+        (root_of(repo) / ".env").write_text("SECRET=local\n")
+        repos.append(repo)
+    by_tool, by_git = repos
+    head = by_tool.head.commit.hexsha
+    with pytest.raises(git.GitCommandError):
+        by_git.git.merge("--no-edit", "--no-overwrite-ignore", "feature")
+    by_git.git.merge("--abort")
+
+    result = await merge(by_tool, "feature", fast_forward_only=False)
+
+    assert result == tool_error(
+        "git_merge",
+        "Merge of 'feature' into 'main' stopped on conflicts in: main.txt. "
+        "The merge was aborted: HEAD and the tracked files are as they were, "
+        "but, as with `git merge --abort`, an ignored file the merge "
+        "overwrote or a replaced submodule's files are not restored. "
+        "Resolve the conflicts by hand.",
+    )
+    assert_untouched(by_tool, head)
+    # The abort resets to HEAD, which does not track `.env`, so the local one
+    # is gone for good, as with plain git.
+    assert not (root_of(by_tool) / ".env").exists()
+    assert not (root_of(by_git) / ".env").exists()
     by_tool.close()
     by_git.close()
 

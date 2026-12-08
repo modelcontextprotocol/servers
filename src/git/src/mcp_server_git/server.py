@@ -534,13 +534,20 @@ def _merge_failure(repo: git.Repo, error: git.GitCommandError, what: str) -> str
     A merge that stops on conflicts, or fails to write its merge commit,
     leaves MERGE_HEAD and a half-merged index and working tree. The tool
     required a clean tree before merging, so `git merge --abort` restores
-    exactly the state the call started from. `what` names the merge, as
-    "Merge of '<source>' into '<target>'".
+    the tracked files and HEAD the call started from. As with `git merge`,
+    it cannot restore an ignored file the merge overwrote before it stopped,
+    or a replaced submodule's files, and the reply says so. `what` names the
+    merge, as "Merge of '<source>' into '<target>'".
     """
     unchanged = "The merge was aborted and the repository is unchanged."
     if not (Path(repo.git_dir) / "MERGE_HEAD").exists():
         # Git refused before changing anything.
         return f"{what} failed. {unchanged} Git reported:\n{_git_stderr(error)}"
+    aborted = (
+        "The merge was aborted: HEAD and the tracked files are as they were, "
+        "but, as with `git merge --abort`, an ignored file the merge "
+        "overwrote or a replaced submodule's files are not restored."
+    )
     # Through _git_text, so a non-ASCII name prints as written, not as
     # core.quotepath's octal escapes.
     conflicts = _git_text(
@@ -549,10 +556,10 @@ def _merge_failure(repo: git.Repo, error: git.GitCommandError, what: str) -> str
     repo.git.merge("--abort")
     if conflicts:
         return (
-            f"{what} stopped on conflicts in: {', '.join(conflicts)}. {unchanged} "
+            f"{what} stopped on conflicts in: {', '.join(conflicts)}. {aborted} "
             "Resolve the conflicts by hand."
         )
-    return f"{what} failed. {unchanged} Git reported:\n{_git_stderr(error)}"
+    return f"{what} failed. {aborted} Git reported:\n{_git_stderr(error)}"
 
 
 def git_merge(
@@ -1542,7 +1549,8 @@ def create_server(repository: Path | None) -> MCPServer:
         description=(
             "Merges a branch into the current branch. Fast-forward only unless "
             "fast_forward_only is false; refuses a dirty working tree, and "
-            "aborts a merge that conflicts, leaving the repository unchanged"
+            "aborts a merge that conflicts, restoring HEAD and the tracked "
+            "files (as git merge --abort does)"
         ),
         # Destructive: like `git merge`, a merge commit overwrites an ignored
         # file the source tracks, and a merge that replaces a submodule
