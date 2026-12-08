@@ -166,19 +166,3 @@ def commit_file(repo: git.Repo, name: str, content: str) -> None:
     (root_of(repo) / name).write_text(content, newline="\n")
     repo.git.add(name)
     repo.git.commit("-m", f"write {name}")
-
-
-def record_gitlink(repo: git.Repo, path: str, sha: str) -> None:
-    """Record `path` as a gitlink at `sha`, as a vendored tree carries one.
-
-    No `.gitmodules` entry is needed for git to treat it as a submodule.
-    """
-    repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
-
-
-def embed(repo: git.Repo, path: str) -> git.Repo:
-    """A repository checked out at `path` inside `repo`, committed as a gitlink."""
-    inner = make_repo(root_of(repo) / path)
-    record_gitlink(repo, path, inner.head.commit.hexsha)
-    repo.git.commit("-m", f"add {path}")
-    return inner

@@ -9,7 +9,6 @@ from conftest import connect, make_repo, wire
 from git.exc import BadName
 from mcp.server import Server
 
-from mcp_server_git import server
 from mcp_server_git.server import (
     OUTPUT_CONFIG,
     _apply_merge_autostash,
@@ -387,14 +386,6 @@ def test_configure_repo_sets_only_the_output_settings(test_repository):
     assert config_path.read_bytes() == before
 
 
-def test_configure_repo_keeps_lazy_fetch_off(test_repository):
-    # Until the per-call private object store goes (#5844), an object fetched
-    # on demand would land there, so lazy fetching stays off.
-    configure_repo(test_repository)
-
-    assert test_repository.git.environment()["GIT_NO_LAZY_FETCH"] == "1"
-
-
 def test_configure_repo_leaves_the_repositorys_programs_configured(test_repository):
     # The repository is trusted the way git trusts it: its hooks path,
     # filter drivers and signing settings stay as it set them (#5839).
@@ -642,12 +633,15 @@ def test_git_commit_reapplies_the_autostash_quietly(repo):
     # Without -q, `git stash apply` ends by running `git status`, whose
     # output the reply does not use.
     _start_autostash_merge(repo, "line 1\nline 2\nline 3\nline 4\nline 5\nq\n")
+    real = git.Git._call_process
     with mock.patch.object(
-        server, "_rewrite_tree", wraps=server._rewrite_tree
-    ) as rewrite:
+        git.Git, "_call_process", autospec=True, side_effect=real
+    ) as calls:
         _apply_merge_autostash(repo)
-    ((args, _),) = [c for c in rewrite.call_args_list if c.args[1] == "stash"]
-    assert args[1:3] == ("stash", "apply") and "-q" in args
+    (args,) = [
+        c.args[1:] for c in calls.call_args_list if c.args[1:3] == ("stash", "apply")
+    ]
+    assert "-q" in args
 
 
 def _stash_with_untracked(repo: git.Repo) -> str:
@@ -1245,3 +1239,31 @@ async def test_serve_does_not_raise_exceptions(tmp_path: Path):
             mock_run.assert_awaited_once()
             _, kwargs = mock_run.call_args
             assert kwargs.get("raise_exceptions") is not True
+
+
+def test_a_tool_call_closes_the_repositories_it_opened(test_repository, monkeypatch):
+    # GitPython's persistent `git cat-file` processes run inside the
+    # repository until it is closed; a tool call closes what it opened, so
+    # nothing outlives it (on Windows, an open one keeps the directory from
+    # being renamed).
+    from mcp_server_git import server as module
+
+    closed: list[str] = []
+    real_close = git.Repo.close
+
+    def spy(self: git.Repo) -> None:
+        closed.append(str(self.working_dir))
+        real_close(self)
+
+    monkeypatch.setattr(git.Repo, "close", spy)
+
+    @module.reports_failures
+    def tool() -> str:
+        token_list = module._OPENED.get()
+        assert token_list is not None
+        token_list.append(test_repository)
+        return "done"
+
+    assert tool() == "done"
+    assert closed == [str(test_repository.working_dir)]
+    assert module._OPENED.get() is None

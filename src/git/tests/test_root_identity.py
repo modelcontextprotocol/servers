@@ -9,6 +9,7 @@ serve whatever repository now sits there. Each test drives the server through
 an in-process MCP client and asserts on what comes back.
 """
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -78,3 +79,34 @@ async def test_root_reached_through_a_symlink_keeps_working(tmp_path: Path):
                 "git_show", {"repo_path": str(repo_path), "revision": "HEAD:f.txt"}
             )
             assert wire(result) == text_result(ROOT_TEXT)
+
+
+@pytest.mark.skipif(not hasattr(Path, "symlink_to"), reason="needs symbolic links")
+async def test_a_link_and_dot_dot_that_resolve_inside_open_what_was_checked(
+    tmp_path: Path,
+):
+    # `<root>/link` points to `<root>/a/b`, so `<root>/link/../../sub` resolves
+    # to `<root>/sub`, inside the root, and passes the check. Normalized
+    # lexically instead, as GitPython would, the same path is
+    # `<tmp>/sub`, a repository outside the root. The call must open the
+    # path that was checked.
+    root = tmp_path / "root"
+    repo_with(root, ROOT_TEXT)
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "link").symlink_to(root / "a" / "b", target_is_directory=True)
+    repo_with(root / "sub", ROOT_TEXT)
+    repo_with(tmp_path / "sub", OTHER_TEXT)
+    show = {
+        "repo_path": str(root / "link" / ".." / ".." / "sub"),
+        "revision": "HEAD:f.txt",
+    }
+    async with connect(root) as session:
+        result = wire(await session.call_tool("git_show", show))
+    assert OTHER_TEXT not in str(result)
+    if os.name == "nt":
+        # Windows applies `..` to the path's text before following a link,
+        # so the path resolves to `<tmp>/sub` and is refused as outside.
+        assert result["isError"]
+        assert "is outside the allowed repository" in result["content"][0]["text"]
+    else:
+        assert result == text_result(ROOT_TEXT)
