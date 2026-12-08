@@ -7,8 +7,10 @@ assertion is then made on what a client receives over the wire.
 """
 
 import os
+import shlex
 import shutil
 import stat
+import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -149,3 +151,82 @@ def tool_error(tool: str, message: str) -> dict[str, Any]:
     MCPServer prefixes the tool's own message with the tool's name.
     """
     return text_result(f"Error executing tool {tool}: {message}", is_error=True)
+
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="the payloads are POSIX shell scripts"
+)
+
+
+def root_of(repo: git.Repo) -> Path:
+    assert repo.working_dir is not None
+    return Path(repo.working_dir)
+
+
+def commit_file(repo: git.Repo, name: str, content: str) -> None:
+    (root_of(repo) / name).write_text(content, newline="\n")
+    repo.git.add(name)
+    repo.git.commit("-m", f"write {name}")
+
+
+def record_gitlink(repo: git.Repo, path: str, sha: str) -> None:
+    """Record `path` as a gitlink at `sha`, as a vendored tree carries one.
+
+    No `.gitmodules` entry is needed for git to treat it as a submodule.
+    """
+    repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
+
+
+def embed(repo: git.Repo, path: str) -> git.Repo:
+    """A repository checked out at `path` inside `repo`, committed as a gitlink."""
+    inner = make_repo(root_of(repo) / path)
+    record_gitlink(repo, path, inner.head.commit.hexsha)
+    repo.git.commit("-m", f"add {path}")
+    return inner
+
+
+class Payload:
+    """A program that appends its first argument to a canary file.
+
+    Tests that need a git-run program (a filter, a hook) to leave a trace use
+    it. As a filter it passes its input through, and as a textconv it prints
+    the file it is given, so it behaves like the real thing.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir()
+        self.canary = directory / "canary"
+        self.script = directory / "payload.sh"
+        canary = shlex.quote(str(self.canary))
+        self.script.write_text(
+            "#!/bin/sh\n"
+            f'echo "$1" >> {canary}\n'
+            'case "$1" in\n'
+            "  filter) exec cat ;;\n"
+            '  textconv) exec cat "$2" ;;\n'
+            "esac\n"
+            "exit 0\n"
+        )
+        self.script.chmod(self.script.stat().st_mode | stat.S_IEXEC)
+
+    def command(self, tag: str) -> str:
+        """A shell command line that runs the payload with `tag`."""
+        return f"{shlex.quote(str(self.script))} {tag}"
+
+    def install_hooks(self, repo: git.Repo, *names: str) -> None:
+        hooks = Path(repo.git_dir) / "hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in names:
+            hook = hooks / name
+            hook.write_text(f"#!/bin/sh\n{self.command(name)}\n")
+            hook.chmod(hook.stat().st_mode | stat.S_IEXEC)
+
+    def runs(self) -> list[str]:
+        if not self.canary.exists():
+            return []
+        return self.canary.read_text().split()
+
+
+@pytest.fixture
+def payload(tmp_path: Path) -> Payload:
+    return Payload(tmp_path / "payload")

@@ -4,16 +4,14 @@
 # it reads the index it joins each entry to the working tree as it stands. An
 # index written by hand, which travels with the repository like the rest of
 # `.git`, can therefore name `../outside/secret`, and git_diff_unstaged and
-# git_diff would return that file's content. The index's untracked cache
-# names directories the same way, for git status to list. These tests forge
-# both in temporary directories and drive the server through the protocol;
+# git_diff would return that file's content. These tests forge such an
+# index in temporary directories and drive the server through the protocol;
 # every outside file is a marker in the test's own tmp_path.
 
 import hashlib
 import os
 import struct
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -197,47 +195,6 @@ async def test_split_and_sparse_indexes_are_accepted(tmp_path: Path):
         assert result["isError"] is False
     finally:
         repo.close()
-
-
-async def test_untracked_cache_naming_outside_is_ignored(tmp_path: Path):
-    # The untracked cache, an index extension, lists directories by name. One
-    # renamed to `..` makes git status list the directory above the working
-    # tree, recursively, unless the server turns the cache off.
-    outside_marker(tmp_path)
-    root = tmp_path / "repo"
-    repo = make_repo(root)
-    try:
-        (root / "zz").mkdir()
-        (root / "zz" / "q").write_text("q\n")
-        own = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=true")
-        # A directory changed in the second git writes the cache is racy, and
-        # git rescans it rather than trust the cache.
-        past = time.time() - 100
-        for directory in (root, root / "zz"):
-            os.utime(directory, (past, past))
-        repo.git.update_index("--untracked-cache")
-        for _ in range(2):
-            repo.git.execute(["git", *own, "status", "--porcelain"])
-        index = Path(repo.git_dir) / "index"
-        data = index.read_bytes()[:-20]
-        at = data.index(b"zz\0", data.index(b"UNTR"))
-        data = data[:at] + b"..\0" + data[at + 3 :]
-        forged = data + hashlib.sha1(data).digest()
-        index.write_bytes(forged)
-        # Git honors the forged cache by default: the precondition. It names
-        # the directory above the working tree either whole (`../`) or file
-        # by file, depending on the git, so the check is on the `../` prefix.
-        plain = repo.git.execute(["git", *own, "status", "--porcelain"])
-        assert any(line[3:].startswith("../") for line in str(plain).splitlines())
-        index.write_bytes(forged)
-    finally:
-        repo.close()
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert result["isError"] is False
-    text = result["content"][0]["text"]
-    assert "zz/" in text
-    assert "outside" not in text
-    assert "../" not in text
 
 
 @pytest.mark.parametrize(

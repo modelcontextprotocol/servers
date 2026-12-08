@@ -7,6 +7,7 @@ from git.exc import BadName
 from mcp.server import Server
 
 from mcp_server_git.server import (
+    OUTPUT_CONFIG,
     git_add,
     git_branch,
     git_checkout,
@@ -19,6 +20,7 @@ from mcp_server_git.server import (
     git_reset,
     git_show,
     git_status,
+    harden_repo,
     serve,
     validate_repo_path,
 )
@@ -362,6 +364,57 @@ def test_git_diff_tools_print_non_ascii_path_unquoted(test_repository, tool):
 
     assert f"diff --git a/{NON_ASCII_FILENAME} b/{NON_ASCII_FILENAME}" in result
     assert NON_ASCII_OCTAL not in result
+
+
+def test_harden_repo_sets_only_the_output_settings(test_repository):
+    # The output settings outrank the repository's own values, for every git
+    # command run for it, without being written to its config (#5842).
+    repo = test_repository
+    for key, _ in OUTPUT_CONFIG:
+        repo.git.config(key, "repository-value")
+    config_path = Path(repo.git_dir) / "config"
+    before = config_path.read_bytes()
+
+    harden_repo(repo)
+
+    for key, value in OUTPUT_CONFIG:
+        assert repo.git.config("--show-scope", "--get", key) == f"command\t{value}"
+    assert config_path.read_bytes() == before
+
+
+def test_harden_repo_leaves_the_repositorys_programs_configured(test_repository):
+    # The repository is trusted the way git trusts it: its hooks path,
+    # filter drivers and signing settings stay as it set them (#5839).
+    repo = test_repository
+    own = {
+        "core.hooksPath": "hooks-of-its-own",
+        "filter.x.clean": "its-own-filter",
+        "commit.gpgSign": "true",
+        "core.fsmonitor": "its-own-monitor",
+    }
+    for key, value in own.items():
+        repo.git.config(key, value)
+
+    harden_repo(repo)
+
+    for key, value in own.items():
+        assert repo.git.config("--show-scope", "--get", key) == f"local\t{value}"
+
+
+def test_harden_repo_keeps_the_users_command_line_configuration(
+    test_repository, monkeypatch
+):
+    # Settings the user passes through GIT_CONFIG_COUNT stay, numbered first.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "From The Environment")
+
+    harden_repo(test_repository)
+
+    git_env = test_repository.git.environment()
+    assert git_env["GIT_CONFIG_COUNT"] == str(1 + len(OUTPUT_CONFIG))
+    assert git_env["GIT_CONFIG_KEY_1"] == OUTPUT_CONFIG[0][0]
+    assert test_repository.git.config("--get", "user.name") == "From The Environment"
 
 
 def test_quotepath_override_is_not_written_to_repo_config(test_repository):

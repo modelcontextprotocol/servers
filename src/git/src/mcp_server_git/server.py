@@ -2,9 +2,11 @@
 # GitPython, and prompts that embed a repository's changes in a message for the
 # model (#5195). Repository confinement (`--repository`, `validate_repo_path` on
 # the path given, `validate_opened_repo` on the directories git then uses), the
-# overrides that keep a repository's own configuration from running programs
-# (`harden_repo`), and the flag-injection guards live beside the handlers
-# because every tool call and prompt must pass them before any git command runs.
+# settings that keep the tools' output predictable (`harden_repo`), and the
+# flag-injection guards live beside the handlers because every tool call and
+# prompt must pass them before any git command runs. The repository itself is
+# trusted the way git trusts it (the README's "Security model", #5839): its own
+# hooks, filters and drivers run as they would under git.
 #
 # Built on the MCP Python SDK's high-level `MCPServer` (#5174), the API these
 # reference servers are meant to teach: each tool is a typed function, and the
@@ -134,209 +136,56 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
     return output.decode("utf-8", errors="replace")
 
 
-# Configuration that names a program git would run, overridden for every git
-# command the server runs in a repository it opens (`harden_repo`). A
-# repository's own `.git/config` is not trusted: it travels with the
-# repository (an unpacked archive, a shared folder, a vendored tree), so
-# honoring it would let the repository run code as the server's user on a
-# read-only call such as git_status. The overrides go in through
-# GIT_CONFIG_COUNT (git 2.31+), which outranks every config file and is
-# inherited by the git processes git itself starts, inside a submodule only
-# from git 2.33 (`_MIN_SUBMODULE_GIT`, required where one is checked out).
+# Settings that keep the tools' output and behavior predictable for the model,
+# set for every git command the server runs in a repository it opens
+# (`harden_repo`). They are a correctness choice, not a security boundary:
+# the repository is trusted the way git trusts it (see the README's "Security
+# model"), so its own hooks, filters, drivers, Git LFS and signing settings run
+# as they would under git itself. They go in through GIT_CONFIG_COUNT (git
+# 2.31+), which outranks every config file; older git ignores the variable
+# and runs with the repository's own values.
 #
-# - `core.fsmonitor` is run on every index refresh (status, diff, add).
-# - `core.hooksPath` pointing at the null device leaves no hook to find, so
-#   no hook script runs (post-checkout, pre-merge-commit, reference-transaction,
-#   ...). Hooks defined in configuration (git 2.54+) are turned off by name
-#   instead (`_LISTED_KEYS`).
-#   GitPython's `index.commit` runs hooks itself; git_commit skips them.
-# - `core.pager` is never started without a terminal; pinned all the same.
-# - `commit.gpgSign` and `merge.verifySignatures` would run `gpg.program` on
-#   a merge commit or a merge.
-# - The signing programs themselves (`gpg.program` and the per-format
-#   `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`) point at
-#   the null device, so nothing that verifies a signature runs one: a merge
-#   whose message lists a signed tag of the merged commit (`merge.log`), or a
-#   listing sorted by signature (`branch.sort=signature`). `merge.log` is
-#   off as well, and git_merge passes `--no-log`.
-# - `submodule.recurse` would carry checkout and merge into submodules, whose
-#   own configuration this override cannot neutralize (see `_LISTED_KEYS`).
-# - `merge.autoStash` keeps git_merge from stashing behind the tool's back.
-# - `core.untrackedCache` names no program, but the cache it turns on lives
-#   in the repository's own index and lists directories by name for git
-#   status to read: a forged one names `..` and lists what is outside the
-#   working tree. Off, git ignores the cache and scans the working tree.
-# - `diff.submodule` set to `diff` makes git diff run a nested git diff inside
-#   each changed submodule, without `_DIFF_FLAGS`, so the submodule's own
-#   `diff.external` and textconv drivers would run; `short` starts nothing.
-# - `maintenance.auto` keeps a merge (or any other command that ends in
-#   `git maintenance run --auto`) from starting git's automatic maintenance,
-#   whose cruft repacks (git 2.42+) run each command the repository's
-#   `gc.recentObjectsHook` names. Stopping the launch covers every task,
-#   including a geometric repack the repository enables, which its own
-#   `maintenance.<task>.auto` gates; `gc.auto` is a backstop for the gc task
-#   only, so it does not replace `maintenance.auto`.
-#   That hook cannot be emptied like a driver: it is multi-valued, and an
-#   empty override adds a value rather than replacing the repository's.
-#
-# - `pull.twohead` picks the strategy git_merge's `git merge` of one branch
-#   runs. `resolve` is a script that starts further git processes after
-#   writing the tree (`checkout-index`, `update-index`), each reading the
-#   configuration afresh; `ort` does the merge in one process. `pull.octopus`
-#   is pinned to git's own default so the repository cannot choose another
-#   strategy there either (git_merge never merges more than one branch).
-#
-# External diff programs and textconv filters are turned off per command
-# (`_DIFF_FLAGS`), and filter and merge drivers per repository (`_LISTED_KEYS`).
-HARDENED_CONFIG: tuple[tuple[str, str], ...] = (
-    ("core.fsmonitor", "false"),
-    ("core.hooksPath", os.devnull),
+# - `core.pager` is never started without a terminal; pinned all the same, so
+#   no output is ever held back behind one.
+# - `status.submoduleSummary` and `diff.submodule=short` keep git_status and
+#   the diff tools reporting a submodule as one line (its commit), as the
+#   tools describe, whatever summary or nested diff the configuration asks for.
+# - `submodule.recurse` off keeps git_checkout and git_merge from carrying
+#   into submodules, whose working trees `_submodules_replaced` reasons about
+#   without ever running git inside them.
+# - `merge.autoStash` off keeps git_merge from stashing behind the tool's
+#   back: it merges only from a clean tree, so an abort restores exactly the
+#   state the call started from.
+# - `pull.twohead=ort` fixes the strategy git_merge's merge of one branch
+#   runs, whose file/directory conflict names (`<path>~HEAD`)
+#   `_ignored_files_overwritten` predicts.
+OUTPUT_CONFIG: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
-    ("commit.gpgSign", "false"),
-    ("merge.verifySignatures", "false"),
-    ("gpg.program", os.devnull),
-    ("gpg.openpgp.program", os.devnull),
-    ("gpg.x509.program", os.devnull),
-    ("gpg.ssh.program", os.devnull),
-    ("merge.log", "false"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
     ("merge.autoStash", "false"),
-    ("core.untrackedCache", "false"),
     ("diff.submodule", "short"),
-    ("maintenance.auto", "false"),
-    ("gc.auto", "0"),
     ("pull.twohead", "ort"),
-    ("pull.octopus", "octopus"),
 )
-
-# A filter driver (`filter.<name>.clean`/`smudge`/`process`, applied by
-# `.gitattributes` on add, checkout and status) or merge driver
-# (`merge.<name>.driver`) is a command too, under a name the repository
-# chooses, so each one the repository's own configuration defines is
-# overridden with an empty command, which git skips (a filter) or reports as
-# a conflict (a merge driver). `branch.<name>.mergeOptions` is emptied the
-# same way: git merge reads it as command-line options, which outrank the
-# overrides above (`--gpg-sign` there would run `gpg.program` whatever
-# `commit.gpgSign` says). Drivers and options from the user's global or
-# system configuration (git-lfs, say) are the user's own and keep working.
-# A hook defined in configuration (`hook.<name>.command`, run on the event
-# `hook.<name>.event` names, git 2.54+) is a command too, and `core.hooksPath`
-# does not reach it: each hook name the repository's own configuration gives
-# a command or an event is turned off with `hook.<name>.enabled=false`
-# (`_override`), an empty command being an error rather than a no-op.
-# `harden_repo` lists these keys, and `core.hooksPath`, whose command-scope
-# value shows that git applied the overrides. A driver's name may be empty
-# (`[filter ""]`, read back as `filter..clean`, selected by `filter=`), so
-# the name is matched with `.*`, not `.+`.
-#
-# A trusted driver can still read the repository's configuration itself.
-# Git LFS's does: it runs `lfs.extension.<name>.clean` and `.smudge` on every
-# file it filters, and a transfer agent (`lfs.customtransfer.<name>.path`
-# and `.args`, picked by `lfs.standalonetransferagent`) when it downloads an
-# object, so those keys are emptied the same way. An emptied extension makes
-# Git LFS fail the command rather than run anything. A download also runs
-# programs no key in this list names (`core.sshCommand`, `credential.helper`
-# and `core.askpass`, for an endpoint the repository picks), so `harden_repo`
-# turns downloads off (`_LFS_ENV`) instead.
-_LISTED_KEYS = (
-    r"^(core\.hookspath|filter\..*\.(clean|smudge|process)|merge\..*\.driver"
-    r"|branch\..+\.mergeoptions|lfs\.extension\..*\.(clean|smudge)"
-    r"|lfs\.customtransfer\..*\.(path|args)|lfs\.standalonetransferagent"
-    r"|hook\..*\.(command|event))$"
-)
-
-
-def _override(key: str) -> tuple[str, str]:
-    """The override that disarms `key`, one `_LISTED_KEYS` lists.
-
-    A configured hook's `command` or `event` turns the whole hook off; every
-    other key is emptied.
-    """
-    if key.startswith("hook.") and key.endswith((".command", ".event")):
-        return (f"{key.rpartition('.')[0]}.enabled", "false")
-    return (key, "")
-
-
-# GIT_LFS_SKIP_SMUDGE=1 makes Git LFS's smudge filter write each file's
-# pointer instead of its content, so a checkout or merge never downloads an
-# object, and never starts the programs a download runs. The repository's
-# configuration cannot turn it back on: Git LFS reads it from the environment
-# only.
-_LFS_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
 
 # Scopes whose configuration the user wrote rather than the repository.
 _TRUSTED_SCOPES = frozenset({"system", "global", "command"})
 
 # For every diff whose output is the patch: `--no-ext-diff` turns off
 # `diff.external` and `diff.<driver>.command`, `--no-textconv` the
-# `diff.<driver>.textconv` filters git diff applies by default.
+# `diff.<driver>.textconv` filters git diff applies by default, so the model
+# always gets git's own patch of the stored content, one it can apply.
 _DIFF_FLAGS = ("--no-ext-diff", "--no-textconv")
 
 # A command that compares the working tree looks inside each submodule by
-# running `git status` there, under the submodule's own configuration, whose
-# filter drivers `harden_repo` never sees. `dirty` still reports a submodule
-# whose checked-out commit moved, without that look inside. The flag outranks
+# running `git status` there. `dirty` still reports a submodule whose
+# checked-out commit moved, without that look inside, so the output names the
+# submodule's commit and nothing in it. The flag outranks
 # `submodule.<name>.ignore`, which the repository could set to `none`.
 _NO_SUBMODULE_STATUS = "--ignore-submodules=dirty"
 
-# A repository that declares a promisor remote has git fetch any object it is
-# missing from that remote, by itself, on a read-only command (git show, git
-# status with HEAD's tree gone). The fetch runs a transport program the
-# repository's configuration names (`remote.<name>.uploadpack`,
-# `core.sshCommand`, an `ext::` URL), and no override can pin it by name,
-# since the remote's name is the repository's choice; `protocol.allow=never`
-# is no help either, as a repository-level `protocol.<name>.allow` outranks
-# it. GIT_NO_LAZY_FETCH=1 turns the fetch off, so a missing object is an
-# error. Git honors it from 2.45.1 and the maintenance releases made with it
-# (2.39.4, 2.40.2, ..., 2.44.1), mapped here as minor -> first patch; an
-# older git ignores it, so `harden_repo` refuses a repository with a promisor
-# remote there. Any of these keys declares one; git also reads a
-# `remote.promisor` with no remote name, as a promisor remote named "".
-_NO_LAZY_FETCH_SINCE = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
-_PROMISOR_KEYS = (
-    r"^(extensions\.partialclone|remote\.(.+\.)?(promisor|partialclonefilter))$"
-)
 
-
-def _honors_no_lazy_fetch(version: tuple[int, ...]) -> bool:
-    """Whether git at `version` honors GIT_NO_LAZY_FETCH."""
-    major, minor, patch = (tuple(version) + (0, 0, 0))[:3]
-    if (major, minor) > (2, 45):
-        return True
-    since = _NO_LAZY_FETCH_SINCE.get(minor) if major == 2 else None
-    return since is not None and patch >= since
-
-
-def _refuse_promisor_remote(repo_git: git.Git, submodule: str | None = None) -> None:
-    """Refuse a repository with a promisor remote, for a git that would fetch.
-
-    `repo_git` runs in the repository to check: the opened one, or a
-    checked-out submodule (`_submodule_drivers`), whose own promisor remote
-    the git that `git add` runs inside it would fetch from. `submodule`,
-    the submodule's path, is named in the error.
-    """
-    try:
-        repo_git.config("--get-regexp", _PROMISOR_KEYS)
-    except git.GitCommandError as e:
-        # Exit 1 is "nothing matched": no promisor remote, nothing to fetch.
-        if e.status == 1:
-            return
-        raise
-    where = (
-        "a repository with a promisor remote (a partial clone)"
-        if submodule is None
-        else f"a repository whose submodule '{submodule}' has a promisor remote"
-    )
-    raise git.GitError(
-        "Git 2.45.1 or later (or 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, "
-        f"2.44.1) is required for {where}: an older git fetches missing "
-        "objects from it, and the fetch runs a program the repository's "
-        "configuration names"
-    )
-
-
-def _config_env(entries: list[tuple[str, str]]) -> dict[str, str]:
+def _config_env(entries: tuple[tuple[str, str], ...]) -> dict[str, str]:
     """GIT_CONFIG_COUNT variables for `entries`, after any the user set."""
     base = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
     env = {"GIT_CONFIG_COUNT": str(base + len(entries))}
@@ -344,170 +193,6 @@ def _config_env(entries: list[tuple[str, str]]) -> dict[str, str]:
         env[f"GIT_CONFIG_KEY_{i}"] = key
         env[f"GIT_CONFIG_VALUE_{i}"] = value
     return env
-
-
-# Git 2.31 and 2.32 drop GIT_CONFIG_COUNT from the environment of the git
-# they run inside a submodule (fixed upstream in 2.33), so none of the
-# overrides would reach it.
-_MIN_SUBMODULE_GIT = (2, 33)
-# `git ls-files --sparse` (2.35) lists a sparse index as it is, without
-# expanding it, as the nested `git status` reads it.
-_MIN_SPARSE_GIT = (2, 35)
-
-
-def _is_true(repo_git: git.Git, key: str) -> bool:
-    """Whether boolean `key` is set to true in `repo_git`'s configuration."""
-    try:
-        return repo_git.config("--type=bool", "--get", key) == "true"
-    except git.GitCommandError:
-        return False  # unset
-
-
-def _toplevel(repo_git: git.Git) -> Path | None:
-    """The working tree git uses for `repo_git`, `core.worktree` applied, or
-    None when it has none. GitPython does not apply `core.worktree` to a
-    repository it finds through a `.git` in a working directory."""
-    try:
-        return Path(repo_git.rev_parse("--show-toplevel"))
-    except git.GitCommandError:
-        return None
-
-
-def _submodule_drivers(repo: git.Repo) -> set[str]:
-    """The `_LISTED_KEYS` each checked-out submodule defines.
-
-    Those are its filter and merge drivers, Git LFS programs and configured
-    hooks, which `harden_repo` disarms (`_override`) as it does the opened
-    repository's own.
-
-    `git_add ["."]` and `git_checkout` make git run `git status` inside a
-    checked-out submodule, under the submodule's own configuration, where a
-    filter driver its `.gitattributes` selects would run. The overrides are
-    inherited by that nested git, so emptying the drivers by name works there
-    too once their names are known. A submodule is found at each gitlink in
-    the index, then inside it at each of its own, the way git descends: by
-    the type bits of each entry's mode, as git tests them, and each gitlink's
-    path taken from the working tree git uses for the index that lists it,
-    which a repository's `core.worktree` can move away from its directory.
-    A sparse index is listed without expanding it (`--sparse`), as the
-    nested git reads it, so an expansion that would fail leaves nothing out;
-    git older than 2.35, which cannot list it that way, is refused for an
-    index `index.sparse` marks sparse, and for any index it fails to list.
-    An index git lists only in part (reported on stderr) is refused, since
-    the gitlinks it leaves out could still be checked out.
-    Listing them runs only `git config` and `git ls-files`, which start no
-    program. Each submodule is opened the way the nested git opens it, with
-    `GIT_DIR=.git` in its directory, so no upward search or ownership check
-    makes the two disagree. A submodule whose configuration git cannot
-    read, or (on git 2.35 or later) whose index it cannot read, is skipped:
-    the nested git cannot read it either, and stops before it runs anything
-    there.
-
-    Raises `git.GitError` when a checked-out submodule is found and git is
-    older than `_MIN_SUBMODULE_GIT`, whose nested git would not inherit the
-    overrides. Without one, git never runs inside a submodule, so older git
-    is fine. Raises it too when a checked-out submodule declares a promisor
-    remote and git is too old to honor GIT_NO_LAZY_FETCH
-    (`_refuse_promisor_remote`), as for the opened repository.
-    """
-    drivers: set[str] = set()
-    if repo.working_tree_dir is None:
-        return drivers
-    top = _toplevel(repo.git)
-    if top is None:
-        return drivers  # no working tree: git looks inside no submodule
-    # The opened repository's own index, then each submodule's.
-    pending = [(top, repo.git)]
-    seen: set[Path] = set()
-    while pending:
-        top, top_git = pending.pop()
-        sparse_aware = repo.git.version_info[:2] >= _MIN_SPARSE_GIT
-        if not sparse_aware and _is_true(top_git, "index.sparse"):
-            raise git.GitError(
-                f"Git 2.35 or later is required for '{top}', whose index is "
-                "sparse: older git cannot list it as the git it runs inside "
-                "a submodule reads it"
-            )
-        try:
-            # -z prints `<mode> <object> <stage>\t<path>\0` for each entry.
-            # The whole index, with paths from the top of the working tree,
-            # wherever in it git runs; `:/` keeps its meaning whatever
-            # GIT_LITERAL_PATHSPECS says.
-            _, listing, errors = top_git(no_literal_pathspecs=True).ls_files(
-                "-z",
-                "--stage",
-                "--full-name",
-                *(["--sparse"] if sparse_aware else []),
-                "--",
-                ":/",
-                with_extended_output=True,
-            )
-        except git.GitCommandError as e:
-            if sparse_aware:
-                continue  # an index git cannot read
-            # Older git expands a sparse index to list it, and the index
-            # itself, not only `index.sparse`, can mark it sparse; the nested
-            # git reads it without expanding, so a failure here proves nothing.
-            raise git.GitError(
-                f"The index of '{top}' could not be listed by this Git, which "
-                "is older than 2.35, so its submodules cannot be checked; "
-                "Git 2.35 or later lists it"
-            ) from e
-        if any(line.startswith(("error:", "fatal:")) for line in errors.splitlines()):
-            # git can list part of an index and still exit 0, so entries may
-            # be missing that the nested git still sees.
-            raise git.GitError(
-                f"The index of '{top}' could not be read in full, so its "
-                f"submodules cannot be checked: {errors.strip()}"
-            )
-        for entry in listing.split("\0"):
-            info, _, path = entry.partition("\t")
-            mode = info.partition(" ")[0]
-            # Git takes any mode whose type bits are a gitlink's as one
-            # (S_ISGITLINK), whatever the other bits say.
-            if not mode or (int(mode, 8) & 0o170000) != 0o160000:
-                continue
-            submodule = top / path
-            if not (submodule / ".git").exists():
-                continue  # not checked out: git does not look inside
-            if repo.git.version_info[:2] < _MIN_SUBMODULE_GIT:
-                raise git.GitError(
-                    "Git 2.33 or later is required for a repository with a "
-                    "checked-out submodule: older git does not pass the "
-                    "configuration overrides to the git it runs inside one"
-                )
-            resolved = submodule.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            # The nested git runs with GIT_DIR=.git in the submodule.
-            sub_git = git.Git(submodule)
-            sub_git.update_environment(**repo.git.environment(), GIT_DIR=".git")
-            try:
-                listed = sub_git.config(
-                    "--show-scope", "-z", "--get-regexp", _LISTED_KEYS
-                )
-            except git.GitCommandError:
-                continue  # not a repository git can open, or nothing listed
-            fields = listed.split("\0")
-            for scope, field in zip(fields[0::2], fields[1::2]):
-                key = field.partition("\n")[0]
-                if key != "core.hookspath" and scope not in _TRUSTED_SCOPES:
-                    drivers.add(key)
-            # The nested git fetches a missing object from the submodule's
-            # own promisor remote just as the opened repository's would.
-            if not _honors_no_lazy_fetch(repo.git.version_info):
-                _refuse_promisor_remote(
-                    sub_git,
-                    os.path.relpath(submodule, repo.working_tree_dir).replace(
-                        os.sep, "/"
-                    ),
-                )
-            # Its own gitlinks are found where its working tree is.
-            sub_top = _toplevel(sub_git)
-            if sub_top is not None:
-                pending.append((sub_top, sub_git))
-    return drivers
 
 
 # The include directives (`include.path`, `includeIf.<condition>.path`) in a
@@ -760,63 +445,19 @@ def _refuse_includes_git_writes(repo: git.Repo, tracked: _Tracked | None) -> Non
 
 
 def harden_repo(repo: git.Repo) -> None:
-    """Keep every git command run for `repo` from running a program it names.
+    """Set `OUTPUT_CONFIG` on `repo`'s git, then refuse what a write could change.
 
-    Sets `HARDENED_CONFIG` and `_LFS_ENV` on the repository's git, then reads
-    which filter and merge drivers, Git LFS programs and configured hooks
-    (`_LISTED_KEYS`) the
-    repository's own configuration (its `.git/config`,
-    a worktree's `config.worktree`, and files they include) defines, and
-    overrides each with an empty command, or turns the hook off
-    (`_override`). The same read checks that git
-    applied the overrides: git older than 2.31 ignores GIT_CONFIG_COUNT, and
-    is refused rather than run unprotected; so is git older than 2.33 for a
-    repository with a checked-out submodule (`_submodule_drivers`). Lazy
-    fetching is turned off (GIT_NO_LAZY_FETCH). A repository whose own
-    configuration includes a file a git command can write is refused
-    (`_refuse_includes_git_writes`), as is one whose configuration file is a
-    link or a tracked path (`_refuse_config_git_writes`), and a repository
-    with a promisor remote, or a checked-out submodule with one, is refused
-    on a git too old to honor that (`_PROMISOR_KEYS`).
+    The refusals, of a repository whose own configuration includes a file a
+    git command can write (`_refuse_includes_git_writes`) or whose
+    configuration file is a link or a tracked path
+    (`_refuse_config_git_writes`), are the configuration-write checks #5843
+    removes; the program overrides they kept in force are gone (#5842).
     """
-    entries = list(HARDENED_CONFIG)
-    repo.git.update_environment(
-        GIT_NO_LAZY_FETCH="1", **_LFS_ENV, **_config_env(entries)
-    )
-    try:
-        listed = repo.git.config("--show-scope", "-z", "--get-regexp", _LISTED_KEYS)
-    except git.GitCommandError as e:
-        # Exit 1 is "nothing matched", which a git that applied the
-        # overrides never reports, since core.hooksPath always matches.
-        if e.status != 1:
-            raise
-        listed = ""
-    applied = False
-    drivers: set[str] = set()
-    # -z prints `<scope>\0<key>\n<value>\0` for each entry.
-    fields = listed.split("\0")
-    for scope, entry in zip(fields[0::2], fields[1::2]):
-        key, _, value = entry.partition("\n")
-        if key == "core.hookspath":
-            applied = applied or (scope == "command" and value == os.devnull)
-        elif scope not in _TRUSTED_SCOPES:
-            drivers.add(key)
-    if not applied:
-        raise git.GitError(
-            "Git 2.31 or later is required: this git ignores the configuration "
-            "overrides that keep a repository's own configuration from running "
-            "programs"
-        )
+    repo.git.update_environment(**_config_env(OUTPUT_CONFIG))
     tracked = _Tracked(repo) if repo.working_tree_dir is not None else None
     if tracked is not None:
         _refuse_config_git_writes(repo, tracked)
     _refuse_includes_git_writes(repo, tracked)
-    drivers |= _submodule_drivers(repo)
-    if drivers:
-        entries += sorted({_override(key) for key in drivers})
-        repo.git.update_environment(**_config_env(entries))
-    if not _honors_no_lazy_fetch(repo.git.version_info):
-        _refuse_promisor_remote(repo.git)
 
 
 def git_status(repo: git.Repo) -> str:
@@ -962,8 +603,9 @@ def git_commit(
             (git_dir / name).unlink(missing_ok=True)
         autostash_note = _apply_merge_autostash(repo, allowed_repository)
     else:
-        # skip_hooks: GitPython runs the repository's hooks itself, ignoring
-        # the core.hooksPath override (`harden_repo`).
+        # skip_hooks: GitPython would run the repository's commit hooks
+        # itself; git_commit has never run them, and whether it should, as
+        # `git commit` does, is a separate decision from #5839.
         commit = repo.index.commit(
             message,
             skip_hooks=True,
@@ -1548,9 +1190,9 @@ def git_merge(
     # choose fast-forwarding, --commit and --no-squash make a merge that
     # succeeds a completed one that moves HEAD, and --no-edit keeps git from
     # opening an editor for the message. --no-gpg-sign and
-    # --no-verify-signatures keep `gpg.program` from running whatever asks
-    # for it (see `_LISTED_KEYS`), and --no-log keeps the message from
-    # listing (and verifying) a signed tag of the merged commit.
+    # --no-verify-signatures keep the merge from waiting on a signing or
+    # verification prompt the model cannot answer, and --no-log keeps the
+    # message to the one line below, without a list of the merged commits.
     # --no-overwrite-ignore refuses to replace an ignored local file (a
     # `.env`, say) that the source tracks: `is_dirty()` cannot see one, and
     # git would overwrite it unrecoverably. Git honors it only on a
@@ -2064,8 +1706,7 @@ def validate_opened_repo(
     git_dirs = [Path(git_dir), Path(repo.git_dir)]
     common_dirs = [Path(common_dir), Path(repo.common_dir)]
     # The server reads the repository through GitPython too (its working
-    # tree, which `_submodule_drivers` walks, and its object store), so both
-    # must have opened the same one.
+    # tree and its object store), so both must have opened the same one.
     for used, seen in (git_dirs, common_dirs):
         if used.resolve() != seen.resolve():
             raise ValueError(
@@ -2406,9 +2047,8 @@ def _check_outside_path_settings(
     it (`_outside_path_setting`).
 
     Git also runs inside each checked-out submodule, under the submodule's
-    own configuration (see `_submodule_drivers`), so each one, and each one
-    inside it, is held to the same rule. A submodule is found the way
-    `_submodule_drivers` finds it, at each gitlink in the index whose
+    own configuration, so each one, and each one inside it, is held to the
+    same rule. A submodule is found at each gitlink in the index whose
     directory has a `.git`, and opened as the nested git opens it
     (`GIT_DIR=.git`). One whose configuration or index git cannot read is
     refused: the nested git would stop there with an error naming what it
@@ -2820,8 +2460,8 @@ def _check_git_dir_contents(
       (`is_junction()` exists only from Python 3.12): an ordinary directory
       resolves to itself, inside the directory being walked, and passes.
 
-    `hooks` gets no exemption: no hook runs (`HARDENED_CONFIG`), but git
-    writes through a `hooks` link like any other (a reflog, when `logs`
+    `hooks` gets no exemption: git writes through a `hooks` link like any
+    other, not only when it runs a hook (a reflog, when `logs`
     leads back into the git directory and a branch is named `hooks`).
 
     A link or directory that is allowed is walked where it resolves, since
@@ -3296,7 +2936,8 @@ class _LiteralGit(git.Git):
 
         They describe where this repository is (`_pin_git_locations`), so
         they are not reported by `environment()`: a git run for another
-        repository built from it (`_submodule_drivers`) must not inherit them.
+        repository built from it (a submodule's, in
+        `_check_outside_path_settings`) must not inherit them.
         """
         self.update_environment(**variables)
         self._pinned |= frozenset(variables)
@@ -3439,8 +3080,8 @@ def create_server(repository: Path | None) -> MCPServer:
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
         try:
             refuse_outside_includes(repo, path, repository)
-            # First, so that no git command run for the repository, the
-            # confinement checks' included, runs a program it names.
+            # First, so that every git command run for the repository, the
+            # confinement checks' included, runs under `OUTPUT_CONFIG`.
             harden_repo(repo)
             _pin_git_locations(repo, repository)
             validate_opened_repo(repo, path, repository)
