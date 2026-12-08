@@ -17,8 +17,6 @@ the repository's store. Without `--repository`, alternates keep working,
 since a `--shared` or `--reference` clone is a supported repository there.
 """
 
-import os
-import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -209,39 +207,6 @@ def private_store_seen_by(
 
     with mock.patch.object(server, tool_function, recording):
         yield
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32" or os.geteuid() == 0,
-    reason="needs a directory that chmod can make unwritable",
-)
-async def test_restricted_server_works_on_a_store_it_cannot_write(
-    test_repository: git.Repo,
-):
-    root = root_of(test_repository)
-    objects = objects_of(test_repository)
-    seen: dict[str, set[str]] = {}
-    objects.chmod(0o555)
-    try:
-        for tool, arguments, expected in [
-            ("git_status", {}, "Repository status"),
-            ("git_log", {}, "initial commit"),
-            ("git_show", {"revision": "HEAD:test.txt"}, "test"),
-            # A tool that writes but adds no object: the loose-object
-            # directories it cannot create are left out.
-            ("git_create_branch", {"branch_name": "side"}, "side"),
-        ]:
-            with private_store_seen_by("git_create_branch", seen):
-                result = await call(root, tool, {"repo_path": str(root)} | arguments)
-            assert result["isError"] is False, (tool, result)
-            assert expected in result["content"][0]["text"]
-        # Each directory the write call could not create is held by a file,
-        # so a write into it fails instead of landing in the private store.
-        missing = {f"{i:02x}" for i in range(256)} - {p.name for p in objects.iterdir()}
-        assert missing
-        assert missing <= seen["git_create_branch"]
-    finally:
-        objects.chmod(0o755)
 
 
 async def test_restricted_calls_leave_no_object_directory_behind(

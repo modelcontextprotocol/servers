@@ -18,7 +18,6 @@ back over the wire, except the unit tests of the helpers at the end.
 """
 
 import os
-import stat
 import sys
 from pathlib import Path
 
@@ -89,30 +88,6 @@ def outside(tmp_path: Path) -> Path:
     path.parent.mkdir()
     path.write_text(OUTSIDE_TEXT)
     return path
-
-
-async def test_outside_attributes_file_is_refused_on_a_failing_merge(
-    tmp_path: Path, outside: Path
-):
-    root = tmp_path / "repo"
-    blocked_merge(root).git.config("core.attributesFile", str(outside))
-    result = await merge(root)
-    assert result["isError"] is True
-    assert MARKER not in text_of(result)
-    assert "core.attributesFile" in text_of(result)
-    assert "outside the allowed repository" in text_of(result)
-
-
-async def test_tilde_attributes_file_is_expanded_and_refused(
-    tmp_path: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("HOME", str(outside.parent))
-    root = tmp_path / "repo"
-    blocked_merge(root).git.config("core.attributesFile", "~/file")
-    result = await merge(root)
-    assert result["isError"] is True
-    assert MARKER not in text_of(result)
-    assert "core.attributesFile" in text_of(result)
 
 
 async def test_global_settings_outside_are_accepted(
@@ -209,35 +184,6 @@ async def call(root: Path, tool: str, **arguments: object) -> dict[str, object]:
         return wire(
             await session.call_tool(tool, {"repo_path": str(root), **arguments})
         )
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32" or os.geteuid() == 0,
-    reason="needs a file the server cannot read",
-)
-async def test_a_submodules_outside_attributes_file_is_refused(
-    tmp_path: Path, outside: Path
-):
-    repo, sub = with_submodule(tmp_path)
-    root = Path(repo.working_dir)
-    git.Git(sub).config("core.attributesFile", str(outside))
-    # A same-size change in the submodule makes git compare its contents,
-    # reading attributes there; the unreadable file makes `git add` fail
-    # after it has.
-    text = (sub / "test.txt").read_text()
-    (sub / "test.txt").write_text(text.upper())
-    (root / "y.txt").write_text("y\n")
-    unreadable = root / "z.txt"
-    unreadable.write_text("z\n")
-    unreadable.chmod(0)
-    try:
-        result = await call(root, "git_add", files=["."])
-    finally:
-        unreadable.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    assert result["isError"] is True
-    assert MARKER not in text_of(result)
-    assert "submodule at 'sub'" in text_of(result)
-    assert "core.attributesFile" in text_of(result)
 
 
 async def test_a_submodule_setting_inside_is_accepted(tmp_path: Path):
@@ -368,28 +314,3 @@ def test_a_global_include_is_not_read(
 
 
 # Through the server: the include refusal comes before any git reads the configuration.
-
-
-async def test_the_check_after_a_checkout_refuses_an_include_it_writes(
-    tmp_path: Path, outside: Path
-):
-    # The configuration includes a tracked file, which the checkout
-    # rewrites to include one outside: the check after the write stops the
-    # call before any other git command reads it.
-    root = tmp_path / "repo"
-    repo = make_repo(root)
-    (root / "inc.cfg").write_text("[x]\n\ty = 1\n")
-    repo.index.add(["inc.cfg"])
-    repo.index.commit("inc")
-    repo.git.checkout("-q", "-b", "other")
-    (root / "inc.cfg").write_text(f"[include]\n\tpath = {outside.as_posix()}\n")
-    repo.index.add(["inc.cfg"])
-    repo.index.commit("other")
-    repo.git.checkout("-q", "main")
-    repo.git.config("include.path", "../inc.cfg")
-    result = await call(root, "git_checkout", branch_name="other")
-    assert result["isError"] is True
-    assert "no longer passes the --repository check" in text_of(result)
-    assert "includes configuration from a file outside" in text_of(result)
-    assert "bad config line" not in text_of(result)
-    assert str(outside) not in text_of(result)

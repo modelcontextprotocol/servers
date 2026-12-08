@@ -9,7 +9,6 @@ from conftest import connect, make_repo, wire
 from git.exc import BadName
 from mcp.server import Server
 
-from mcp_server_git import server
 from mcp_server_git.server import (
     OUTPUT_CONFIG,
     _apply_merge_autostash,
@@ -634,12 +633,15 @@ def test_git_commit_reapplies_the_autostash_quietly(repo):
     # Without -q, `git stash apply` ends by running `git status`, whose
     # output the reply does not use.
     _start_autostash_merge(repo, "line 1\nline 2\nline 3\nline 4\nline 5\nq\n")
+    real = git.Git._call_process
     with mock.patch.object(
-        server, "_rewrite_tree", wraps=server._rewrite_tree
-    ) as rewrite:
+        git.Git, "_call_process", autospec=True, side_effect=real
+    ) as calls:
         _apply_merge_autostash(repo)
-    ((args, _),) = [c for c in rewrite.call_args_list if c.args[1] == "stash"]
-    assert args[1:3] == ("stash", "apply") and "-q" in args
+    (args,) = [
+        c.args[1:] for c in calls.call_args_list if c.args[1:3] == ("stash", "apply")
+    ]
+    assert "-q" in args
 
 
 def _stash_with_untracked(repo: git.Repo) -> str:

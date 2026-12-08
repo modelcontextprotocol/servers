@@ -57,43 +57,6 @@ def has_shared_file(directory: Path) -> bool:
     return any(p.stat().st_nlink > 1 for p in directory.rglob("*") if p.is_file())
 
 
-@pytest.mark.parametrize("entry", ["logs/HEAD", "logs/refs/heads/main"])
-async def test_hard_linked_reflog_is_refused(
-    tmp_path: Path, repo: git.Repo, entry: str
-):
-    root = root_of(repo)
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    reflog = Path(repo.git_dir).resolve() / entry
-    reflog.unlink()
-    os.link(outside, reflog)
-    (root / "new.txt").write_text("new\n")
-    repo.git.add("new.txt")
-    result = await call(
-        root, "git_commit", {"repo_path": str(root), "message": "payload"}
-    )
-    assert outside.read_text() == ORIGINAL
-    assert refuses(result, reflog), result
-
-
-async def test_hard_linked_reflog_is_refused_before_a_checkout(
-    tmp_path: Path, repo: git.Repo
-):
-    root = root_of(repo)
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    repo.git.branch("other")
-    reflog = Path(repo.git_dir).resolve() / "logs" / "HEAD"
-    reflog.unlink()
-    os.link(outside, reflog)
-    result = await call(
-        root, "git_checkout", {"repo_path": str(root), "branch_name": "other"}
-    )
-    assert outside.read_text() == ORIGINAL
-    assert refuses(result, reflog), result
-    assert repo.active_branch.name == "main"
-
-
 async def test_local_clone_is_accepted(tmp_path: Path, repo: git.Repo):
     # A local clone hard-links every file of the source's object store.
     repo.git.gc("-q")
@@ -162,38 +125,6 @@ async def test_links_without_shared_files_are_accepted(repo: git.Repo):
     (git_dir / "loop").symlink_to(git_dir, target_is_directory=True)
     result = await call(root, "git_status", {"repo_path": str(root)})
     assert result["isError"] is False, result
-
-
-@needs_symlinks
-async def test_worktree_git_dir_inside_an_object_store_is_not_exempt(
-    tmp_path: Path, repo: git.Repo
-):
-    # A linked worktree's git directory moved to `<common>/objects/nested`
-    # holds files git rewrites in place (`MERGE_MSG`); they are judged from
-    # that git directory, where they are not in a store.
-    root = root_of(repo)
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    nested = root / "nested"
-    repo.git.worktree("add", "-q", "-b", "wtb", str(nested))
-    git_dir = Path(repo.git_dir).resolve()
-    moved = git_dir / "objects" / "nested"
-    (git_dir / "worktrees" / "nested").rename(moved)
-    (nested / ".git").write_text(f"gitdir: {moved}\n")
-    (moved / "commondir").write_text("../..\n")
-    repo.git.branch("other")
-    os.link(outside, moved / "MERGE_MSG")
-    result = await call(
-        root,
-        "git_merge",
-        {
-            "repo_path": str(nested),
-            "source_branch": "other",
-            "fast_forward_only": False,
-        },
-    )
-    assert outside.read_text() == ORIGINAL
-    assert refuses(result, moved / "MERGE_MSG"), result
 
 
 @needs_symlinks

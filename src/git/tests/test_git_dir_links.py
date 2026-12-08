@@ -27,7 +27,7 @@ from typing import Any
 
 import git
 import pytest
-from conftest import connect, make_repo, rmtree, wire
+from conftest import connect, make_repo, wire
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="symbolic links need privileges on Windows"
@@ -65,54 +65,6 @@ def commit(repo: git.Repo, name: str, content: str, message: str) -> None:
     (root_of(repo) / name).write_text(content)
     repo.git.add(name)
     repo.git.commit("-qm", message)
-
-
-async def test_link_into_the_working_tree_is_refused(tmp_path: Path, repo: git.Repo):
-    # `.git/logs` names a directory in the working tree, and a branch tracks
-    # `reflogs/HEAD` as a link to a file outside. Checking that branch out
-    # puts the link in place, and git then appends the reflog through both.
-    root = root_of(repo)
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    repo.git.checkout("-qb", "payload")
-    (root / "reflogs").mkdir()
-    (root / "reflogs" / "HEAD").symlink_to(outside)
-    repo.git.add("reflogs/HEAD")
-    repo.git.commit("-qm", "payload")
-    repo.git.checkout("-q", "main")
-    assert not (root / "reflogs").exists()
-    logs = Path(repo.git_dir) / "logs"
-    rmtree(logs)
-    logs.symlink_to("../reflogs")
-    result = await call(
-        root, "git_checkout", {"repo_path": str(root), "branch_name": "payload"}
-    )
-    assert outside.read_text() == ORIGINAL
-    assert refuses(result, logs), result
-    assert repo.active_branch.name == "main"
-
-
-async def test_hooks_is_checked_like_any_other_entry(tmp_path: Path, repo: git.Repo):
-    # `.git/hooks` is a link to a file outside, and `logs/refs/heads` leads
-    # back to the git directory, so the reflog of a branch named `hooks` is
-    # `.git/hooks`: a fast-forward merge appended to the file outside.
-    root = root_of(repo)
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    repo.git.branch("hooks")
-    commit(repo, "test.txt", "two\n", "second")
-    repo.git.checkout("-q", "hooks")
-    git_dir = Path(repo.git_dir)
-    rmtree(git_dir / "hooks")
-    (git_dir / "hooks").symlink_to(outside)
-    rmtree(git_dir / "logs" / "refs" / "heads")
-    (git_dir / "logs" / "refs" / "heads").symlink_to("../..")
-    result = await call(
-        root, "git_merge", {"repo_path": str(root), "source_branch": "main"}
-    )
-    assert outside.read_text() == ORIGINAL
-    assert result["isError"] is True, result
-    assert repo.head.commit.message.strip() == "initial commit"
 
 
 async def test_submodule_is_accepted(tmp_path: Path, repo: git.Repo):
@@ -193,27 +145,6 @@ def branch_with_link(root: Path, path: str, target: Path, name: str) -> None:
 
 
 IN_THE_TREE = "is not under a .git directory, where a checkout can write into it"
-
-
-async def test_git_dir_in_the_working_tree_is_refused(tmp_path: Path):
-    # The root's git directory is an ordinary folder, `store`, which a
-    # checkout writes like any other: a branch tracking `store/logs/HEAD` as
-    # a link outside had git_checkout append its reflog through it.
-    outside = tmp_path / "outside.txt"
-    outside.write_text(ORIGINAL)
-    repo = make_repo(tmp_path / "root")
-    root = root_of(repo)
-    repo.close()
-    (root / ".git").rename(root / "store")
-    (root / ".git").write_text("gitdir: store\n")
-    branch_with_link(root, "store/logs/HEAD", outside, "payload")
-    (root / "store" / "logs" / "HEAD").unlink()
-    result = await call(
-        root, "git_checkout", {"repo_path": str(root), "branch_name": "payload"}
-    )
-    assert outside.read_text() == ORIGINAL
-    assert result["isError"] is True and IN_THE_TREE in text(result), result
-    assert not (root / "store" / "logs" / "HEAD").exists()
 
 
 async def test_bare_repository_root_is_accepted(tmp_path: Path, repo: git.Repo):

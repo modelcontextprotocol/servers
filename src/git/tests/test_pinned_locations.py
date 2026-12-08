@@ -111,65 +111,6 @@ def text_of(result: dict[str, Any]) -> str:
     return "\n".join(block["text"] for block in result["content"])
 
 
-async def test_a_checkout_stays_inside_when_core_worktree_is_set_after_the_check(
-    repo: git.Repo, outside: Path, monkeypatch: pytest.MonkeyPatch
-):
-    root = root_of(repo)
-    repo.git.checkout("-b", "extra")
-    (root / "extra.txt").write_text("extra\n", newline="\n")
-    repo.git.add("extra.txt")
-    repo.git.commit("-m", "extra")
-    repo.git.checkout("main")
-    config = Path(repo.git_dir) / "config"
-    done = rewrite_after_check(monkeypatch, set_worktree(config, outside))
-
-    result = await call(
-        root, "git_checkout", {"repo_path": str(root), "branch_name": "extra"}
-    )
-
-    assert done, "the configuration was never rewritten"
-    assert not (outside / "extra.txt").exists()
-    assert (outside / "test.txt").read_text() == MARKER
-    assert result["isError"] is False, result
-    assert text_of(result) == "Switched to branch 'extra'"
-    assert (root / "extra.txt").read_text() == "extra\n"
-
-
-async def test_a_checked_out_submodule_still_works_under_the_pin(
-    repo: git.Repo, outside: Path, monkeypatch: pytest.MonkeyPatch
-):
-    # Git runs a nested git inside the submodule for `git add .` and the
-    # checkout; it must find the submodule's own repository there, not the
-    # pinned superproject.
-    root = root_of(repo)
-    inner = make_repo(root / "sm")
-    repo.git.update_index(
-        "--add", "--cacheinfo", f"160000,{inner.head.commit.hexsha},sm"
-    )
-    repo.git.commit("-m", "add sm")
-    repo.git.branch("other")
-    (root / "sm" / "test.txt").write_text("changed\n", newline="\n")
-    inner.git.commit("-qam", "moved")
-    moved = inner.head.commit.hexsha
-    inner.close()
-    config = Path(repo.git_dir) / "config"
-    put_back = restore(config)
-    done = rewrite_after_check(monkeypatch, set_worktree(config, outside))
-
-    add = await call(root, "git_add", {"repo_path": str(root), "files": ["."]})
-    put_back()
-    checkout = await call(
-        root, "git_checkout", {"repo_path": str(root), "branch_name": "other"}
-    )
-    put_back()
-
-    assert len(done) >= 2, "the configuration was not rewritten for each call"
-    assert add["isError"] is False, add
-    assert repo.git.ls_files("--stage", "sm").split()[1] == moved
-    assert checkout["isError"] is False, checkout
-    assert sorted(p.name for p in outside.iterdir()) == ["only-outside.txt", "test.txt"]
-
-
 async def test_a_submodule_whose_git_dir_sets_core_worktree_still_works(
     tmp_path: Path, repo: git.Repo
 ):

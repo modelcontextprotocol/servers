@@ -320,9 +320,7 @@ def _commit_date(repo: git.Repo, role: str) -> str | None:
     return f"{timestamp} {offset}"
 
 
-def git_commit(
-    repo: git.Repo, message: str, *, allowed_repository: Path | None = None
-) -> str:
+def git_commit(repo: git.Repo, message: str) -> str:
     # repo.index.commit() writes a tree unconditionally, so without this check
     # a caller that forgot to stage gets a hash back for an empty commit and no
     # way to tell it apart from a real one.
@@ -351,7 +349,7 @@ def git_commit(
         )
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
-        autostash_note = _apply_merge_autostash(repo, allowed_repository)
+        autostash_note = _apply_merge_autostash(repo)
     else:
         # skip_hooks: GitPython would run the repository's commit hooks
         # itself; git_commit has never run them, and whether it should, as
@@ -372,9 +370,7 @@ _AUTOSTASH_KEPT = (
 )
 
 
-def _apply_merge_autostash(
-    repo: git.Repo, allowed_repository: Path | None = None
-) -> str:
+def _apply_merge_autostash(repo: git.Repo) -> str:
     """Reapply a `git merge --autostash` stash, as `git commit` does.
 
     Mirrors git's sequencer: apply the stash, store it in the stash list if
@@ -407,17 +403,9 @@ def _apply_merge_autostash(
             'in the stash; run "git stash pop" or "git stash drop" at any time.'
         )
     try:
-        # Through _rewrite_tree, which checks the repository again after the
-        # write. -q: without it, `git stash apply` ends by printing
-        # `git status`, which the reply does not use.
-        _rewrite_tree(
-            repo,
-            "stash",
-            "apply",
-            "-q",
-            stash_oid,
-            allowed_repository=allowed_repository,
-        )
+        # -q: without it, `git stash apply` ends by printing `git status`,
+        # which the reply does not use.
+        repo.git.stash("apply", "-q", stash_oid)
         note = "\nApplied autostash."
     except git.GitCommandError:
         repo.git.stash("store", "-m", "autostash", "-q", stash_oid)
@@ -566,56 +554,7 @@ def git_create_branch(
     return f"Created branch '{branch_name}' from {base_label}"
 
 
-def _rewrite_tree(
-    repo: git.Repo,
-    command: str,
-    *args: str,
-    allowed_repository: Path | None = None,
-    config: str | None = None,
-) -> str:
-    """Run `git <command> <args>`, which writes the working tree, then re-check.
-
-    `config`, a `name=value`, is passed as `git -c` for this command only.
-
-    Under `--repository` (`allowed_repository`), `open_repo` checked where the
-    repository's configuration and directories lead before the write, and the
-    write can change them: a checkout can rewrite a file the configuration
-    includes so that it includes one outside (#5599), or change what the Git
-    directory and the index hold. `_pin_git_locations` keeps configuration
-    read later from moving the directories, but not from naming outside
-    files. So `refuse_outside_includes` and `validate_opened_repo` run again,
-    whether or not the command failed (a failed merge has written files too,
-    and its cleanup runs git next), the include check first so that no git
-    command of the confinement check reads an outside file. A repository that
-    no longer passes stops the call with a `GitError`, which a caller's
-    `except GitCommandError` cleanup does not catch: no git command can be
-    trusted to stay inside, the cleanup included, so the tree stays as
-    written. These checks are the repository-content confinement #5844
-    removes.
-    """
-    try:
-        runner = repo.git(c=config) if config is not None else repo.git
-        return getattr(runner, command)(*args)
-    finally:
-        if allowed_repository is not None:
-            try:
-                refuse_outside_includes(
-                    repo, Path(repo.working_dir), allowed_repository
-                )
-                validate_opened_repo(repo, Path(repo.working_dir), allowed_repository)
-            except (ValueError, OSError, git.GitError) as e:
-                raise git.GitError(
-                    f"Stopped: after git {command} changed the working tree, the "
-                    "repository no longer passes the --repository check. The "
-                    f"working tree was left as git {command} wrote it (a merge may "
-                    "still be in progress), and no further git command was run: "
-                    f"{e}"
-                ) from e
-
-
-def git_checkout(
-    repo: git.Repo, branch_name: str, *, allowed_repository: Path | None = None
-) -> str:
+def git_checkout(repo: git.Repo, branch_name: str) -> str:
     # Defense in depth: reject branch names starting with '-' to prevent flag injection,
     # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
     if branch_name.startswith("-"):
@@ -638,9 +577,7 @@ def git_checkout(
     # --quiet: without it, git checks each checked-out submodule of the new
     # branch for local changes, running git inside it under its own
     # configuration; the reply below does not use git's output.
-    _rewrite_tree(
-        repo, "checkout", "--quiet", branch_name, allowed_repository=allowed_repository
-    )
+    repo.git.checkout("--quiet", branch_name)
     # rev_parse accepts any revision, so branch_name may have been a sha, tag or
     # remote-tracking ref rather than a branch. Report what actually happened instead of
     # claiming a branch switch; a detached HEAD is easy to commit onto by mistake.
@@ -658,12 +595,7 @@ def _git_stderr(error: git.GitCommandError) -> str:
     return message or str(error)
 
 
-def _merge_failure(
-    repo: git.Repo,
-    error: git.GitCommandError,
-    what: str,
-    allowed_repository: Path | None = None,
-) -> str:
+def _merge_failure(repo: git.Repo, error: git.GitCommandError, what: str) -> str:
     """Why `git merge` failed, after undoing whatever it left behind.
 
     A merge that stops on conflicts, or fails to write its merge commit,
@@ -681,8 +613,7 @@ def _merge_failure(
     conflicts = _git_text(
         repo, "diff", _NO_SUBMODULE_STATUS, "--name-only", "--diff-filter=U"
     ).splitlines()
-    # Through _rewrite_tree, which checks the repository again after the write.
-    _rewrite_tree(repo, "merge", "--abort", allowed_repository=allowed_repository)
+    repo.git.merge("--abort")
     if conflicts:
         return (
             f"{what} stopped on conflicts in: {', '.join(conflicts)}. {unchanged} "
@@ -821,8 +752,6 @@ def git_merge(
     repo: git.Repo,
     source_branch: str,
     fast_forward_only: bool = True,
-    *,
-    allowed_repository: Path | None = None,
 ) -> str:
     """Merge `source_branch` into the current branch, or change nothing.
 
@@ -832,9 +761,6 @@ def git_merge(
     The conflicts are reported for the caller to resolve by hand. By default
     only a fast-forward is allowed; `fast_forward_only=False` lets git create
     a merge commit when the branches have diverged.
-
-    `allowed_repository` is the `--repository` the call was opened under,
-    checked again after each write to the working tree (`_rewrite_tree`).
     """
     # Defense in depth: reject sources starting with '-' to prevent flag
     # injection, even if a malicious ref with that name exists.
@@ -927,9 +853,8 @@ def git_merge(
                 "them first."
             )
     try:
-        _rewrite_tree(
-            repo,
-            "merge",
+        # The `-c` goes before the subcommand, for this one command only.
+        repo.git(c="merge.directoryRenames=false").merge(
             mode,
             "--commit",
             "--no-squash",
@@ -941,11 +866,9 @@ def git_merge(
             "-m",
             f"Merge '{source_branch}' into '{target}'",
             source.hexsha,
-            allowed_repository=allowed_repository,
-            config="merge.directoryRenames=false",
         )
     except git.GitCommandError as e:
-        raise ValueError(_merge_failure(repo, e, what, allowed_repository)) from e
+        raise ValueError(_merge_failure(repo, e, what)) from e
     merged = repo.head.commit
     if fast_forward:
         return f"Fast-forwarded '{target}' to '{source_branch}' ({merged.hexsha[:7]})"
@@ -2755,39 +2678,20 @@ def create_server(repository: Path | None) -> MCPServer:
             "will be refused"
         )
 
-    def open_repo(repo_path: str, *, check_contents: bool = True) -> git.Repo:
+    def open_repo(repo_path: str) -> git.Repo:
+        """Open the repository a call names, once its path passes the check.
+
+        Only the path the call names is checked (`validate_repo_path`): the
+        repository is trusted the way git trusts it, so where its own
+        contents lead is git's business (#5844).
+        """
         path = Path(repo_path)
         validate_repo_path(path, repository)
         # Opened at exactly the path checked above. GitPython expands a leading
         # `~` in a relative path whatever `expand_vars` says, so it is made
         # absolute first, which leaves nothing for it to expand.
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
-        if not check_contents:
-            # A read-only tool or a prompt: the repository is trusted the way
-            # git trusts it, so only the path the call names is checked
-            # (#5844). The write tools follow.
-            configure_repo(repo)
-            return repo
-        try:
-            refuse_outside_includes(repo, path, repository)
-            # First, so that every git command run for the repository, the
-            # confinement checks' included, runs under `OUTPUT_CONFIG`.
-            configure_repo(repo)
-            _pin_git_locations(repo, repository)
-            validate_opened_repo(repo, path, repository)
-            if repository is not None:
-                # Last, once the directories it links to have been checked.
-                _read_own_objects_for_call(repo)
-                # Git takes a directory with no `objects` as a Git directory
-                # once GIT_OBJECT_DIRECTORY is set, so but for the pinned
-                # locations it could find a different repository than the one
-                # just configured and checked. Checked again under the variable
-                # every later command runs with, which also confirms git and
-                # GitPython still open the same repository.
-                validate_opened_repo(repo, path, repository)
-        except Exception:
-            repo.close()
-            raise
+        configure_repo(repo)
         return repo
 
     # Prompts (#5195): each embeds what the repository holds now in one user
@@ -2805,7 +2709,7 @@ def create_server(repository: Path | None) -> MCPServer:
             _GIT_LOCK,
             _one_call(),
             reported_as_invalid_params(),
-            open_repo(repo_path, check_contents=False) as repo,
+            open_repo(repo_path) as repo,
         ):
             return commit_message_prompt(repo)
 
@@ -2833,7 +2737,7 @@ def create_server(repository: Path | None) -> MCPServer:
             _GIT_LOCK,
             _one_call(),
             reported_as_invalid_params(),
-            open_repo(repo_path, check_contents=False) as repo,
+            open_repo(repo_path) as repo,
         ):
             return summarize_changes_prompt(repo, target)
 
@@ -2845,7 +2749,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def status(repo_path: RepoPath) -> str:
-        return f"Repository status:\n{git_status(open_repo(repo_path, check_contents=False))}"
+        return f"Repository status:\n{git_status(open_repo(repo_path))}"
 
     @server.tool(
         name=GitTools.DIFF_UNSTAGED.value,
@@ -2857,9 +2761,7 @@ def create_server(repository: Path | None) -> MCPServer:
     def diff_unstaged(
         repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
-        diff = git_diff_unstaged(
-            open_repo(repo_path, check_contents=False), context_lines
-        )
+        diff = git_diff_unstaged(open_repo(repo_path), context_lines)
         return f"Unstaged changes:\n{diff}"
 
     @server.tool(
@@ -2872,9 +2774,7 @@ def create_server(repository: Path | None) -> MCPServer:
     def diff_staged(
         repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
-        diff = git_diff_staged(
-            open_repo(repo_path, check_contents=False), context_lines
-        )
+        diff = git_diff_staged(open_repo(repo_path), context_lines)
         return f"Staged changes:\n{diff}"
 
     @server.tool(
@@ -2898,9 +2798,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ],
         context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
     ) -> str:
-        result = git_diff(
-            open_repo(repo_path, check_contents=False), target, context_lines
-        )
+        result = git_diff(open_repo(repo_path), target, context_lines)
         return f"Diff with {target}:\n{result}"
 
     @server.tool(
@@ -2915,7 +2813,7 @@ def create_server(repository: Path | None) -> MCPServer:
         repo_path: RepoPath,
         message: Annotated[str, Field(description="The commit message")],
     ) -> str:
-        return git_commit(open_repo(repo_path), message, allowed_repository=repository)
+        return git_commit(open_repo(repo_path), message)
 
     @server.tool(
         name=GitTools.ADD.value,
@@ -2996,7 +2894,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ] = None,
     ) -> str:
         entries = git_log(
-            open_repo(repo_path, check_contents=False),
+            open_repo(repo_path),
             max_count,
             start_timestamp,
             end_timestamp,
@@ -3057,9 +2955,7 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ],
     ) -> str:
-        return git_checkout(
-            open_repo(repo_path), branch_name, allowed_repository=repository
-        )
+        return git_checkout(open_repo(repo_path), branch_name)
 
     @server.tool(
         name=GitTools.MERGE.value,
@@ -3095,7 +2991,6 @@ def create_server(repository: Path | None) -> MCPServer:
             open_repo(repo_path),
             source_branch,
             fast_forward_only,
-            allowed_repository=repository,
         )
 
     @server.tool(
@@ -3118,7 +3013,7 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ],
     ) -> str:
-        return git_show(open_repo(repo_path, check_contents=False), revision)
+        return git_show(open_repo(repo_path), revision)
 
     @server.tool(
         name=GitTools.BRANCH.value,
@@ -3149,7 +3044,7 @@ def create_server(repository: Path | None) -> MCPServer:
         ] = None,
     ) -> str:
         return git_branch(
-            open_repo(repo_path, check_contents=False),
+            open_repo(repo_path),
             branch_type,
             contains,
             not_contains,
@@ -3170,7 +3065,7 @@ def create_server(repository: Path | None) -> MCPServer:
     def remote(
         repo_path: RepoPath,
     ) -> str:
-        return git_remote(open_repo(repo_path, check_contents=False))
+        return git_remote(open_repo(repo_path))
 
     return server
 

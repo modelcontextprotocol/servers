@@ -69,26 +69,6 @@ def link_index_outside(submodule: git.Repo, index: Path) -> None:
         f.write("changed\n")
 
 
-@needs_symlinks
-@pytest.mark.parametrize("files", [["."], ["sm"]])
-async def test_a_submodule_index_linked_outside_is_refused(
-    tmp_path: Path, repo: git.Repo, files: list[str]
-):
-    index = outside_index(tmp_path)
-    before = index.read_bytes()
-    sm = embed(repo, "sm")
-    link_index_outside(sm, index)
-    sm.close()
-    (root_of(repo) / "test.txt").write_text("more\n")
-
-    result = await call(
-        "git_add", {"repo_path": str(root_of(repo)), "files": files}, root_of(repo)
-    )
-
-    assert refused(result, LEADS_OUTSIDE, index.resolve()), result
-    assert index.read_bytes() == before
-
-
 def nest(repo: git.Repo) -> git.Repo:
     """A submodule `sm` of `repo` with its own submodule `inner`, both recorded.
 
@@ -100,28 +80,6 @@ def nest(repo: git.Repo) -> git.Repo:
     record_gitlink(repo, "sm", sm.head.commit.hexsha)
     repo.git.commit("-m", "add sm")
     return sm
-
-
-@needs_symlinks
-async def test_a_nested_submodule_index_linked_outside_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    index = outside_index(tmp_path)
-    before = index.read_bytes()
-    sm = nest(repo)
-    inner = git.Repo(root_of(sm) / "inner")
-    link_index_outside(inner, index)
-    inner.close()
-    sm.close()
-    # A change in the outer submodule too, so git looks inside it first.
-    (root_of(repo) / "sm" / "test.txt").write_text("changed\n")
-
-    result = await call(
-        "git_add", {"repo_path": str(root_of(repo)), "files": ["."]}, root_of(repo)
-    )
-
-    assert refused(result, LEADS_OUTSIDE, index.resolve()), result
-    assert index.read_bytes() == before
 
 
 async def test_a_checked_out_submodule_is_served(repo: git.Repo):
@@ -240,25 +198,6 @@ def moved_worktree(repo: git.Repo, index: Path, worktree: Path) -> None:
     sm.git.config("core.worktree", str(worktree))
     sm.close()
     (worktree / "test.txt").write_text("changed\n")
-
-
-@needs_symlinks
-@pytest.mark.parametrize("where", ["inside", "outside"])
-async def test_a_submodule_working_tree_elsewhere_is_refused(
-    tmp_path: Path, repo: git.Repo, where: str
-):
-    index = outside_index(tmp_path)
-    before = index.read_bytes()
-    worktree = (root_of(repo) if where == "inside" else tmp_path) / "elsewhere"
-    moved_worktree(repo, index, worktree)
-    (root_of(repo) / "test.txt").write_text("more\n")
-
-    result = await call(
-        "git_add", {"repo_path": str(root_of(repo)), "files": ["."]}, root_of(repo)
-    )
-
-    assert refused(result, WORKING_TREE_ELSEWHERE, worktree), result
-    assert index.read_bytes() == before
 
 
 async def test_a_linked_worktree_with_an_absorbed_submodule_is_served(
