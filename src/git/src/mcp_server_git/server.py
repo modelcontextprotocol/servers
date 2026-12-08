@@ -575,12 +575,13 @@ def _rewrite_tree(
     command: str,
     *args: str,
     allowed_repository: Path | None = None,
-    config: list[str] | None = None,
+    config: list[tuple[str, str]] | None = None,
 ) -> str:
     """Run `git <command> <args>`, which writes the working tree, then re-check.
 
-    Each `config` entry, a `name=value`, is passed as `git -c` for this
-    command only.
+    Each `config` entry, a `(name, value)`, is set for this command only,
+    through GIT_CONFIG_COUNT after the entries already set, so a name may
+    hold any character (`git -c` splits at the first `=`).
 
     Under `--repository` (`allowed_repository`), `open_repo` checked where the
     repository's configuration and directories lead before the write, and the
@@ -599,8 +600,14 @@ def _rewrite_tree(
     removes.
     """
     try:
-        runner = repo.git(c=config) if config else repo.git
-        return getattr(runner, command)(*args)
+        if not config:
+            return getattr(repo.git, command)(*args)
+        base = int(repo.git.environment().get("GIT_CONFIG_COUNT", "0"))
+        env = {"GIT_CONFIG_COUNT": str(base + len(config))}
+        for i, (key, value) in enumerate(config, start=base):
+            env[f"GIT_CONFIG_KEY_{i}"] = key
+            env[f"GIT_CONFIG_VALUE_{i}"] = value
+        return getattr(repo.git, command)(*args, env=env)
     finally:
         if allowed_repository is not None:
             try:
@@ -953,7 +960,10 @@ def git_merge(
             f"Merge '{source_branch}' into '{target}'",
             source.hexsha,
             allowed_repository=allowed_repository,
-            config=["merge.directoryRenames=false", f"branch.{target}.mergeOptions="],
+            config=[
+                ("merge.directoryRenames", "false"),
+                (f"branch.{target}.mergeOptions", ""),
+            ],
         )
     except git.GitCommandError as e:
         raise ValueError(_merge_failure(repo, e, what, allowed_repository)) from e
