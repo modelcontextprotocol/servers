@@ -721,7 +721,11 @@ async def test_a_repository_whose_configuration_is_tracked_is_served(
     (root / "inc.cfg").write_text("[user]\n\tname = Included\n", newline="\n")
     repo.index.add(["repo.cfg", "inc.cfg"])
     repo.index.commit("track the configuration")
-    repo.git.branch("feature")
+    repo.git.checkout("-b", "feature")
+    (root / "inc.cfg").write_text("[user]\n\tname = Changed\n", newline="\n")
+    repo.index.add(["inc.cfg"])
+    repo.index.commit("change the included configuration")
+    repo.git.checkout("main")
     config.unlink()
     os.symlink(root / "repo.cfg", config)
 
@@ -736,7 +740,7 @@ async def test_a_repository_whose_configuration_is_tracked_is_served(
         "content": [{"type": "text", "text": "Switched to branch 'feature'"}],
         "isError": False,
     }
-    assert repo.git.config("--get", "user.name") == "Included"
+    assert repo.git.config("--get", "user.name") == "Changed"
     repo.close()
 
 
