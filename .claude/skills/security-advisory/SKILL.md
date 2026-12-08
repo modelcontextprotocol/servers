@@ -170,8 +170,47 @@ this order:
    checkout or merge wrote. It stays in scope when **a tool call's
    arguments** reach outside `--repository`, inject an option, or make a
    tool's output expose a credential, or when the flaw is in a transport.
-   Out of scope here means **close** (step 3) with the reply below, never a
-   fix that adds hardening against repository content.
+   Out of scope here means **close** (step 3) with one of the replies below,
+   never a fix that adds hardening against repository content.
+
+   **Which reply.** Until the release that ships #5844, the git README
+   published to users still claims some of the hardening this model retires,
+   so a report of a bypass is a fair finding against what was documented
+   when it was filed. Such a report gets the **transition** reply, which says
+   so. A report filed after that release gets the **standing** reply. Until
+   the milestone merge to `main`, the new `SECURITY.md` and README wording
+   exist only on `v2/main`: link those copies
+   (`https://github.com/modelcontextprotocol/servers/blob/v2/main/SECURITY.md`
+   and `…/blob/v2/main/src/git/README.md#security-model`) rather than the
+   bare file names.
+
+   Transition reply (fill in what the report bypassed):
+
+   ```text
+   Thank you for this report. When you filed it, mcp-server-git's README did
+   claim <the boundary the report bypassed>, so this was a fair finding
+   against what we documented.
+
+   Since then we have changed the server's threat model, and reports like
+   this one were part of the reason: each fix for this class exposed another
+   bypass. Git itself makes no such promise: it treats the repository as
+   trusted, runs the programs its configuration and hooks name, and does not
+   consider a repository from an untrusted source safe to work in
+   (https://git-scm.com/docs/git#_security). mcp-server-git now follows the
+   same model. The repository is trusted; the model's tool-call arguments
+   are not.
+
+   In line with that, the next release of mcp-server-git removes the
+   hardening this report bypasses, along with the README's claim. The new
+   boundary is documented in SECURITY.md and in the server's README
+   ("Security model"). Since the server will no longer claim this boundary,
+   we are closing the report rather than fixing it, and no advisory will be
+   published for it. A tool call whose arguments reach outside
+   --repository, inject an option into a Git command or expose a credential
+   is still in scope, and we would welcome a report of any of those.
+   ```
+
+   Standing reply:
 
    ```text
    Thank you for the report. mcp-server-git follows Git's own security model:
