@@ -50,6 +50,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `message` (string): Commit message
    - Returns: Confirmation with new commit hash; an error if nothing is staged (as `git commit` without `--allow-empty`), except while a merge is in progress (`MERGE_HEAD` present), where git also allows an empty commit. While a merge is in progress the commit concludes it: its parents are `HEAD` and every `MERGE_HEAD` commit, and the merge state is cleared
+   - Refuses to conclude a merge that has an autostash (`.git/MERGE_AUTOSTASH`, left by `git merge --autostash`), and changes nothing: it does not reapply the stashed changes, so conclude that merge with `git commit`, which does
 
 6. `git_add`
    - Adds file contents to the staging area
@@ -86,7 +87,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `branch_name` (string): Name of branch to checkout
    - Returns: Confirmation of branch switch, or `HEAD is now detached at <short sha>` when `branch_name` is not a branch (a sha, tag or other revision)
-   - Refuses a target that has a file (or anything but a directory) at a checked-out submodule's path or at a directory above it, under any spelling the filesystem treats as the same name: Git would delete the submodule's directory, with any edited, untracked or ignored files in it. Save that work and run `git submodule deinit <path>` first
+   - Behaves as `git checkout` does: it overwrites an ignored file the target tracks, and a target that has a file where a checked-out submodule is deletes the submodule's directory, with any edited, untracked or ignored files in it. A path Git refuses to write is reported as Git's error, with nothing changed
 11. `git_merge`
    - Merges a branch into the current branch, or changes nothing
    - Inputs:
@@ -94,9 +95,8 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `source_branch` (string): Branch, tag or commit to merge into the current branch (check out the branch to merge into first with `git_checkout`)
      - `fast_forward_only` (boolean, optional): Only fast-forward, failing if the branches have diverged (default `true`). `false` lets Git create a merge commit when they have
    - Returns: `Fast-forwarded`, `Merged ... with merge commit <short sha>`, or `Already up to date`
-   - Refuses a detached HEAD, a working tree with uncommitted changes, a merge already in progress, a merge that would overwrite an ignored local file, whether it fast-forwards or makes a merge commit, and a source whose tree names a path Git refuses to write (one with an empty, `.`, `..` or `.git` component), before any such path is looked up on disk. A merge that stops on conflicts is aborted (`git merge --abort`) and the error names the conflicting files, so the repository is left as it was
-   - Directory renames are not followed: a file the source adds in a directory the current branch renamed is merged at the path the source gave it
-   - Refuses, whether it fast-forwards or makes a merge commit, a source that has changed a checked-out submodule's path, or a directory above it, into a file (or anything but a directory), under any spelling the filesystem treats as the same name: Git would delete the submodule's directory, with any edited, untracked or ignored files in it. Save that work and run `git submodule deinit <path>` first. A submodule that is not checked out, that the source only removes, or that only the current branch added, is merged as usual
+   - Refuses a detached HEAD, a working tree with uncommitted changes and a merge already in progress. A merge that stops on conflicts is aborted (`git merge --abort`) and the error names the conflicting files, so HEAD and the tracked files are left as they were (as with `git merge --abort`, an ignored file the merge overwrote before stopping, or a replaced submodule's files, are not restored); a merge Git refuses outright (an untracked file in the way, a path Git refuses to write) is reported as Git's error, with nothing changed
+   - Otherwise behaves as `git merge` does. A fast-forward does not overwrite an ignored local file the source tracks (`--no-overwrite-ignore`), but a merge commit does, as Git does; and a source that has a file where a checked-out submodule is deletes the submodule's directory, with any edited, untracked or ignored files in it. Move such files, or save that work and run `git submodule deinit <path>`, first
 12. `git_show`
    - Shows the contents of a commit, or of a file or directory at a revision
    - Inputs:
@@ -180,7 +180,7 @@ The server follows Git's own security model: the repository it operates on is tr
 - **Other tools that write files.** If an agent can also write into the repository's `.git` directory (through a filesystem server with that directory allowed, for example), it can change that configuration, and the git server then runs what it names. Do not combine the two unless you accept that.
 - **The Docker image** sets `safe.directory '*'`, which turns Git's ownership check off: every repository you mount into it is trusted.
 
-Earlier releases also tried to defend against hostile repository content. That hardening is gone ([#5839](https://github.com/modelcontextprotocol/servers/issues/5839)): a repository's hooks, filters and drivers run, its configuration is read, and what its contents point at is followed, as under Git itself.
+Earlier releases also tried to defend against hostile repository content. That hardening is gone ([#5839](https://github.com/modelcontextprotocol/servers/issues/5839)): a repository's hooks, filters and drivers run, its configuration is read, and what its contents point at is followed, as under Git itself. `git_merge` and `git_checkout` are likewise no stricter than `git merge` and `git checkout` ([#5845](https://github.com/modelcontextprotocol/servers/issues/5845)): a merge commit can overwrite an ignored file the source tracks, and a merge or checkout that replaces a checked-out submodule deletes its files.
 
 ## Configuration
 
@@ -201,8 +201,8 @@ The server runs Git in a repository the way you would run it yourself (see [Secu
 
 - Diffs pass `--no-ext-diff` and `--no-textconv`, so a diff is Git's own patch of the stored content, not what `diff.external`, `diff.<driver>.command` or a `diff.<driver>.textconv` filter would print.
 - `git_status`, `git_diff_unstaged` and `git_diff` pass `--ignore-submodules=dirty`, and `status.submoduleSummary` is `false` and `diff.submodule` is `short` (through `GIT_CONFIG_COUNT`), so a submodule is reported by its commit alone: one whose checked-out commit moved is still reported, as a `Subproject commit` line in a diff, but changes inside one are not, so run the tool on the submodule's path to see them.
-- `core.pager` is `cat`; `submodule.recurse` and `merge.autoStash` are `false`, so `git_checkout` and `git_merge` do not carry into submodules or stash local changes behind the tool's back; and `pull.twohead` is `ort`, the strategy whose conflicts `git_merge` predicts; `git_merge` also empties the target branch's `branch.<name>.mergeOptions`, so it cannot add a strategy of its own. `git_merge` also passes `--no-gpg-sign`, `--no-verify-signatures` and `--no-log`, so a merge never waits on a signing prompt the model cannot answer and its message is the one line the tool writes.
-- `git_commit` skips the hooks GitPython would run itself (`pre-commit`, `commit-msg`, `post-commit`), as it always has. When it concludes a merge, it reapplies the merge's autostash with `git stash apply -q`, as `git commit` does; an autostash that holds untracked files, which `git merge --autostash` never records, is kept in the stash list instead of applied, and a record that is not a commit id is left in `.git/MERGE_AUTOSTASH`.
+- `core.pager` is `cat`; `submodule.recurse` and `merge.autoStash` are `false`, so `git_checkout` and `git_merge` do not carry into submodules or stash local changes behind the tool's back; `git_merge` also empties the target branch's `branch.<name>.mergeOptions`, so it cannot add a strategy of its own. `git_merge` also passes `--no-gpg-sign`, `--no-verify-signatures` and `--no-log`, so a merge never waits on a signing prompt the model cannot answer and its message is the one line the tool writes.
+- `git_commit` skips the hooks GitPython would run itself (`pre-commit`, `commit-msg`, `post-commit`), as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
 
 Git older than 2.31 ignores `GIT_CONFIG_COUNT`, so there the repository's own values of those settings apply. Git LFS files check out as their content, as under `git checkout`, and a partial clone fetches a missing object from its promisor remote as Git does.
 

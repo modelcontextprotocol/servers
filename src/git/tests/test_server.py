@@ -11,7 +11,6 @@ from mcp.server import Server
 
 from mcp_server_git.server import (
     OUTPUT_CONFIG,
-    _apply_merge_autostash,
     configure_repo,
     git_add,
     git_branch,
@@ -597,110 +596,48 @@ def _start_autostash_merge(repo: git.Repo, dirty: str) -> str:
     return autostash.read_text().strip()
 
 
-def test_git_commit_reapplies_a_merge_autostash(repo):
-    # #5050: concluding a `--autostash` merge restores the pre-merge edits and
-    # removes MERGE_AUTOSTASH, as `git commit` does.
+@pytest.mark.anyio
+async def test_git_commit_refuses_to_conclude_a_merge_with_an_autostash(repo):
+    # #5845: git_commit does not reapply a `--autostash` merge's stash, so
+    # it leaves the merge to `git commit`, which does, and changes nothing.
     dirty = "line 1\nline 2\nline 3\nline 4\nline 5\ndirty\n"
-    _start_autostash_merge(repo, dirty)
+    stash_oid = _start_autostash_merge(repo, dirty)
+    git_dir = Path(repo.git_dir)
+    head = repo.head.commit.hexsha
+    merge_head = (git_dir / "MERGE_HEAD").read_text()
+    staged = repo.git.diff("--cached", "--name-only")
 
-    result = git_commit(repo, "merge side")
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_commit",
+                {"repo_path": str(repo.working_dir), "message": "merge side"},
+            )
+        )
 
-    assert "Applied autostash." in result
-    assert len(repo.head.commit.parents) == 2
-    assert Path(repo.working_dir, "test.txt").read_text() == dirty
-    assert not (Path(repo.git_dir) / "MERGE_AUTOSTASH").exists()
+    assert result == {
+        "content": [
+            {
+                "type": "text",
+                "text": "Error executing tool git_commit: The merge in progress "
+                "has an autostash (.git/MERGE_AUTOSTASH) holding local changes "
+                "that git_commit does not reapply. Nothing was changed. "
+                "Conclude the merge with `git commit`, which reapplies the "
+                "autostash.",
+            }
+        ],
+        "isError": True,
+    }
+    assert repo.head.commit.hexsha == head
+    assert (git_dir / "MERGE_HEAD").read_text() == merge_head
+    assert (git_dir / "MERGE_AUTOSTASH").read_text().strip() == stash_oid
+    assert repo.git.diff("--cached", "--name-only") == staged == "side.txt"
     assert repo.git.stash("list") == ""
 
-
-def test_git_commit_stores_a_conflicting_merge_autostash(repo):
-    # #5050: when reapplying the autostash conflicts, `git commit` keeps it in
-    # the stash list instead, so the edits are never lost.
-    stash_oid = _start_autostash_merge(repo, "dirty\n")
-    # Stage a different edit to the same line into the merge commit, so the
-    # stash no longer applies cleanly on top of it.
-    Path(repo.working_dir, "test.txt").write_text("merged\n", newline="\n")
-    repo.git.add("test.txt")
-
-    result = git_commit(repo, "merge side")
-
-    assert "Applying autostash resulted in conflicts" in result
+    # `git commit` concludes it and brings the stashed edit back.
+    repo.git.commit("--no-edit")
     assert len(repo.head.commit.parents) == 2
-    assert not (Path(repo.git_dir) / "MERGE_AUTOSTASH").exists()
-    assert repo.git.rev_parse("stash@{0}") == stash_oid
-
-
-def test_git_commit_reapplies_the_autostash_quietly(repo):
-    # Without -q, `git stash apply` ends by running `git status`, whose
-    # output the reply does not use.
-    _start_autostash_merge(repo, "line 1\nline 2\nline 3\nline 4\nline 5\nq\n")
-    real = git.Git._call_process
-    with mock.patch.object(
-        git.Git, "_call_process", autospec=True, side_effect=real
-    ) as calls:
-        _apply_merge_autostash(repo)
-    (args,) = [
-        c.args[1:] for c in calls.call_args_list if c.args[1:3] == ("stash", "apply")
-    ]
-    assert "-q" in args
-
-
-def _stash_with_untracked(repo: git.Repo) -> str:
-    """A stash commit with a third, untracked-files parent, left unlisted."""
-    Path(repo.working_dir, "tracked.dat").write_text("staged\n")
-    repo.git.add("tracked.dat")
-    Path(repo.working_dir, "u.txt").write_text("new\n")
-    repo.git.stash("push", "-u", "-m", "untracked")
-    oid = repo.git.rev_parse("stash@{0}")
-    repo.git.stash("drop", "-q")
-    return oid
-
-
-def _merge_in_progress(repo: git.Repo) -> Path:
-    """A `--no-commit` merge of branch `side`; returns MERGE_AUTOSTASH's path."""
-    starting_branch = repo.active_branch.name
-    repo.git.checkout("-b", "side")
-    Path(repo.working_dir, "s.dat").write_text("side\n")
-    repo.git.add("s.dat")
-    repo.index.commit("side")
-    repo.git.checkout(starting_branch)
-    repo.git.merge("--no-ff", "--no-commit", "side")
-    return Path(repo.git_dir) / "MERGE_AUTOSTASH"
-
-
-def test_git_commit_keeps_an_autostash_with_untracked_files(repo):
-    # `git merge --autostash` never records untracked files, so a stash that
-    # holds them did not come from the merge: it is listed, not applied.
-    oid = _stash_with_untracked(repo)
-    autostash = _merge_in_progress(repo)
-    autostash.write_text(oid + "\n")
-
-    result = git_commit(repo, "merge side")
-
-    assert "holds untracked files and was not applied" in result
-    assert not Path(repo.working_dir, "u.txt").exists()
-    assert repo.git.rev_parse("stash@{0}") == oid
-    assert not autostash.exists()
-
-
-@pytest.mark.parametrize("record", ["0", "stash@{0}", "nonsense", "annotated tag"])
-def test_git_commit_leaves_an_autostash_record_that_is_not_a_commit_id(repo, record):
-    # git reads `git stash apply 0` as `stash@{0}`; a tag named `0` on an
-    # ordinary commit must not let a stash with untracked files through.
-    repo.git.tag("0")
-    Path(repo.working_dir, "u.txt").write_text("new\n")
-    repo.git.stash("push", "-u", "-m", "untracked")
-    if record == "annotated tag":
-        # A full object id, but of a tag: it peels to a different commit.
-        repo.git.tag("-a", "-m", "stash", "peeled", "stash@{0}")
-        record = repo.git.rev_parse("refs/tags/peeled")
-    autostash = _merge_in_progress(repo)
-    autostash.write_text(record + "\n")
-
-    result = git_commit(repo, "merge side")
-
-    assert "not a commit id; it was not applied, and is left in" in result
-    assert not Path(repo.working_dir, "u.txt").exists()
-    assert autostash.read_text() == record + "\n"
+    assert Path(repo.working_dir, "test.txt").read_text() == dirty
 
 
 @pytest.mark.skipif(
