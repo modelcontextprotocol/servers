@@ -160,6 +160,13 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 # - `pull.twohead=ort` fixes the strategy git_merge's merge of one branch
 #   runs, whose file/directory conflict names (`<path>~HEAD`)
 #   `_ignored_files_overwritten` predicts.
+# - `maintenance.auto` off and `gc.auto=0` keep a command that ends in
+#   `git maintenance run --auto` (git merge does) from collecting garbage in
+#   the call. Under `--repository` git writes objects into the private store
+#   `_own_object_store` sets up for the call, and a collection run in the
+#   foreground (`gc.autoDetach=false`) would leave files there, such as
+#   `info/commit-graph`, that its teardown does not expect. Kept until that
+#   store goes (#5844).
 OUTPUT_CONFIG: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
     ("submodule.recurse", "false"),
@@ -167,6 +174,8 @@ OUTPUT_CONFIG: tuple[tuple[str, str], ...] = (
     ("merge.autoStash", "false"),
     ("diff.submodule", "short"),
     ("pull.twohead", "ort"),
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
 )
 
 # Scopes whose configuration the user wrote rather than the repository.
