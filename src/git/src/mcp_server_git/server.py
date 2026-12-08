@@ -32,6 +32,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from functools import wraps
 from importlib.metadata import version
@@ -1412,8 +1413,17 @@ _P = ParamSpec("_P")
 _GIT_LOCK = threading.Lock()
 
 
+# The repositories the running tool call opened (`open_repo`), closed when
+# the call ends. GitPython keeps `git cat-file` processes running for a
+# repository it has read objects from, with their working directory inside
+# it, until the repository is closed: left open, they outlive the call, and
+# on Windows they keep the directory from being renamed or removed.
+_OPENED: ContextVar[list[git.Repo] | None] = ContextVar("_OPENED", default=None)
+
+
 def reports_failures(fn: Callable[_P, str]) -> Callable[_P, str]:
-    """Run a tool function alone, inside `reported_to_model()`.
+    """Run a tool function alone, inside `reported_to_model()`, and close the
+    repositories it opened when it returns.
 
     `wraps` keeps the signature, which is what `MCPServer` reads to build the
     tool's input schema.
@@ -1421,8 +1431,15 @@ def reports_failures(fn: Callable[_P, str]) -> Callable[_P, str]:
 
     @wraps(fn)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> str:
-        with _GIT_LOCK, reported_to_model():
-            return fn(*args, **kwargs)
+        opened: list[git.Repo] = []
+        token = _OPENED.set(opened)
+        try:
+            with _GIT_LOCK, reported_to_model():
+                return fn(*args, **kwargs)
+        finally:
+            _OPENED.reset(token)
+            for repo in opened:
+                repo.close()
 
     return wrapper
 
@@ -1633,6 +1650,9 @@ def create_server(repository: Path | None) -> MCPServer:
         # `~` in a relative path whatever `expand_vars` says, so it is made
         # absolute first, which leaves nothing for it to expand.
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
+        opened = _OPENED.get()
+        if opened is not None:
+            opened.append(repo)  # a tool call's, closed when it ends
         configure_repo(repo)
         return repo
 
