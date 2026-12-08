@@ -3,14 +3,18 @@
 # model (#5195). The argument checks (`--repository`, with `validate_repo_path`
 # holding the `repo_path` a call names inside the root fixed at startup, and
 # the flag-injection guards), the settings that keep the tools' output
-# predictable (`configure_repo`), and the data guards of git_checkout and
-# git_merge live beside the handlers because every tool call and prompt must
-# pass them before any git command runs. The repository itself is trusted the
-# way git trusts it (the README's "Security model", #5839): its own hooks,
-# filters and drivers run as they would under git (#5842), its configuration
-# is read as git reads it (#5843), and where its contents lead (a `.git` file,
-# alternates, a linked worktree, a submodule) is git's business, not checked
-# (#5844). A submodule is one entry the server never descends into.
+# predictable (`configure_repo`) live beside the handlers because every tool
+# call and prompt must pass them before any git command runs. The repository
+# itself is trusted the way git trusts it (the README's "Security model",
+# #5839): its own hooks, filters and drivers run as they would under git
+# (#5842), its configuration is read as git reads it (#5843), and where its
+# contents lead (a `.git` file, alternates, a linked worktree, a submodule) is
+# git's business, not checked (#5844). git_merge and git_checkout are no
+# stricter than `git merge` and `git checkout` (#5845): what they write into
+# the working tree, an ignored file a merge commit overwrites or a replaced
+# submodule's files included, is what git writes, and a path git refuses to
+# write comes back as git's own error. A submodule is one entry the server
+# never descends into.
 #
 # Built on the MCP Python SDK's high-level `MCPServer` (#5174), the API these
 # reference servers are meant to teach: each tool is a typed function, and the
@@ -146,21 +150,17 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
 #   the diff tools reporting a submodule as one line (its commit), as the
 #   tools describe, whatever summary or nested diff the configuration asks for.
 # - `submodule.recurse` off keeps git_checkout and git_merge from carrying
-#   into submodules, whose working trees `_submodules_replaced` reasons about
-#   without ever running git inside them.
+#   into submodules: the server treats a submodule as one entry and never
+#   runs git inside it.
 # - `merge.autoStash` off keeps git_merge from stashing behind the tool's
 #   back: it merges only from a clean tree, so an abort restores exactly the
 #   state the call started from.
-# - `pull.twohead=ort` fixes the strategy git_merge's merge of one branch
-#   runs, whose file/directory conflict names (`<path>~HEAD`)
-#   `_ignored_files_overwritten` predicts.
 OUTPUT_CONFIG: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
     ("submodule.recurse", "false"),
     ("status.submoduleSummary", "false"),
     ("merge.autoStash", "false"),
     ("diff.submodule", "short"),
-    ("pull.twohead", "ort"),
 )
 
 # For every diff whose output is the patch: `--no-ext-diff` turns off
@@ -309,6 +309,18 @@ def _commit_date(repo: git.Repo, role: str) -> str | None:
 
 
 def git_commit(repo: git.Repo, message: str) -> str:
+    git_dir = Path(repo.git_dir)
+    merge_head = git_dir / "MERGE_HEAD"
+    if merge_head.exists() and (git_dir / "MERGE_AUTOSTASH").exists():
+        # `git merge --autostash` stashed local changes that `git commit`
+        # reapplies once the merge is concluded. git_commit does not reapply
+        # a stash, so it leaves that merge to git rather than strand them.
+        raise ValueError(
+            "The merge in progress has an autostash (.git/MERGE_AUTOSTASH) "
+            "holding local changes that git_commit does not reapply. Nothing "
+            "was changed. Conclude the merge with `git commit`, which "
+            "reapplies the autostash."
+        )
     # repo.index.commit() writes a tree unconditionally, so without this check
     # a caller that forgot to stage gets a hash back for an empty commit and no
     # way to tell it apart from a real one.
@@ -319,8 +331,6 @@ def git_commit(repo: git.Repo, message: str) -> str:
         )
     author_date = _commit_date(repo, "AUTHOR")
     commit_date = _commit_date(repo, "COMMITTER")
-    git_dir = Path(repo.git_dir)
-    merge_head = git_dir / "MERGE_HEAD"
     if merge_head.exists():
         # Conclude the merge as `git commit` does: HEAD plus every MERGE_HEAD
         # commit as parents, then clear the merge state. index.commit() alone
@@ -337,7 +347,6 @@ def git_commit(repo: git.Repo, message: str) -> str:
         )
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
-        autostash_note = _apply_merge_autostash(repo)
     else:
         # skip_hooks: GitPython would run the repository's commit hooks
         # itself; git_commit has never run them, and whether it should, as
@@ -348,61 +357,7 @@ def git_commit(repo: git.Repo, message: str) -> str:
             author_date=author_date,
             commit_date=commit_date,
         )
-        autostash_note = ""
-    return f"Changes committed successfully with hash {commit.hexsha}{autostash_note}"
-
-
-_AUTOSTASH_KEPT = (
-    "\nThe merge's autostash record is not a commit id; it was not applied, "
-    "and is left in .git/MERGE_AUTOSTASH."
-)
-
-
-def _apply_merge_autostash(repo: git.Repo) -> str:
-    """Reapply a `git merge --autostash` stash, as `git commit` does.
-
-    Mirrors git's sequencer: apply the stash, store it in the stash list if
-    that conflicts, then remove MERGE_AUTOSTASH. Returns a note for the reply,
-    empty when the merge had no autostash.
-    """
-    autostash = Path(repo.git_dir) / "MERGE_AUTOSTASH"
-    if not autostash.exists():
-        return ""
-    recorded = autostash.read_text().strip()
-    # git reads an all-digit argument to `git stash apply` as `stash@{N}`, so
-    # only a full object id is taken, resolved once, and the same id is both
-    # checked and applied. Any other record is left in place, unapplied, for
-    # the user to look at.
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded):
-        return _AUTOSTASH_KEPT
-    stash_oid = repo.git.rev_parse(
-        "--verify", "--end-of-options", f"{recorded}^{{commit}}"
-    )
-    if stash_oid != recorded:
-        return _AUTOSTASH_KEPT
-    # A third parent holds untracked files, which `git merge --autostash`
-    # never records, so such a stash did not come from the merge: it is kept
-    # in the stash list rather than applied over the working tree.
-    if len(repo.git.rev_list("--parents", "-n", "1", stash_oid).split()) > 3:
-        repo.git.stash("store", "-m", "autostash", "-q", stash_oid)
-        autostash.unlink()
-        return (
-            "\nThe autostash holds untracked files and was not applied. It is "
-            'in the stash; run "git stash pop" or "git stash drop" at any time.'
-        )
-    try:
-        # -q: without it, `git stash apply` ends by printing `git status`,
-        # which the reply does not use.
-        repo.git.stash("apply", "-q", stash_oid)
-        note = "\nApplied autostash."
-    except git.GitCommandError:
-        repo.git.stash("store", "-m", "autostash", "-q", stash_oid)
-        note = (
-            "\nApplying autostash resulted in conflicts. Your changes are safe "
-            'in the stash; run "git stash pop" or "git stash drop" at any time.'
-        )
-    autostash.unlink()
-    return note
+    return f"Changes committed successfully with hash {commit.hexsha}"
 
 
 def _index_entries(repo: git.Repo, files: list[str]) -> str:
@@ -552,16 +507,6 @@ def git_checkout(repo: git.Repo, branch_name: str) -> str:
     repo.rev_parse(
         branch_name
     )  # Validates branch_name is a real git ref, throws BadName if not
-    if repo.head.is_valid():
-        # A checkout that replaces a submodule deletes its directory, which
-        # git does not count as local changes; see _submodules_replaced.
-        _refuse_replacing_submodules(
-            repo,
-            [repo.head.commit.hexsha],
-            repo.commit(branch_name).hexsha,
-            f"Checkout of '{branch_name}'",
-            "check it out again",
-        )
     # --quiet: the reply below does not use git's output, and without it git
     # also looks inside each checked-out submodule of the new branch for local
     # changes, where the server treats a submodule as one entry.
@@ -610,132 +555,6 @@ def _merge_failure(repo: git.Repo, error: git.GitCommandError, what: str) -> str
     return f"{what} failed. {unchanged} Git reported:\n{_git_stderr(error)}"
 
 
-def _on_disk_spelling(root: Path, path: str) -> str:
-    """`path`, an existing entry under `root`, as the directory listings spell it.
-
-    On a case-insensitive or normalization-insensitive filesystem (macOS,
-    Windows) the path a source tracks can name an entry whose name is spelled
-    differently (`.ENV` for `.env`, or decomposed for precomposed Unicode).
-    Git matches a pathspec to its own spelling, so each component is replaced
-    with the listed name of the same file (by device and inode).
-    """
-    parent = root
-    spelled: list[str] = []
-    for name in path.split("/"):
-        names = os.listdir(parent)
-        if name not in names:
-            wanted = os.lstat(parent / name)
-            listed = next(
-                (
-                    entry
-                    for entry in names
-                    if os.path.samestat(os.lstat(parent / entry), wanted)
-                ),
-                None,
-            )
-            if listed is None:
-                # `name` exists but is no entry of `parent` (`..` or `.`);
-                # the caller refuses such paths first, so this is a backstop.
-                raise ValueError(f"Invalid path {path!r} in the working tree")
-            name = listed
-        spelled.append(name)
-        parent = parent / name
-    return "/".join(spelled)
-
-
-def _unsafe_source_path(repo: git.Repo, head: str, source: str) -> str | None:
-    """The first path a merge of `source` would write that git refuses, if any.
-
-    A source's tree can name what git never writes itself (an entry `..`,
-    `.git`, or on Windows `x:`), and git refuses it only once the merge runs,
-    after it has looked on disk for an untracked file in its way: git's reply,
-    and the tool's own checks (`_ignored_files_overwritten`), would then tell
-    the caller whether something exists outside the working tree. So every
-    path the source adds or changes is checked first, by name alone
-    (`_unsafe_index_entry`).
-    """
-    changed = repo.git.diff_tree(
-        "-r", "-z", "--no-renames", "--name-only", "--diff-filter=d", head, source
-    ).split("\0")
-    return next(
-        (
-            path
-            for path in sorted(changed)
-            if path and _unsafe_index_entry(os.fsencode(path))
-        ),
-        None,
-    )
-
-
-def _ignored_files_overwritten(repo: git.Repo, head: str, source: str) -> list[str]:
-    """The ignored files in the working tree a merge of `source` would replace.
-
-    Git does not honor `--no-overwrite-ignore` when it makes a merge commit (a
-    fast-forward does), so `git_merge` checks before it runs. The tree is
-    clean, so every untracked path is one HEAD does not track, and the merge
-    writes only such a path when it is one of:
-
-    - a path the source tracks and HEAD does not. This includes one HEAD
-      deleted since the merge base: if the source changed it, the
-      modify/delete conflict writes the source's version, so it must be
-      counted, not filtered out against the merge base. (The merge runs with
-      `merge.directoryRenames=false`, so git does not move a path the source
-      adds into a directory HEAD renamed, a path in neither tree.)
-    - the side name of a file/directory conflict: HEAD's file `<path>` moved
-      to `<path>~HEAD`, or the source's to `<path>~<source sha>`.
-
-    For each, what is in the way is whatever exists there (a file, a link, or
-    a directory and everything in it) or the nearest existing ancestor that is
-    not a directory. The ignored files among those are returned; an untracked
-    file that is not ignored is left for git to refuse, as it does.
-    """
-    root = Path(repo.working_dir)
-    changes = repo.git.diff_tree(
-        "-r", "-z", "--no-renames", "--name-status", "--diff-filter=AD", head, source
-    ).split("\0")
-    added: set[str] = set()
-    deleted: set[str] = set()
-    for status, path in zip(changes[0::2], changes[1::2]):
-        (added if status == "A" else deleted).add(path)
-    deleted_dirs = {
-        "/".join(parts[:depth])
-        for parts in (path.split("/") for path in deleted)
-        for depth in range(1, len(parts))
-    }
-    written = set(added)
-    for path in added:
-        parts = path.split("/")
-        for depth in range(1, len(parts)):
-            if (prefix := "/".join(parts[:depth])) in deleted:
-                written.add(f"{prefix}~HEAD")
-        if path in deleted_dirs:
-            written.add(f"{path}~{source}")
-    # `git_merge` refused any added path that leaves the working tree
-    # (`_unsafe_source_path`), so none reaches the lookups below.
-    in_the_way: set[str] = set()
-    for path in written:
-        parts = path.split("/")
-        for depth in range(1, len(parts) + 1):
-            prefix = "/".join(parts[:depth])
-            target = root / prefix
-            if not os.path.lexists(target):
-                break
-            if depth == len(parts) or target.is_symlink() or not target.is_dir():
-                in_the_way.add(_on_disk_spelling(root, prefix))
-                break
-    if not in_the_way:
-        return []
-    listed = repo.git.ls_files(
-        "-z",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--",
-        *(f":(top,literal){path}" for path in sorted(in_the_way)),
-    )
-    return sorted(filter(None, listed.split("\0")))
-
-
 def git_merge(
     repo: git.Repo,
     source_branch: str,
@@ -769,8 +588,8 @@ def git_merge(
         )
     # Not `repo.is_dirty()`, whose `git diff` looks inside submodules: the
     # server treats a submodule as one entry (_NO_SUBMODULE_STATUS). A
-    # submodule's local work is therefore invisible here; a merge that would
-    # delete it is refused below (`_refuse_replacing_submodules`).
+    # submodule's local work is therefore invisible here, as it is to `git
+    # merge`, which deletes it if the source replaces the submodule.
     if repo.git.status("--porcelain", "--untracked-files=no", _NO_SUBMODULE_STATUS):
         raise ValueError(
             f"Cannot merge into '{target}': the working tree has uncommitted "
@@ -789,18 +608,6 @@ def git_merge(
             "have diverged. Nothing was changed. Pass fast_forward_only=false "
             "to create a merge commit."
         )
-    _refuse_replacing_submodules(
-        repo,
-        _merge_bases(
-            repo,
-            head.hexsha,
-            source.hexsha,
-            what=f"Merge of '{source_branch}' into '{target}'",
-        ),
-        source.hexsha,
-        f"Merge of '{source_branch}' into '{target}'",
-        "merge again",
-    )
     # The flags pin the outcome this tool describes, whatever the user's
     # config says (merge.ff, branch.<name>.mergeOptions): --ff/--ff-only
     # choose fast-forwarding, --commit and --no-squash make a merge that
@@ -809,12 +616,10 @@ def git_merge(
     # --no-verify-signatures keep the merge from waiting on a signing or
     # verification prompt the model cannot answer, and --no-log keeps the
     # message to the one line below, without a list of the merged commits.
-    # --no-overwrite-ignore refuses to replace an ignored local file (a
-    # `.env`, say) that the source tracks: `is_dirty()` cannot see one, and
-    # git would overwrite it unrecoverably. Git honors it only on a
-    # fast-forward, so a merge commit is checked first
-    # (`_ignored_files_overwritten`), and runs with directory-rename detection
-    # off, so it writes no path that check cannot predict.
+    # --no-overwrite-ignore keeps a fast-forward from replacing an ignored
+    # local file (a `.env`, say) that the source tracks, which the clean-tree
+    # check cannot see. Git honors it only on a fast-forward: a merge commit
+    # overwrites such a file, as `git merge` does (#5845).
     #
     # Git is given the commit validated above, not the name: a name can stand
     # for more than one commit (`git merge FETCH_HEAD` merges every head
@@ -824,32 +629,17 @@ def git_merge(
     #
     # The target branch's own `branch.<name>.mergeOptions` is emptied for the
     # merge: git reads it as command-line options before these, so a `-s`
-    # there would add a strategy to try (`ours`, `subtree`), whose result
-    # neither the description above nor `_ignored_files_overwritten`'s ort
-    # prediction covers.
+    # there would add a strategy to try (`ours`, say, which keeps none of the
+    # source's changes), whose result the description above does not cover.
+    #
+    # A path git refuses to write (a tree entry `..` or `.git`) is git's to
+    # refuse: it stops before changing anything, and its error is reported.
     mode = "--ff-only" if fast_forward_only else "--ff"
     what = f"Merge of '{source_branch}' into '{target}'"
-    invalid = _unsafe_source_path(repo, head.hexsha, source.hexsha)
-    if invalid is not None:
-        # Fast-forward or not, before git or any check looks on disk. repr:
-        # escaped, the source's own name carries no line breaks or control
-        # sequences into the result.
-        raise ValueError(
-            f"{what} refused: the source tracks an invalid path {invalid!r}. "
-            "Nothing was changed."
-        )
-    if not fast_forward:
-        ignored = _ignored_files_overwritten(repo, head.hexsha, source.hexsha)
-        if ignored:
-            raise ValueError(
-                f"{what} refused: it would overwrite ignored local files: "
-                f"{', '.join(ignored)}. Nothing was changed. Move or remove "
-                "them first."
-            )
     try:
-        # The two settings are for this command only, through
-        # GIT_CONFIG_COUNT after the entries `configure_repo` set, so a branch
-        # name may hold any character (`git -c` splits at the first `=`).
+        # The setting is for this command only, through GIT_CONFIG_COUNT
+        # after the entries `configure_repo` set, so a branch name may hold
+        # any character (`git -c` splits at the first `=`).
         repo.git.merge(
             mode,
             "--commit",
@@ -863,10 +653,7 @@ def git_merge(
             f"Merge '{source_branch}' into '{target}'",
             source.hexsha,
             env=_config_env(
-                [
-                    ("merge.directoryRenames", "false"),
-                    (f"branch.{target}.mergeOptions", ""),
-                ],
+                [(f"branch.{target}.mergeOptions", "")],
                 base=int(repo.git.environment().get("GIT_CONFIG_COUNT", "0")),
             ),
         )
@@ -878,129 +665,6 @@ def git_merge(
     return (
         f"Merged '{source_branch}' into '{target}' with merge commit "
         f"{merged.hexsha[:7]}"
-    )
-
-
-def _submodules_replaced(
-    repo: git.Repo, head: str, bases: list[str], target: str
-) -> list[str]:
-    """The checked-out submodules moving the working tree to `target` deletes.
-
-    Where `target` has something other than a directory at a submodule's
-    path (a file, a link), or at a directory above it, git deletes the
-    submodule's directory to write it, with every file in it: edits, untracked
-    and ignored files, and a `.git` directory that is not absorbed. The
-    clean-tree check cannot see any of these, since it does not look inside a
-    submodule. A submodule that is only removed, or replaced by a directory,
-    keeps its directory, and one that is not checked out has an empty one.
-
-    The paths written are those `target` changed since each of `bases`: for a
-    merge, the merge bases (on a fast-forward, HEAD itself), not a diff of
-    HEAD against the source, which would count the current branch's own
-    changes as the source's; for a checkout, HEAD. Each is matched to a submodule's directory, or a directory above
-    it, by identity on disk (`os.path.samestat`), so a spelling a case- or
-    normalization-insensitive filesystem treats as the same name (`SUB` for
-    `sub`) matches too, as it does for git.
-
-    Returns each such submodule whose directory is not empty. Git is never run
-    inside one: the paths come from the superproject's trees alone.
-    """
-    root = Path(repo.working_dir)
-    # Each checked-out submodule HEAD tracks, with the identity of its
-    # directory and of each directory above it, outermost first.
-    chains: dict[str, list[os.stat_result]] = {}
-    listed = repo.git.ls_tree("-r", "-z", "--full-tree", head)
-    for entry in listed.split("\0"):
-        info, _, path = entry.partition("\t")
-        if not info.startswith("160000 "):
-            continue
-        if _unsafe_index_entry(os.fsencode(path)):
-            # Git never checks a submodule out at a path it refuses to write
-            # (`..`, say), so there is no directory to lose, and nothing is
-            # looked up there.
-            continue
-        directory = root / path
-        if (
-            directory.is_dir()
-            and not directory.is_symlink()
-            and any(directory.iterdir())
-        ):
-            parts = path.split("/")
-            chains[path] = [
-                os.lstat(root / "/".join(parts[:depth]))
-                for depth in range(1, len(parts) + 1)
-            ]
-    if not chains:
-        return []
-    replaced: set[str] = set()
-    for base in bases:
-        changes = repo.git.diff_tree(
-            "-r", "-z", "--no-renames", "--raw", base, target
-        ).split("\0")
-        for info, path in zip(changes[0::2], changes[1::2]):
-            # `:<old mode> <new mode> <old sha> <new sha> <status>`
-            new_mode = info.removeprefix(":").split(" ")[1]
-            # A deletion writes nothing, and a path git refuses to write is
-            # never looked up: git stops the merge on it anyway.
-            if new_mode == "000000" or _unsafe_index_entry(os.fsencode(path)):
-                continue
-            try:
-                written = os.lstat(root / path)
-            except OSError:
-                continue  # nothing there to be replaced
-            for submodule, chain in chains.items():
-                for depth, directory in enumerate(chain, 1):
-                    # A gitlink written at the submodule's own path updates
-                    # it; git leaves its working tree alone.
-                    if os.path.samestat(written, directory) and not (
-                        depth == len(chain) and new_mode == "160000"
-                    ):
-                        replaced.add(submodule)
-    return sorted(replaced)
-
-
-def _refuse_replacing_submodules(
-    repo: git.Repo, bases: list[str], target: str, what: str, retry: str
-) -> None:
-    """Refuse a working-tree write that would delete a submodule's files.
-
-    `what` names the operation ("Merge of 'x' into 'y'"), and `retry` is what
-    to do once the submodule is out of the way. See `_submodules_replaced`.
-    """
-    submodules = _submodules_replaced(repo, repo.head.commit.hexsha, bases, target)
-    if submodules:
-        path = submodules[0]
-        raise ValueError(
-            f"{what} refused: it would replace the checked-out submodule "
-            f"{path!r} and delete the files in its directory. Nothing was "
-            "changed. Save any work in it, then deinitialize it (git submodule "
-            f"deinit {path}) and {retry}."
-        )
-
-
-def _merge_bases(repo: git.Repo, head: str, source: str, *, what: str) -> list[str]:
-    """Every merge base of `head` and `source`, for `_submodules_replaced`.
-
-    Every base, so a criss-cross merge counts each side's changes. None for
-    unrelated histories (`git merge-base` exits 1 with no output), which git
-    refuses to merge itself, so there is nothing to check. Any other failure
-    (an unreadable object, say) leaves the check undone, so the merge is
-    refused rather than run unchecked.
-    """
-    status, out, err = repo.git.merge_base(
-        "--all",
-        head,
-        source,
-        with_exceptions=False,
-        with_extended_output=True,
-    )
-    if status == 0:
-        return out.split()
-    if status == 1 and not out:
-        return []
-    raise ValueError(
-        f"{what} refused: could not determine the merge base to check it "
-        f"against. Nothing was changed. Git reported:\n{err.strip()}"
     )
 
 
@@ -1122,27 +786,6 @@ def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None
         raise ValueError(
             f"Repository path '{repo_path}' is outside the allowed repository '{allowed_repository}'"
         )
-
-
-def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
-    """Whether `entry`, a path a tree names, is one git refuses to write.
-
-    The rule is the one `git add` applies to an index entry: absolute, or
-    with an empty, `.`, `..` or `.git` component. On Windows `\\` separates
-    components too, a `:` makes a drive or stream path, and a component's
-    trailing dots and spaces are dropped by the file system, so `...` or
-    `.git.` count as well. git_merge's guards look such a path up on disk
-    only after this check (`_unsafe_source_path`, `_submodules_replaced`),
-    so they never look outside the working tree.
-    """
-    for component in re.split(rb"[/\\]" if windows else rb"/", entry):
-        if windows:
-            if b":" in component:
-                return True
-            component = component.rstrip(b". ")
-        if component in (b"", b".", b"..") or component.lower() == b".git":
-            return True
-    return False
 
 
 def git_branch(
@@ -1874,7 +1517,9 @@ def create_server(repository: Path | None) -> MCPServer:
     @server.tool(
         name=GitTools.CHECKOUT.value,
         description="Switches branches",
-        annotations=writes(destructive=False, idempotent=False),
+        # Destructive: like `git checkout`, it overwrites an ignored file the
+        # branch tracks and deletes the files of a submodule it replaces.
+        annotations=writes(destructive=True, idempotent=False),
         structured_output=False,
     )
     @reports_failures
@@ -1899,7 +1544,10 @@ def create_server(repository: Path | None) -> MCPServer:
             "fast_forward_only is false; refuses a dirty working tree, and "
             "aborts a merge that conflicts, leaving the repository unchanged"
         ),
-        annotations=writes(destructive=False, idempotent=True),
+        # Destructive: like `git merge`, a merge commit overwrites an ignored
+        # file the source tracks, and a merge that replaces a submodule
+        # deletes its files.
+        annotations=writes(destructive=True, idempotent=True),
         structured_output=False,
     )
     @reports_failures
