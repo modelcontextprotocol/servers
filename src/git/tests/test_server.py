@@ -1176,3 +1176,31 @@ async def test_serve_does_not_raise_exceptions(tmp_path: Path):
             mock_run.assert_awaited_once()
             _, kwargs = mock_run.call_args
             assert kwargs.get("raise_exceptions") is not True
+
+
+def test_a_tool_call_closes_the_repositories_it_opened(test_repository, monkeypatch):
+    # GitPython's persistent `git cat-file` processes run inside the
+    # repository until it is closed; a tool call closes what it opened, so
+    # nothing outlives it (on Windows, an open one keeps the directory from
+    # being renamed).
+    from mcp_server_git import server as module
+
+    closed: list[str] = []
+    real_close = git.Repo.close
+
+    def spy(self: git.Repo) -> None:
+        closed.append(str(self.working_dir))
+        real_close(self)
+
+    monkeypatch.setattr(git.Repo, "close", spy)
+
+    @module.reports_failures
+    def tool() -> str:
+        token_list = module._OPENED.get()
+        assert token_list is not None
+        token_list.append(test_repository)
+        return "done"
+
+    assert tool() == "done"
+    assert closed == [str(test_repository.working_dir)]
+    assert module._OPENED.get() is None
