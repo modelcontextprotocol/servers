@@ -451,6 +451,23 @@ Tested?" heading. The body's sections and the full checklist are in the
 `pr-flow` skill. [`.github/pull_request_template.md`](./.github/pull_request_template.md)
 is only the "issues, not PRs" banner; it does not carry them.
 
+### The git server trusts its repository
+
+**`git` follows Git's own threat model: the repository it operates on is
+trusted, and the model is not.** `SECURITY.md` and the git README's
+"Security model" section state the boundary; the triage of a report against
+it is the `security-advisory` skill.
+
+- **In scope**: a tool call's arguments reaching outside `--repository`,
+  injecting an option into a Git command, or exposing a credential in a
+  tool's output; a transport flaw.
+- **Out of scope**: the repository's own configuration, hooks, attributes,
+  drivers or contents making Git run a program or reach outside the
+  repository, however they got there. Git behaves the same way.
+- **Add no code that defends against hostile repository content.** The
+  hardening that does so today predates this model and is being removed
+  (#5839); a change to it removes, it does not extend.
+
 ## Maintenance rules
 
 - When adding, removing, renaming, or changing the purpose of a file or folder,

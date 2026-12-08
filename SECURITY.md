@@ -66,6 +66,16 @@ want to hear about it. A server doing what its README documents is not.
 Deploying a reference server safely for your own threat model remains your
 responsibility.
 
+`git` follows Git's own security model: the repository it operates on is
+trusted. Git runs programs that a repository's configuration and hooks name,
+and does not consider it safe to run commands in a repository from an
+untrusted source ([Git's SECURITY section](https://git-scm.com/docs/git#_security)).
+A report that a repository's own configuration, hooks, attributes or contents
+make the server run a program, or read or write outside that repository, is
+therefore not a vulnerability in `git`. A tool call whose arguments reach
+outside `--repository`, inject an option into a git command, or expose a
+credential still is.
+
 ## What to include
 
 To help us triage and respond quickly, please include:

@@ -160,6 +160,31 @@ this order:
    server _does_ claim (allowed directories, Roots, `robots.txt`) is one. The
    caveat bears on severity and scope; it is never a reason to skip reading
    a report.
+4. **For `git`: does the model reach it, or the repository?** `git` trusts
+   the repository it operates on, as Git does (`SECURITY.md`, and the git
+   README's "Security model"). A report whose trigger is the repository's own
+   configuration, hooks, attributes, filter or merge drivers, Git LFS or
+   submodule settings, or contents that point outside it (alternates,
+   includes, `gitdir` links, linked worktrees, submodule Git directories) is
+   **out of scope**, however it was planted, including through a file a
+   checkout or merge wrote. It stays in scope when **a tool call's
+   arguments** reach outside `--repository`, inject an option, or make a
+   tool's output expose a credential, or when the flaw is in a transport.
+   Out of scope here means **close** (step 3) with the reply below, never a
+   fix that adds hardening against repository content.
+
+   ```text
+   Thank you for the report. mcp-server-git follows Git's own security model:
+   the repository it operates on is trusted, the way Git trusts it, and Git
+   runs the programs a repository's configuration and hooks name
+   (https://git-scm.com/docs/git#_security). This report depends on the
+   repository's own <configuration | hooks | attributes | contents>, not on
+   the arguments of a tool call, so it is outside the server's security
+   boundary as documented in SECURITY.md and the server's README ("Security
+   model"). We are closing it on that basis. If you can reach the same effect
+   through a tool call's arguments alone, against a repository with no
+   hostile content, please send that reproduction as a new report.
+   ```
 
 ⚠️ **"The SDK's problem" is not a reason to say it in public.** A genuine,
 unfixed vulnerability handed to a public SDK issue is disclosed, by us, on
@@ -177,7 +202,7 @@ names the symptom rather than the class:
 | Server | What it can reach | Classes to check |
 | --- | --- | --- |
 | `filesystem` | Reads and writes the local disk, limited to the allowed directories and the client's Roots | **Path traversal** (`..`, absolute paths, Windows drive and UNC forms, a prefix match that lets `/data` admit `/data-other`); **symlink escape** (a link inside an allowed directory pointing out of it, a link swapped in between check and use); **Roots bypass** (the allowed set not narrowed or refreshed as the client's Roots say) |
-| `git` | Runs git against repository paths it is given | **Path traversal** and **symlink escape** out of the configured repository; **Roots bypass**; **argument injection** (a value that starts with `-` read by git as an option) |
+| `git` | Runs git against repository paths it is given, in repositories it trusts | **Path traversal** and **symlink escape** through a tool call's arguments, out of the configured repository; **argument injection** (a value that starts with `-` read by git as an option); **credential exposure** in tool output (`git_remote` URLs). Not a class: a hostile repository's own content (item 4 above) |
 | `fetch` | Makes outbound HTTP requests to URLs it is given | **SSRF** (loopback, private and link-local addresses, cloud metadata endpoints, a redirect or a DNS answer that lands on one); **robots bypass** (`robots.txt` not honored, or not re-checked after a redirect, when the server claims to honor it) |
 
 `everything`, `memory`, `sequentialthinking` and `time` reach much less:

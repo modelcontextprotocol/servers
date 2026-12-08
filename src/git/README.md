@@ -171,6 +171,17 @@ After installation, you can run it as a script using:
 python -m mcp_server_git
 ```
 
+## Security model
+
+The server follows Git's own security model: the repository it operates on is trusted. Point this server only at repositories you trust as much as you would trust running `git` in them yourself. Like Git, the server runs the programs a repository's configuration and hooks name, and does not consider a repository from an untrusted source safe to work in ([Git's SECURITY section](https://git-scm.com/docs/git#_security)). Git's own ownership check (`safe.directory`) is the boundary: by default Git refuses a repository owned by another user.
+
+`--repository` limits which repository a tool call can name; it does not make an untrusted repository safe. What the server does defend against is the model: a tool call whose arguments reach outside `--repository`, inject an option into a Git command, or expose a credential (such as one in a remote URL) is a vulnerability. A repository's own configuration, hooks, attributes or contents making Git run a program, or reach outside the repository, is not, because Git behaves the same way. See [`SECURITY.md`](../../SECURITY.md).
+
+- **Other tools that write files.** If an agent can also write into the repository's `.git` directory (through a filesystem server with that directory allowed, for example), it can change that configuration, and the git server then runs what it names. Do not combine the two unless you accept that.
+- **The Docker image** sets `safe.directory '*'`, which turns Git's ownership check off: every repository you mount into it is trusted.
+
+The overrides described under [A repository's own programs](#a-repositorys-own-programs), and the checks under [Configuration](#configuration) on where a repository's own contents lead, predate this model. They are not a security boundary, and they are being removed ([#5839](https://github.com/modelcontextprotocol/servers/issues/5839)).
+
 ## Configuration
 
 > [!IMPORTANT]
