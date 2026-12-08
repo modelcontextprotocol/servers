@@ -207,7 +207,11 @@ def _config_env(entries: tuple[tuple[str, str], ...]) -> dict[str, str]:
 
 def configure_repo(repo: git.Repo) -> None:
     """Set `OUTPUT_CONFIG` for every git command run through `repo.git`."""
-    repo.git.update_environment(**_config_env(OUTPUT_CONFIG))
+    # GIT_NO_LAZY_FETCH=1: under `--repository` a call's git writes objects
+    # into the private store `_own_object_store` sets up, so an object a
+    # partial clone fetches on demand would land there rather than in the
+    # repository. Missing objects stay missing until that store goes (#5844).
+    repo.git.update_environment(GIT_NO_LAZY_FETCH="1", **_config_env(OUTPUT_CONFIG))
 
 
 def git_status(repo: git.Repo) -> str:
@@ -833,6 +837,12 @@ def git_merge(
     # FETCH_HEAD lists, as an octopus), and only the one checked is merged.
     # With a sha, git's default message would name the sha, so the message
     # names what the caller asked for.
+    #
+    # The target branch's own `branch.<name>.mergeOptions` is emptied for the
+    # merge: git reads it as command-line options before these, so a `-s`
+    # there would add a strategy to try (`ours`, `subtree`), whose result
+    # neither the description above nor `_ignored_files_overwritten`'s ort
+    # prediction covers.
     mode = "--ff-only" if fast_forward_only else "--ff"
     what = f"Merge of '{source_branch}' into '{target}'"
     invalid = _unsafe_source_path(repo, head.hexsha, source.hexsha)
@@ -854,7 +864,9 @@ def git_merge(
             )
     try:
         # The `-c` goes before the subcommand, for this one command only.
-        repo.git(c="merge.directoryRenames=false").merge(
+        repo.git(
+            c=["merge.directoryRenames=false", f"branch.{target}.mergeOptions="]
+        ).merge(
             mode,
             "--commit",
             "--no-squash",
