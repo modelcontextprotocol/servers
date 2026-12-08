@@ -36,8 +36,7 @@ from unittest import mock
 
 import git
 import pytest
-from conftest import connect, make_repo, wire
-from test_repository_config import root_of
+from conftest import connect, make_repo, root_of, wire
 
 from mcp_server_git import server
 from mcp_server_git.server import _rewrite_tree, git_checkout

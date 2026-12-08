@@ -19,8 +19,7 @@ from typing import Any
 
 import git
 import pytest
-from conftest import connect, make_repo, wire
-from test_submodule_config import embed, record_gitlink, root_of
+from conftest import connect, embed, make_repo, record_gitlink, root_of, wire
 
 from mcp_server_git import server as git_server
 from mcp_server_git.server import validate_opened_repo

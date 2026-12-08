@@ -144,6 +144,26 @@ async def test_fast_forward_still_fast_forwards_when_merge_commits_allowed(
     assert repo.head.commit == tip
 
 
+@pytest.mark.parametrize("target", ["main", "topic=work", "=topic"])
+async def test_target_branch_merge_options_cannot_pick_the_strategy(
+    repo: git.Repo, target: str
+):
+    # A `-s` in the target's mergeOptions would make git try that strategy
+    # (here `ours`, which drops the source's changes); the tool merges with
+    # its own strategy, as described (#5849), whatever the branch is called:
+    # a name may hold `=`, which `git -c` would split at.
+    diverge(repo, conflicting=False)
+    if target != "main":
+        repo.git.branch("-m", "main", target)
+    repo.git.config(f"branch.{target}.mergeOptions", "-s ours")
+
+    result = await merge(repo, "feature", fast_forward_only=False)
+
+    assert not result.get("isError")
+    assert (root_of(repo) / "feature.txt").read_text() == "feature\n"
+    assert len(repo.head.commit.parents) == 2
+
+
 async def test_conflict_is_aborted_and_reported(repo: git.Repo):
     diverge(repo, conflicting=True)
     head = repo.head.commit.hexsha
