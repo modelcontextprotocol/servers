@@ -465,8 +465,9 @@ it is the `security-advisory` skill.
   drivers or contents making Git run a program or reach outside the
   repository, however they got there. Git behaves the same way.
 - **Add no code that defends against hostile repository content.** The
-  hardening that does so today predates this model and is being removed
-  (#5839); a change to it removes, it does not extend.
+  hardening that once did so was removed when this model was adopted
+  (#5839); a report that it is missing is answered under the out-of-scope
+  class, not by putting it back.
 
 ## Maintenance rules
 
