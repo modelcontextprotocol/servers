@@ -1,13 +1,19 @@
+import os
+import sys
 from pathlib import Path
 from unittest import mock
 
 import git
 import pytest
+from conftest import connect, make_repo, wire
 from git.exc import BadName
 from mcp.server import Server
 
+from mcp_server_git import server
 from mcp_server_git.server import (
     OUTPUT_CONFIG,
+    _apply_merge_autostash,
+    configure_repo,
     git_add,
     git_branch,
     git_checkout,
@@ -20,7 +26,6 @@ from mcp_server_git.server import (
     git_reset,
     git_show,
     git_status,
-    harden_repo,
     serve,
     validate_repo_path,
 )
@@ -366,7 +371,7 @@ def test_git_diff_tools_print_non_ascii_path_unquoted(test_repository, tool):
     assert NON_ASCII_OCTAL not in result
 
 
-def test_harden_repo_sets_only_the_output_settings(test_repository):
+def test_configure_repo_sets_only_the_output_settings(test_repository):
     # The output settings outrank the repository's own values, for every git
     # command run for it, without being written to its config (#5842).
     repo = test_repository
@@ -375,22 +380,22 @@ def test_harden_repo_sets_only_the_output_settings(test_repository):
     config_path = Path(repo.git_dir) / "config"
     before = config_path.read_bytes()
 
-    harden_repo(repo)
+    configure_repo(repo)
 
     for key, value in OUTPUT_CONFIG:
         assert repo.git.config("--show-scope", "--get", key) == f"command\t{value}"
     assert config_path.read_bytes() == before
 
 
-def test_harden_repo_keeps_lazy_fetch_off(test_repository):
+def test_configure_repo_keeps_lazy_fetch_off(test_repository):
     # Until the per-call private object store goes (#5844), an object fetched
     # on demand would land there, so lazy fetching stays off.
-    harden_repo(test_repository)
+    configure_repo(test_repository)
 
     assert test_repository.git.environment()["GIT_NO_LAZY_FETCH"] == "1"
 
 
-def test_harden_repo_leaves_the_repositorys_programs_configured(test_repository):
+def test_configure_repo_leaves_the_repositorys_programs_configured(test_repository):
     # The repository is trusted the way git trusts it: its hooks path,
     # filter drivers and signing settings stay as it set them (#5839).
     repo = test_repository
@@ -403,13 +408,13 @@ def test_harden_repo_leaves_the_repositorys_programs_configured(test_repository)
     for key, value in own.items():
         repo.git.config(key, value)
 
-    harden_repo(repo)
+    configure_repo(repo)
 
     for key, value in own.items():
         assert repo.git.config("--show-scope", "--get", key) == f"local\t{value}"
 
 
-def test_harden_repo_keeps_the_users_command_line_configuration(
+def test_configure_repo_keeps_the_users_command_line_configuration(
     test_repository, monkeypatch
 ):
     # Settings the user passes through GIT_CONFIG_COUNT stay, numbered first.
@@ -417,7 +422,7 @@ def test_harden_repo_keeps_the_users_command_line_configuration(
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "From The Environment")
 
-    harden_repo(test_repository)
+    configure_repo(test_repository)
 
     git_env = test_repository.git.environment()
     assert git_env["GIT_CONFIG_COUNT"] == str(1 + len(OUTPUT_CONFIG))
@@ -631,6 +636,120 @@ def test_git_commit_stores_a_conflicting_merge_autostash(repo):
     assert len(repo.head.commit.parents) == 2
     assert not (Path(repo.git_dir) / "MERGE_AUTOSTASH").exists()
     assert repo.git.rev_parse("stash@{0}") == stash_oid
+
+
+def test_git_commit_reapplies_the_autostash_quietly(repo):
+    # Without -q, `git stash apply` ends by running `git status`, whose
+    # output the reply does not use.
+    _start_autostash_merge(repo, "line 1\nline 2\nline 3\nline 4\nline 5\nq\n")
+    with mock.patch.object(
+        server, "_rewrite_tree", wraps=server._rewrite_tree
+    ) as rewrite:
+        _apply_merge_autostash(repo)
+    ((args, _),) = [c for c in rewrite.call_args_list if c.args[1] == "stash"]
+    assert args[1:3] == ("stash", "apply") and "-q" in args
+
+
+def _stash_with_untracked(repo: git.Repo) -> str:
+    """A stash commit with a third, untracked-files parent, left unlisted."""
+    Path(repo.working_dir, "tracked.dat").write_text("staged\n")
+    repo.git.add("tracked.dat")
+    Path(repo.working_dir, "u.txt").write_text("new\n")
+    repo.git.stash("push", "-u", "-m", "untracked")
+    oid = repo.git.rev_parse("stash@{0}")
+    repo.git.stash("drop", "-q")
+    return oid
+
+
+def _merge_in_progress(repo: git.Repo) -> Path:
+    """A `--no-commit` merge of branch `side`; returns MERGE_AUTOSTASH's path."""
+    starting_branch = repo.active_branch.name
+    repo.git.checkout("-b", "side")
+    Path(repo.working_dir, "s.dat").write_text("side\n")
+    repo.git.add("s.dat")
+    repo.index.commit("side")
+    repo.git.checkout(starting_branch)
+    repo.git.merge("--no-ff", "--no-commit", "side")
+    return Path(repo.git_dir) / "MERGE_AUTOSTASH"
+
+
+def test_git_commit_keeps_an_autostash_with_untracked_files(repo):
+    # `git merge --autostash` never records untracked files, so a stash that
+    # holds them did not come from the merge: it is listed, not applied.
+    oid = _stash_with_untracked(repo)
+    autostash = _merge_in_progress(repo)
+    autostash.write_text(oid + "\n")
+
+    result = git_commit(repo, "merge side")
+
+    assert "holds untracked files and was not applied" in result
+    assert not Path(repo.working_dir, "u.txt").exists()
+    assert repo.git.rev_parse("stash@{0}") == oid
+    assert not autostash.exists()
+
+
+@pytest.mark.parametrize("record", ["0", "stash@{0}", "nonsense", "annotated tag"])
+def test_git_commit_leaves_an_autostash_record_that_is_not_a_commit_id(repo, record):
+    # git reads `git stash apply 0` as `stash@{0}`; a tag named `0` on an
+    # ordinary commit must not let a stash with untracked files through.
+    repo.git.tag("0")
+    Path(repo.working_dir, "u.txt").write_text("new\n")
+    repo.git.stash("push", "-u", "-m", "untracked")
+    if record == "annotated tag":
+        # A full object id, but of a tag: it peels to a different commit.
+        repo.git.tag("-a", "-m", "stash", "peeled", "stash@{0}")
+        record = repo.git.rev_parse("refs/tags/peeled")
+    autostash = _merge_in_progress(repo)
+    autostash.write_text(record + "\n")
+
+    result = git_commit(repo, "merge side")
+
+    assert "not a commit id; it was not applied, and is left in" in result
+    assert not Path(repo.working_dir, "u.txt").exists()
+    assert autostash.read_text() == record + "\n"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="creating a symbolic link needs a privilege"
+)
+@pytest.mark.anyio
+async def test_a_repository_whose_configuration_is_tracked_is_served(
+    tmp_path: Path,
+):
+    # The repository is trusted the way git trusts it (#5843): a `.git/config`
+    # that is a link to a tracked file, and an include of a tracked file, are
+    # read as git reads them, before and after a checkout rewrites them.
+    repo = make_repo(tmp_path / "repo")
+    root = Path(repo.working_dir)
+    config = Path(repo.git_dir) / "config"
+    included = (root / "inc.cfg").as_posix()
+    (root / "repo.cfg").write_text(
+        config.read_text() + f"[include]\n\tpath = {included}\n", newline="\n"
+    )
+    (root / "inc.cfg").write_text("[user]\n\tname = Included\n", newline="\n")
+    repo.index.add(["repo.cfg", "inc.cfg"])
+    repo.index.commit("track the configuration")
+    repo.git.checkout("-b", "feature")
+    (root / "inc.cfg").write_text("[user]\n\tname = Changed\n", newline="\n")
+    repo.index.add(["inc.cfg"])
+    repo.index.commit("change the included configuration")
+    repo.git.checkout("main")
+    config.unlink()
+    os.symlink(root / "repo.cfg", config)
+
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_checkout", {"repo_path": str(root), "branch_name": "feature"}
+            )
+        )
+
+    assert result == {
+        "content": [{"type": "text", "text": "Switched to branch 'feature'"}],
+        "isError": False,
+    }
+    assert repo.git.config("--get", "user.name") == "Changed"
+    repo.close()
 
 
 def test_git_reset(test_repository):

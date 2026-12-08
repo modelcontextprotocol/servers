@@ -16,7 +16,7 @@ import git
 import pytest
 from conftest import connect, make_repo, rmtree, wire
 
-from mcp_server_git.server import harden_repo, validate_opened_repo
+from mcp_server_git.server import configure_repo, validate_opened_repo
 
 DISAGREE = "is read by Git as"
 
@@ -85,7 +85,7 @@ async def test_the_bare_repository_alone_still_opens(tmp_path: Path):
 def test_validate_refuses_git_and_gitpython_disagreeing(tmp_path: Path):
     top = bare_holding_a_dot_git(tmp_path)
     repo = git.Repo(top, expand_vars=False)
-    harden_repo(repo)
+    configure_repo(repo)
     # Agreeing, as `open_repo` finds it before the variable is set.
     validate_opened_repo(repo, top, top)
 
