@@ -2755,13 +2755,19 @@ def create_server(repository: Path | None) -> MCPServer:
             "will be refused"
         )
 
-    def open_repo(repo_path: str) -> git.Repo:
+    def open_repo(repo_path: str, *, check_contents: bool = True) -> git.Repo:
         path = Path(repo_path)
         validate_repo_path(path, repository)
         # Opened at exactly the path checked above. GitPython expands a leading
         # `~` in a relative path whatever `expand_vars` says, so it is made
         # absolute first, which leaves nothing for it to expand.
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
+        if not check_contents:
+            # A read-only tool or a prompt: the repository is trusted the way
+            # git trusts it, so only the path the call names is checked
+            # (#5844). The write tools follow.
+            configure_repo(repo)
+            return repo
         try:
             refuse_outside_includes(repo, path, repository)
             # First, so that every git command run for the repository, the
@@ -2799,7 +2805,7 @@ def create_server(repository: Path | None) -> MCPServer:
             _GIT_LOCK,
             _one_call(),
             reported_as_invalid_params(),
-            open_repo(repo_path) as repo,
+            open_repo(repo_path, check_contents=False) as repo,
         ):
             return commit_message_prompt(repo)
 
@@ -2827,7 +2833,7 @@ def create_server(repository: Path | None) -> MCPServer:
             _GIT_LOCK,
             _one_call(),
             reported_as_invalid_params(),
-            open_repo(repo_path) as repo,
+            open_repo(repo_path, check_contents=False) as repo,
         ):
             return summarize_changes_prompt(repo, target)
 
@@ -2839,7 +2845,7 @@ def create_server(repository: Path | None) -> MCPServer:
     )
     @reports_failures
     def status(repo_path: RepoPath) -> str:
-        return f"Repository status:\n{git_status(open_repo(repo_path))}"
+        return f"Repository status:\n{git_status(open_repo(repo_path, check_contents=False))}"
 
     @server.tool(
         name=GitTools.DIFF_UNSTAGED.value,
@@ -2851,7 +2857,9 @@ def create_server(repository: Path | None) -> MCPServer:
     def diff_unstaged(
         repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
-        diff = git_diff_unstaged(open_repo(repo_path), context_lines)
+        diff = git_diff_unstaged(
+            open_repo(repo_path, check_contents=False), context_lines
+        )
         return f"Unstaged changes:\n{diff}"
 
     @server.tool(
@@ -2864,7 +2872,9 @@ def create_server(repository: Path | None) -> MCPServer:
     def diff_staged(
         repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES
     ) -> str:
-        diff = git_diff_staged(open_repo(repo_path), context_lines)
+        diff = git_diff_staged(
+            open_repo(repo_path, check_contents=False), context_lines
+        )
         return f"Staged changes:\n{diff}"
 
     @server.tool(
@@ -2888,7 +2898,9 @@ def create_server(repository: Path | None) -> MCPServer:
         ],
         context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
     ) -> str:
-        result = git_diff(open_repo(repo_path), target, context_lines)
+        result = git_diff(
+            open_repo(repo_path, check_contents=False), target, context_lines
+        )
         return f"Diff with {target}:\n{result}"
 
     @server.tool(
@@ -2984,7 +2996,10 @@ def create_server(repository: Path | None) -> MCPServer:
         ] = None,
     ) -> str:
         entries = git_log(
-            open_repo(repo_path), max_count, start_timestamp, end_timestamp
+            open_repo(repo_path, check_contents=False),
+            max_count,
+            start_timestamp,
+            end_timestamp,
         )
         if not entries and (start_timestamp or end_timestamp):
             # #5552: an empty history under a filter reads as "the repository
@@ -3103,7 +3118,7 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ],
     ) -> str:
-        return git_show(open_repo(repo_path), revision)
+        return git_show(open_repo(repo_path, check_contents=False), revision)
 
     @server.tool(
         name=GitTools.BRANCH.value,
@@ -3133,7 +3148,12 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ] = None,
     ) -> str:
-        return git_branch(open_repo(repo_path), branch_type, contains, not_contains)
+        return git_branch(
+            open_repo(repo_path, check_contents=False),
+            branch_type,
+            contains,
+            not_contains,
+        )
 
     @server.tool(
         name=GitTools.REMOTE.value,
@@ -3150,7 +3170,7 @@ def create_server(repository: Path | None) -> MCPServer:
     def remote(
         repo_path: RepoPath,
     ) -> str:
-        return git_remote(open_repo(repo_path))
+        return git_remote(open_repo(repo_path, check_contents=False))
 
     return server
 

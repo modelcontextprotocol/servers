@@ -11,7 +11,6 @@ Each test drives the real server through an in-process client
 outside the allowed repository is unchanged.
 """
 
-import os
 import sys
 import time
 from pathlib import Path
@@ -123,80 +122,6 @@ async def test_a_nested_submodule_index_linked_outside_is_refused(
 
     assert refused(result, LEADS_OUTSIDE, index.resolve()), result
     assert index.read_bytes() == before
-
-
-async def test_a_submodule_git_file_naming_a_repository_outside_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    other = make_repo(tmp_path / "other")
-    other.close()
-    sm = root_of(repo) / "sm"
-    sm.mkdir()
-    (sm / ".git").write_text(f"gitdir: {tmp_path / 'other' / '.git'}\n")
-    record_gitlink(repo, "sm", repo.head.commit.hexsha)
-
-    result = await call("git_status", {"repo_path": str(root_of(repo))}, root_of(repo))
-
-    other_git_dir = (tmp_path / "other" / ".git").resolve()
-    assert refused(result, GIT_DIR_OUTSIDE, other_git_dir), result
-
-
-async def test_a_submodule_git_dir_file_with_another_hard_link_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    elsewhere = tmp_path / "elsewhere.txt"
-    elsewhere.write_text("kept\n")
-    sm = embed(repo, "sm")
-    sm.close()
-    reflog = root_of(repo) / "sm" / ".git" / "logs" / "HEAD"
-    reflog.unlink()
-    try:
-        os.link(elsewhere, reflog)
-    except OSError:
-        pytest.skip("hard links are not available")
-
-    result = await call("git_status", {"repo_path": str(root_of(repo))}, root_of(repo))
-
-    assert refused(result, "a file with more than one hard link", elsewhere), result
-    assert elsewhere.read_text() == "kept\n"
-
-
-async def test_a_submodule_git_dir_in_the_working_tree_is_refused(repo: git.Repo):
-    # Inside the allowed repository, but not under a `.git` directory.
-    make_repo(root_of(repo) / "store").close()
-    (root_of(repo) / "store" / ".git").rename(root_of(repo) / "plain")
-    sm = root_of(repo) / "sm"
-    sm.mkdir()
-    (sm / ".git").write_text("gitdir: ../plain\n")
-    record_gitlink(repo, "sm", repo.head.commit.hexsha)
-
-    result = await call("git_status", {"repo_path": str(root_of(repo))}, root_of(repo))
-
-    assert refused(result, NOT_UNDER_DOT_GIT, root_of(repo) / "plain"), result
-
-
-@needs_symlinks
-async def test_a_submodule_common_dir_outside_is_refused_before_any_walk(
-    tmp_path: Path, repo: git.Repo
-):
-    # The submodule's own git directory links into its common directory,
-    # which lies outside: the refusal is for the common directory, before
-    # anything either one holds is walked or named.
-    elsewhere = make_repo(tmp_path / "elsewhere")
-    elsewhere.close()
-    common = (tmp_path / "elsewhere" / ".git").resolve()
-    embed(repo, "sm").close()
-    git_dir = root_of(repo) / "sm" / ".git"
-    (git_dir / "commondir").write_text(f"{common}\n")
-    try:
-        (git_dir / "zz").symlink_to(common)
-        (common / "leak").symlink_to(tmp_path)
-    except OSError:
-        pytest.skip("symlinks are not available")
-
-    result = await call("git_status", {"repo_path": str(root_of(repo))}, root_of(repo))
-
-    assert refused(result, GIT_DIR_OUTSIDE, tmp_path / "elsewhere"), result
 
 
 async def test_a_checked_out_submodule_is_served(repo: git.Repo):
@@ -413,24 +338,3 @@ def test_a_submodule_reached_twice_is_checked_once(repo: git.Repo):
     git_server._ROOT_GIT_DIRS.pop(root_of(repo), None)
 
     validate_opened_repo(repo, root_of(repo), root_of(repo))
-
-
-async def test_a_linked_worktree_submodule_naming_the_main_git_dir_is_refused(
-    tmp_path: Path,
-):
-    # A linked worktree's common directory lies outside the root and is its
-    # own, but only under `modules/` does it hold a submodule's git
-    # directory; the common directory itself belongs to the main checkout.
-    main = make_repo(tmp_path / "main")
-    worktree = tmp_path / "worktree"
-    main.git.worktree("add", str(worktree))
-    common = Path(main.git_dir).resolve()
-    (worktree / "sm").mkdir()
-    (worktree / "sm" / ".git").write_text(f"gitdir: {common}\n")
-    with git.Repo(worktree) as linked:
-        record_gitlink(linked, "sm", linked.head.commit.hexsha)
-    try:
-        result = await call("git_status", {"repo_path": str(worktree)}, worktree)
-        assert refused(result, GIT_DIR_OUTSIDE, common), result
-    finally:
-        main.close()

@@ -154,34 +154,6 @@ async def test_submodule_cloned_from_a_local_path_is_accepted(
 
 
 @needs_symlinks
-async def test_link_onto_a_shared_object_store_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    # The exemption holds only for the store itself: a link to a shared
-    # object file is refused, whether it leads into the store, onto the
-    # directory holding it, or to the file.
-    clone = git.Repo.clone_from(root_of(repo), tmp_path / "clone")
-    clone_root = root_of(clone)
-    git_dir = Path(clone.git_dir).resolve()
-    clone.close()
-    shared = next(
-        p
-        for p in (git_dir / "objects").rglob("*")
-        if p.is_file() and p.stat().st_nlink > 1
-    )
-    for name, target, is_dir in (
-        ("into-store", shared.parent, True),
-        ("onto-git-dir", git_dir, True),
-        ("onto-file", shared, False),
-    ):
-        link = git_dir / name
-        link.symlink_to(target, target_is_directory=is_dir)
-        result = await call(clone_root, "git_status", {"repo_path": str(clone_root)})
-        assert refuses(result, link), (name, result)
-        link.unlink()
-
-
-@needs_symlinks
 async def test_links_without_shared_files_are_accepted(repo: git.Repo):
     # With no shared object file, a link back to the git directory is as
     # before.
@@ -242,23 +214,6 @@ def test_hooks_linked_to_a_shared_directory_is_not_walked(
 
 
 @needs_symlinks
-async def test_hard_link_in_a_real_hooks_directory_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    # A real hooks directory is part of the git directory, so its files are
-    # checked like any other.
-    root = root_of(repo)
-    git_dir = Path(repo.git_dir).resolve()
-    (tmp_path / "original").write_text("x\n")
-    linked = git_dir / "hooks" / "pre-commit"
-    linked.parent.mkdir(exist_ok=True)
-    linked.unlink(missing_ok=True)
-    os.link(tmp_path / "original", linked)
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert refuses(result, linked), result
-
-
-@needs_symlinks
 def test_links_in_a_real_hooks_directory_are_not_followed(
     tmp_path: Path, repo: git.Repo
 ):
@@ -271,20 +226,3 @@ def test_links_in_a_real_hooks_directory_are_not_followed(
     git_dir = Path(repo.git_dir).resolve()
     (git_dir / "hooks" / "shared").symlink_to(shared, target_is_directory=True)
     _check_shared_files(root_of(repo), {git_dir})
-
-
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0,
-    reason="needs POSIX permissions that bind the caller",
-)
-async def test_unreadable_directory_is_refused_not_crashed(repo: git.Repo):
-    root = root_of(repo)
-    unreadable = Path(repo.git_dir).resolve() / "hooks" / "locked"
-    unreadable.mkdir(parents=True)
-    unreadable.chmod(0)
-    try:
-        result = await call(root, "git_status", {"repo_path": str(root)})
-    finally:
-        unreadable.chmod(0o700)
-    assert refuses(result, unreadable), result
-    assert "which cannot be read" in result["content"][0]["text"]

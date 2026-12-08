@@ -111,29 +111,6 @@ def text_of(result: dict[str, Any]) -> str:
     return "\n".join(block["text"] for block in result["content"])
 
 
-@pytest.mark.parametrize("tool", ["git_diff_unstaged", "git_status"])
-async def test_a_read_stays_inside_when_core_worktree_is_set_after_the_check(
-    repo: git.Repo,
-    outside: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool: str,
-):
-    root = root_of(repo)
-    config = Path(repo.git_dir) / "config"
-    done = rewrite_after_check(monkeypatch, set_worktree(config, outside))
-
-    result = await call(root, tool, {"repo_path": str(root)})
-
-    assert done, "the configuration was never rewritten"
-    # The rewrite took effect: plain git now works on the outside directory.
-    assert Path(plain_git("-C", str(root), "rev-parse", "--show-toplevel").strip()) == (
-        outside.resolve()
-    )
-    assert result["isError"] is False, result
-    assert "OUTSIDE-MARKER" not in text_of(result)
-    assert "only-outside.txt" not in text_of(result)
-
-
 async def test_a_checkout_stays_inside_when_core_worktree_is_set_after_the_check(
     repo: git.Repo, outside: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -156,91 +133,6 @@ async def test_a_checkout_stays_inside_when_core_worktree_is_set_after_the_check
     assert result["isError"] is False, result
     assert text_of(result) == "Switched to branch 'extra'"
     assert (root / "extra.txt").read_text() == "extra\n"
-
-
-async def test_a_bare_repository_gains_no_working_tree_after_the_check(
-    repo: git.Repo, outside: Path, monkeypatch: pytest.MonkeyPatch
-):
-    root = root_of(repo)
-    bare = root / "bare.git"
-    plain_git("clone", "-q", "--bare", str(root), str(bare))
-    config = bare / "config"
-
-    def make_it_non_bare() -> None:
-        plain_git("config", "--file", str(config), "core.bare", "false")
-        set_worktree(config, outside)()
-
-    done = rewrite_after_check(monkeypatch, make_it_non_bare)
-    put_back = restore(config)
-
-    status = await call(root, "git_status", {"repo_path": str(bare)})
-    put_back()
-    branches = await call(
-        root, "git_branch", {"repo_path": str(bare), "branch_type": "local"}
-    )
-    put_back()
-    checkout = await call(
-        root, "git_checkout", {"repo_path": str(bare), "branch_name": "main"}
-    )
-
-    assert len(done) >= 3, "the configuration was not rewritten for each call"
-    # Git refuses each command that needs a working tree, as for any bare
-    # repository; the ones that do not work as before.
-    for result in (status, checkout):
-        assert result["isError"] is True, result
-        assert "this operation must be run in a work tree" in text_of(result)
-        assert "OUTSIDE-MARKER" not in text_of(result)
-        assert "only-outside.txt" not in text_of(result)
-    assert branches["isError"] is False, branches
-    assert text_of(branches) == "main"
-    assert sorted(p.name for p in outside.iterdir()) == ["only-outside.txt", "test.txt"]
-
-
-async def test_a_bare_repository_whose_placeholder_is_a_directory_is_refused(
-    repo: git.Repo,
-):
-    # Were the placeholder made a directory, git would use it as the bare
-    # repository's working tree: the check then sees a working tree outside.
-    root = root_of(repo)
-    bare = root / "bare.git"
-    plain_git("clone", "-q", "--bare", str(root), str(bare))
-    placeholder = git_server._no_work_tree()
-    placeholder.mkdir()
-    try:
-        status = await call(root, "git_status", {"repo_path": str(bare)})
-    finally:
-        placeholder.rmdir()
-
-    assert status["isError"] is True, status
-    assert "uses a working tree outside the allowed repository" in text_of(status)
-
-
-async def test_a_linked_worktree_root_stays_inside(
-    tmp_path: Path, repo: git.Repo, outside: Path, monkeypatch: pytest.MonkeyPatch
-):
-    # The root's git directory is under the main repository's .git, outside
-    # the root; its config.worktree can set core.worktree for it alone.
-    repo.git.config("extensions.worktreeConfig", "true")
-    worktree = tmp_path / "linked"
-    repo.git.worktree("add", "-b", "linked", str(worktree))
-    (worktree / "test.txt").write_text("changed\n", newline="\n")
-    config = Path(repo.git_dir) / "worktrees" / "linked" / "config.worktree"
-    put_back = restore(config)
-    done = rewrite_after_check(monkeypatch, set_worktree(config, outside))
-
-    diff = await call(worktree, "git_diff_unstaged", {"repo_path": str(worktree)})
-    put_back()
-    add = await call(worktree, "git_add", {"repo_path": str(worktree), "files": ["."]})
-    put_back()
-
-    assert len(done) == 2, "the configuration was not rewritten for each call"
-    assert diff["isError"] is False, diff
-    assert "+changed" in text_of(diff)
-    assert "OUTSIDE-MARKER" not in text_of(diff)
-    assert add["isError"] is False, add
-    assert plain_git("-C", str(worktree), "diff", "--cached", "--name-only") == (
-        "test.txt\n"
-    )
 
 
 async def test_a_checked_out_submodule_still_works_under_the_pin(

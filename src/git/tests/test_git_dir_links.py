@@ -115,35 +115,6 @@ async def test_hooks_is_checked_like_any_other_entry(tmp_path: Path, repo: git.R
     assert repo.head.commit.message.strip() == "initial commit"
 
 
-async def test_hooks_linked_outside_is_refused(tmp_path: Path, repo: git.Repo):
-    root = root_of(repo)
-    shared = tmp_path / "shared-hooks"
-    shared.mkdir()
-    hooks = Path(repo.git_dir) / "hooks"
-    rmtree(hooks)
-    hooks.symlink_to(shared, target_is_directory=True)
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert refuses(result, hooks), result
-
-
-async def test_refusal_names_the_entry_not_where_it_resolves(
-    tmp_path: Path, repo: git.Repo
-):
-    # The link names a path that is itself a link elsewhere: the refusal
-    # names the entry in the git directory only.
-    root = root_of(repo)
-    private = tmp_path / "private-vault" / "keys"
-    private.mkdir(parents=True)
-    well_known = tmp_path / "well-known"
-    well_known.symlink_to(private, target_is_directory=True)
-    probe = Path(repo.git_dir) / "refs" / "probe"
-    probe.symlink_to(well_known, target_is_directory=True)
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert refuses(result, probe), result
-    assert "private-vault" not in text(result)
-    assert str(well_known) not in text(result)
-
-
 async def test_submodule_is_accepted(tmp_path: Path, repo: git.Repo):
     # The submodule's git directory is `.git/modules/<name>` of the
     # superproject, which its checkout's `.git` file names.
@@ -245,99 +216,9 @@ async def test_git_dir_in_the_working_tree_is_refused(tmp_path: Path):
     assert not (root / "store" / "logs" / "HEAD").exists()
 
 
-async def test_nested_git_dir_in_the_working_tree_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    # A nested repository whose `.git` file names a folder elsewhere in the
-    # allowed tree.
-    root = root_of(repo)
-    nested = make_repo(root / "nested")
-    nested.close()
-    (root / "nested" / ".git").rename(root / "store")
-    (root / "nested" / ".git").write_text(f"gitdir: {root / 'store'}\n")
-    result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert result["isError"] is True and IN_THE_TREE in text(result), result
-    assert str(root / "store") not in text(result)
-
-
-async def test_common_dir_in_the_working_tree_is_refused(
-    tmp_path: Path, repo: git.Repo
-):
-    # A nested repository whose own `.git` is in place but whose `commondir`
-    # names a folder elsewhere in the allowed tree.
-    root = root_of(repo)
-    store = make_repo(root / "elsewhere")
-    store.close()
-    nested = make_repo(root / "nested")
-    nested.close()
-    (root / "nested" / ".git" / "commondir").write_text("../../elsewhere-store\n")
-    (root / "elsewhere" / ".git").rename(root / "elsewhere-store")
-    result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert result["isError"] is True and IN_THE_TREE in text(result), result
-
-
 async def test_bare_repository_root_is_accepted(tmp_path: Path, repo: git.Repo):
     # A bare repository is its own git directory and has no working tree.
     bare = tmp_path / "bare.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(root_of(repo)), str(bare))
     result = await call(bare, "git_log", {"repo_path": str(bare)})
     assert result["isError"] is False, result
-
-
-async def test_refusal_of_a_git_dir_outside_names_no_resolved_path(
-    tmp_path: Path, repo: git.Repo
-):
-    # `.git` is a link, through a well-known path, to another repository's.
-    root = root_of(repo)
-    secret = make_repo(tmp_path / "hidden" / "deep" / "secretrepo")
-    secret.close()
-    well_known = tmp_path / "well-known"
-    well_known.symlink_to(tmp_path / "hidden", target_is_directory=True)
-    (root / "nested").mkdir()
-    (root / "nested" / ".git").symlink_to(
-        well_known / "deep" / "secretrepo" / ".git", target_is_directory=True
-    )
-    result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert result["isError"] is True, result
-    assert "uses a git directory outside the allowed repository" in text(result)
-    assert "hidden" not in text(result)
-    assert "well-known" not in text(result)
-
-
-async def test_refusal_of_a_working_tree_outside_names_no_resolved_path(
-    tmp_path: Path, repo: git.Repo
-):
-    # `core.worktree` names a link, through a well-known path, to elsewhere.
-    root = root_of(repo)
-    (tmp_path / "hidden" / "deep" / "elsewhere").mkdir(parents=True)
-    well_known = tmp_path / "well-known"
-    well_known.symlink_to(tmp_path / "hidden", target_is_directory=True)
-    nested = make_repo(root / "nested")
-    with nested.config_writer() as config:
-        config.set_value("core", "worktree", str(well_known / "deep" / "elsewhere"))
-    nested.close()
-    result = await call(root, "git_status", {"repo_path": str(root / "nested")})
-    assert result["isError"] is True, result
-    assert "uses a working tree outside the allowed repository" in text(result)
-    assert "hidden" not in text(result)
-    assert "well-known" not in text(result)
-
-
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0,
-    reason="needs POSIX permissions that bind the caller",
-)
-async def test_unreadable_directory_is_refused_not_crashed(repo: git.Repo):
-    # `hooks` is walked now, and may hold a directory the server cannot list.
-    root = root_of(repo)
-    unreadable = Path(repo.git_dir).resolve() / "hooks" / "locked"
-    unreadable.mkdir(parents=True)
-    unreadable.chmod(0)
-    try:
-        result = await call(root, "git_status", {"repo_path": str(root)})
-    finally:
-        unreadable.chmod(0o700)
-    assert result["isError"] is True, result
-    assert f"has '{unreadable}' in its git directory, which cannot be read" in text(
-        result
-    ), result

@@ -14,7 +14,7 @@ from typing import Any
 
 import git
 import pytest
-from conftest import connect, make_repo, rmtree, wire
+from conftest import connect, make_repo, wire
 
 from mcp_server_git import server as git_server
 from mcp_server_git.server import (
@@ -55,78 +55,6 @@ def refused(result: dict[str, Any], used: Path) -> bool:
     )
 
 
-async def test_a_root_whose_git_file_names_another_repository_is_refused(
-    tmp_path: Path,
-) -> None:
-    other = outside_repo(tmp_path / "other")
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / ".git").write_text(f"gitdir: {other.git_dir}\n")
-    try:
-        result = await show(root, root, "HEAD:outside.txt")
-        assert refused(result, Path(other.git_dir).resolve()), result
-        # The other repository named directly is refused as before.
-        direct = await show(root, tmp_path / "other", "HEAD:outside.txt")
-        assert direct["isError"] is True
-        assert OUTSIDE_TEXT not in direct["content"][0]["text"]
-    finally:
-        other.close()
-
-
-async def test_a_root_whose_git_dir_is_replaced_after_startup_is_refused(
-    tmp_path: Path,
-) -> None:
-    other = outside_repo(tmp_path / "other")
-    root_repo = make_repo(tmp_path / "root")
-    root = tmp_path / "root"
-    root_repo.close()
-    try:
-        async with connect(root) as session:
-            before = wire(
-                await session.call_tool(
-                    "git_show", {"repo_path": str(root), "revision": "HEAD:test.txt"}
-                )
-            )
-            assert before["isError"] is False
-            rmtree(root / ".git")
-            (root / ".git").write_text(f"gitdir: {other.git_dir}\n")
-            after = wire(
-                await session.call_tool(
-                    "git_show",
-                    {"repo_path": str(root), "revision": "HEAD:outside.txt"},
-                )
-            )
-        assert refused(after, Path(other.git_dir).resolve()), after
-    finally:
-        other.close()
-
-
-@pytest.mark.parametrize("when", ["before startup", "after startup"])
-async def test_a_root_whose_commondir_names_another_repository_is_refused(
-    tmp_path: Path, when: str
-) -> None:
-    other = outside_repo(tmp_path / "other")
-    root_repo = make_repo(tmp_path / "root")
-    root = tmp_path / "root"
-    commondir = Path(root_repo.git_dir) / "commondir"
-    root_repo.close()
-    if when == "before startup":
-        commondir.write_text(f"{other.git_dir}\n")
-    try:
-        async with connect(root) as session:
-            if when == "after startup":
-                commondir.write_text(f"{other.git_dir}\n")
-            result = wire(
-                await session.call_tool(
-                    "git_show",
-                    {"repo_path": str(root), "revision": "HEAD:outside.txt"},
-                )
-            )
-        assert refused(result, Path(other.git_dir).resolve()), result
-    finally:
-        other.close()
-
-
 async def test_a_linked_worktree_root_is_served(tmp_path: Path) -> None:
     main = make_repo(tmp_path / "main")
     worktree = tmp_path / "worktree"
@@ -151,39 +79,6 @@ async def test_a_linked_worktree_root_with_relative_paths_is_served(
     try:
         result = await show(worktree, worktree, "HEAD:test.txt")
         assert result["isError"] is False, result
-    finally:
-        main.close()
-
-
-async def test_a_root_naming_another_worktrees_git_dir_is_refused(
-    tmp_path: Path,
-) -> None:
-    # The other repository's linked worktree record names its own worktree,
-    # not this root, so the root cannot claim it.
-    other = outside_repo(tmp_path / "other")
-    other.git.worktree("add", str(tmp_path / "other-wt"))
-    record = Path(other.git_dir) / "worktrees" / "other-wt"
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / ".git").write_text(f"gitdir: {record}\n")
-    try:
-        result = await show(root, root, "HEAD:outside.txt")
-        assert refused(result, record.resolve()), result
-    finally:
-        other.close()
-
-
-async def test_a_worktree_record_without_its_gitdir_file_is_refused(
-    tmp_path: Path,
-) -> None:
-    main = make_repo(tmp_path / "main")
-    worktree = tmp_path / "worktree"
-    main.git.worktree("add", str(worktree))
-    record = Path(main.git_dir) / "worktrees" / "worktree"
-    (record / "gitdir").unlink()
-    try:
-        result = await show(worktree, worktree, "HEAD:test.txt")
-        assert refused(result, record.resolve()), result
     finally:
         main.close()
 
@@ -235,24 +130,6 @@ async def test_a_submodule_root_is_served(tmp_path: Path) -> None:
     try:
         result = await show(module, module, "HEAD:test.txt")
         assert result["isError"] is False, result
-    finally:
-        superproject.close()
-
-
-async def test_a_root_naming_another_submodules_git_dir_is_refused(
-    tmp_path: Path,
-) -> None:
-    # The submodule's git directory sets `core.worktree` to the submodule's
-    # own checkout, not this root, so the root cannot claim it.
-    superproject, _ = add_submodule(tmp_path)
-    modules = (tmp_path / "super" / ".git" / "modules" / "mod").resolve()
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / ".git").write_text(f"gitdir: {modules}\n")
-    try:
-        result = await show(root, root, "HEAD:test.txt")
-        assert result["isError"] is True, result
-        assert git_server._ROOT_GIT_DIRS[root] is None
     finally:
         superproject.close()
 

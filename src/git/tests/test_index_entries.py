@@ -9,20 +9,14 @@
 # every outside file is a marker in the test's own tmp_path.
 
 import hashlib
-import os
 import struct
 import subprocess
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 import git
 import pytest
 from conftest import connect, make_repo, rmtree, wire
-from mcp.shared.exceptions import MCPError
-from mcp.types import INVALID_PARAMS
-from test_eras import MODERN
-from test_eras import connect as connect_era
 from test_junction import junction, windows_only
 
 MARKER = "MARKER-OUTSIDE-THE-REPOSITORY"
@@ -70,95 +64,6 @@ TOOLS = [
     ("git_diff_staged", {}),
     ("git_status", {}),
 ]
-
-
-@pytest.mark.parametrize(("tool", "extra"), TOOLS)
-async def test_index_entry_outside_the_working_tree_is_refused(
-    tmp_path: Path, tool: str, extra: dict[str, Any]
-):
-    outside_marker(tmp_path)
-    root = tmp_path / "repo"
-    forged_repo(root, ["../outside/secret.txt", "../outside/absent.txt"]).close()
-    result = await call(root, tool, {"repo_path": str(root), **extra})
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert f"has an index entry '../outside/absent.txt' {REFUSED}" in text
-    assert MARKER not in text
-
-
-async def test_index_entry_in_a_nested_repository_is_refused(tmp_path: Path):
-    # A repository vendored inside the allowed one, received with its .git.
-    outside_marker(tmp_path)
-    root = tmp_path / "repo"
-    make_repo(root).close()
-    nested = root / "vendor" / "lib"
-    forged_repo(nested, ["../../../outside/secret.txt"]).close()
-    result = await call(root, "git_diff_unstaged", {"repo_path": str(nested)})
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert f"'../../../outside/secret.txt' {REFUSED}" in text
-    assert MARKER not in text
-
-
-async def test_index_is_checked_whole_when_the_worktree_is_a_parent(
-    tmp_path: Path,
-):
-    # GitPython runs git from the directory holding `.git`, ignoring
-    # `core.worktree`. With the working tree a parent of it, a bare `ls-files`
-    # would list only the entries under that subdirectory, and miss one that
-    # git joins to the parent: the check lists the index from its top.
-    outside_marker(tmp_path)
-    root = tmp_path / "repo"
-    make_repo(root).close()
-    nested = root / "sub"
-    repo = forged_repo(nested, ["../outside/secret.txt"])
-    try:
-        with repo.config_writer() as config:
-            config.set_value("core", "worktree", "../..")
-    finally:
-        repo.close()
-    result = await call(root, "git_diff_unstaged", {"repo_path": str(nested)})
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert f"'../outside/secret.txt' {REFUSED}" in text
-    assert MARKER not in text
-
-
-async def test_refusal_escapes_the_entry_name(tmp_path: Path):
-    # The name is the repository's own: no line break or escape sequence of it
-    # reaches the result as is.
-    root = tmp_path / "repo"
-    forged_repo(root, ["../x\n\x1b[31mred"]).close()
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert "'../x\\n\\x1b[31mred'" in text
-    assert "\n" not in text and "\x1b" not in text
-
-
-@pytest.mark.parametrize(
-    "entry", ["/abs/path", "./test.txt", "a//b", ".git/config", "sub/.GIT/x"]
-)
-async def test_every_entry_git_add_refuses_is_refused(tmp_path: Path, entry: str):
-    root = tmp_path / "repo"
-    forged_repo(root, [entry, "test.txt"]).close()
-    result = await call(root, "git_status", {"repo_path": str(root)})
-    assert result["isError"] is True
-    assert f"'{entry}' {REFUSED}" in result["content"][0]["text"]
-
-
-@pytest.mark.parametrize("prompt", ["git_commit_message", "git_summarize_changes"])
-async def test_prompts_refuse_a_forged_index(tmp_path: Path, prompt: str):
-    # The prompts embed the repository's changes, through the same open_repo.
-    outside_marker(tmp_path)
-    root = tmp_path / "repo"
-    forged_repo(root, ["../outside/secret.txt"]).close()
-    async with connect_era(MODERN, root) as client:
-        with pytest.raises(MCPError) as excinfo:
-            await client.get_prompt(prompt, {"repo_path": str(root)})
-    assert excinfo.value.error.code == INVALID_PARAMS
-    assert REFUSED in excinfo.value.error.message
-    assert MARKER not in excinfo.value.error.message
 
 
 async def test_forged_index_is_read_without_repository(tmp_path: Path):
@@ -240,63 +145,6 @@ def linked_repo(tmp_path: Path) -> Path:
     make_repo(root).close()
     (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
     return root
-
-
-@pytest.mark.parametrize(("tool", "extra"), TOOLS)
-async def test_unmerged_entry_behind_a_symlink_is_refused(
-    tmp_path: Path, tool: str, extra: dict[str, Any]
-):
-    root = linked_repo(tmp_path)
-    with git.Repo(root) as repo:
-        unmerged(repo, "link/secret.txt")
-        # Unchecked, git reads the outside file: the precondition.
-        assert MARKER in repo.git.diff()
-    result = await call(root, tool, {"repo_path": str(root), **extra})
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert f"has an index entry 'link/secret.txt' {BEHIND}" in text
-    assert MARKER not in text
-
-
-async def test_unmerged_entry_behind_a_nested_symlink_is_refused(tmp_path: Path):
-    root = linked_repo(tmp_path)
-    (root / "dir").mkdir()
-    (root / "dir" / "deeper").symlink_to(tmp_path / "outside", target_is_directory=True)
-    with git.Repo(root) as repo:
-        # Two entries under the same ordinary directory, the plain one listed
-        # first (the index is sorted): `dir` is looked up once for both.
-        unmerged(repo, "dir/a-plain.txt")
-        unmerged(repo, "dir/deeper/secret.txt")
-    looked_up: list[bytes] = []
-    lstat = os.lstat
-
-    def recording_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-        looked_up.append(os.fsencode(path))
-        return lstat(path, *args, **kwargs)
-
-    with mock.patch("mcp_server_git.server.os.lstat", recording_lstat):
-        result = await call(root, "git_diff_unstaged", {"repo_path": str(root)})
-    # By name: git may spell the working tree differently from `root`.
-    assert [os.path.basename(p) for p in looked_up].count(b"dir") == 1
-    assert result["isError"] is True
-    text = result["content"][0]["text"]
-    assert f"'dir/deeper/secret.txt' {BEHIND}" in text
-    assert MARKER not in text
-
-
-@pytest.mark.parametrize("prompt", ["git_commit_message", "git_summarize_changes"])
-async def test_prompts_refuse_an_unmerged_entry_behind_a_symlink(
-    tmp_path: Path, prompt: str
-):
-    root = linked_repo(tmp_path)
-    with git.Repo(root) as repo:
-        unmerged(repo, "link/secret.txt")
-    async with connect_era(MODERN, root) as client:
-        with pytest.raises(MCPError) as excinfo:
-            await client.get_prompt(prompt, {"repo_path": str(root)})
-    assert excinfo.value.error.code == INVALID_PARAMS
-    assert BEHIND in excinfo.value.error.message
-    assert MARKER not in excinfo.value.error.message
 
 
 async def test_directory_replaced_by_a_symlink_is_accepted(tmp_path: Path):

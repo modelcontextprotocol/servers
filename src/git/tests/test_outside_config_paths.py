@@ -115,46 +115,6 @@ async def test_tilde_attributes_file_is_expanded_and_refused(
     assert "core.attributesFile" in text_of(result)
 
 
-@pytest.mark.parametrize(
-    "key", ["core.attributesFile", "core.excludesFile", "diff.orderFile"]
-)
-@pytest.mark.parametrize("value", ["absolute", "relative"])
-async def test_outside_path_setting_is_refused(
-    tmp_path: Path, outside: Path, key: str, value: str
-):
-    root = tmp_path / "repo"
-    path = str(outside) if value == "absolute" else "../outside/file"
-    make_repo(root).git.config(key, path)
-    result = await status(root)
-    assert result["isError"] is True
-    assert key in text_of(result)
-    assert MARKER not in text_of(result)
-
-
-@pytest.mark.parametrize("key", ["include.path", "includeIf.gitdir:**/.path"])
-async def test_setting_from_an_included_file_is_refused(
-    tmp_path: Path, outside: Path, key: str
-):
-    root = tmp_path / "repo"
-    repo = make_repo(root)
-    included = root / "included.cfg"
-    included.write_text(f"[core]\n\texcludesFile = {outside.as_posix()}\n")
-    repo.git.config(key, str(included))
-    result = await status(root)
-    assert result["isError"] is True
-    assert "core.excludesFile" in text_of(result)
-
-
-async def test_worktree_scope_setting_is_refused(tmp_path: Path, outside: Path):
-    root = tmp_path / "repo"
-    repo = make_repo(root)
-    repo.git.config("extensions.worktreeConfig", "true")
-    repo.git.config("--worktree", "core.attributesFile", str(outside))
-    result = await status(root)
-    assert result["isError"] is True
-    assert "core.attributesFile" in text_of(result)
-
-
 async def test_global_settings_outside_are_accepted(
     tmp_path: Path, outside: Path, isolated_global_config: Path
 ):
@@ -280,30 +240,6 @@ async def test_a_submodules_outside_attributes_file_is_refused(
     assert "core.attributesFile" in text_of(result)
 
 
-async def test_a_nested_submodules_setting_is_refused(tmp_path: Path, outside: Path):
-    inner = make_repo(tmp_path / "inner")
-    inner.close()
-    middle = make_repo(tmp_path / "middle")
-    middle.git(c="protocol.file.allow=always").submodule(
-        "add", "-q", str(tmp_path / "inner"), "inner"
-    )
-    middle.index.commit("inner")
-    middle.close()
-    root = tmp_path / "repo"
-    repo = make_repo(root)
-    repo.git(c="protocol.file.allow=always").submodule(
-        "add", "-q", str(tmp_path / "middle"), "middle"
-    )
-    repo.git(c="protocol.file.allow=always").submodule(
-        "update", "--init", "--recursive", "-q"
-    )
-    git.Git(root / "middle" / "inner").config("diff.orderFile", str(outside))
-    result = await status(root)
-    assert result["isError"] is True
-    assert "submodule at 'middle/inner'" in text_of(result)
-    assert "diff.orderFile" in text_of(result)
-
-
 async def test_a_submodule_setting_inside_is_accepted(tmp_path: Path):
     repo, sub = with_submodule(tmp_path)
     git.Git(sub).config("core.excludesFile", "ignored")
@@ -316,25 +252,6 @@ async def test_a_submodule_not_checked_out_is_skipped(tmp_path: Path):
     repo.git.submodule("deinit", "-q", "-f", "sub")
     result = await status(Path(repo.working_dir))
     assert result["isError"] is False, result
-
-
-async def test_a_submodule_with_unreadable_configuration_is_refused(tmp_path: Path):
-    repo, _ = with_submodule(tmp_path)
-    config = Path(repo.git_dir) / "modules" / "sub" / "config"
-    config.write_text(config.read_text() + "not a config line\n")
-    result = await status(Path(repo.working_dir))
-    assert result["isError"] is True
-    assert "submodule at 'sub' that has a configuration git cannot read" in (
-        text_of(result)
-    )
-
-
-async def test_a_submodule_with_unreadable_index_is_refused(tmp_path: Path):
-    repo, _ = with_submodule(tmp_path)
-    (Path(repo.git_dir) / "modules" / "sub" / "index").write_bytes(b"not an index")
-    result = await status(Path(repo.working_dir))
-    assert result["isError"] is True
-    assert "submodule at 'sub' that has an index git cannot read" in text_of(result)
 
 
 def test_submodule_git_dirs(tmp_path: Path):
@@ -453,36 +370,6 @@ def test_a_global_include_is_not_read(
 # Through the server: the include refusal comes before any git reads the configuration.
 
 
-async def test_an_invalid_outside_include_is_refused_first(
-    tmp_path: Path, outside: Path
-):
-    root = tmp_path / "repo"
-    make_repo(root).git.config("include.path", str(outside))
-    result = await status(root)
-    assert result["isError"] is True
-    assert "includes configuration from a file outside" in text_of(result)
-    assert "bad config line" not in text_of(result)
-
-
-async def test_a_valid_outside_include_is_refused(tmp_path: Path):
-    other = make_repo(tmp_path / "other")
-    other.git.remote("add", "origin", "https://host.example/private/project.git")
-    root = tmp_path / "repo"
-    make_repo(root).git.config("include.path", str(Path(other.git_dir) / "config"))
-    result = await call(root, "git_remote")
-    assert result["isError"] is True
-    assert "host.example" not in text_of(result)
-
-
-async def test_a_submodules_outside_include_is_refused(tmp_path: Path, outside: Path):
-    repo, sub = with_submodule(tmp_path)
-    git.Git(sub).config("include.path", str(outside))
-    result = await status(Path(repo.working_dir))
-    assert result["isError"] is True
-    assert "submodule at 'sub' that includes configuration" in text_of(result)
-    assert "bad config line" not in text_of(result)
-
-
 async def test_the_check_after_a_checkout_refuses_an_include_it_writes(
     tmp_path: Path, outside: Path
 ):
@@ -506,17 +393,3 @@ async def test_the_check_after_a_checkout_refuses_an_include_it_writes(
     assert "includes configuration from a file outside" in text_of(result)
     assert "bad config line" not in text_of(result)
     assert str(outside) not in text_of(result)
-
-
-async def test_git_older_than_2_32_is_refused_with_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    root = tmp_path / "repo"
-    make_repo(root).close()
-    monkeypatch.setattr(git.Git, "version_info", property(lambda self: (2, 31, 0)))
-    result = await status(root)
-    assert result["isError"] is True
-    assert "Git 2.32 or later is required with --repository" in text_of(result)
-    async with connect(None) as session:
-        result = wire(await session.call_tool("git_status", {"repo_path": str(root)}))
-    assert result["isError"] is False, result

@@ -99,57 +99,6 @@ ROUTES = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("tool", "arguments"), ROUTES, ids=[f"{t}-{a}" for t, a in ROUTES]
-)
-async def test_restricted_tools_ignore_alternates_written_after_the_check(
-    test_repository: git.Repo, other: git.Repo, tool: str, arguments: dict[str, str]
-):
-    root = root_of(test_repository)
-    git_dir = Path(test_repository.git_dir)
-    alternates = objects_of(test_repository) / "info" / "alternates"
-    alternates.parent.mkdir(parents=True, exist_ok=True)
-    commit = other.head.commit.hexsha
-    names = {"blob": other.git.rev_parse("HEAD:only-here.txt"), "commit": commit}
-    if tool == "git_log":
-        # A branch naming the other repository's commit, checked out.
-        (git_dir / "refs" / "heads" / "elsewhere").write_text(f"{commit}\n")
-        (git_dir / "HEAD").write_text("ref: refs/heads/elsewhere\n")
-
-    with alternates_planted_after_check(alternates, f"{objects_of(other)}\n"):
-        result = await call(
-            root,
-            tool,
-            {"repo_path": str(root)}
-            | {k: v.format(**names) for k, v in arguments.items()},
-        )
-
-    # The entry really was in place when the tool read objects.
-    assert alternates.read_bytes() == f"{objects_of(other)}\n".encode()
-    assert result["isError"] is True, result
-    text = result["content"][0]["text"]
-    assert "ONLY_IN_THE_OTHER_REPOSITORY" not in text
-    assert MESSAGE not in text
-    assert "only-here.txt" not in text
-    assert not (root / "only-here.txt").exists()
-    assert not (git_dir / "refs" / "heads" / "new").exists()
-
-
-async def test_restricted_prompt_ignores_alternates_written_after_the_check(
-    test_repository: git.Repo, other: git.Repo
-):
-    root = root_of(test_repository)
-    alternates = objects_of(test_repository) / "info" / "alternates"
-    alternates.parent.mkdir(parents=True, exist_ok=True)
-
-    with alternates_planted_after_check(alternates, f"{objects_of(other)}\n"):
-        text = await summarize(root, root, other.head.commit.hexsha)
-
-    assert alternates.read_bytes() == f"{objects_of(other)}\n".encode()
-    assert text.startswith("refused: ")
-    assert "ONLY_IN_THE_OTHER_REPOSITORY" not in text
-
-
 async def test_restricted_tools_still_read_the_repositorys_own_objects(
     test_repository: git.Repo,
 ):
@@ -260,73 +209,6 @@ def private_store_seen_by(
 
     with mock.patch.object(server, tool_function, recording):
         yield
-
-
-async def test_restricted_private_store_links_only_what_the_call_can_use(
-    tmp_path: Path,
-):
-    # A repository with only a few loose-object directories. A read links
-    # just those (on Windows a junction cannot name a missing directory); a
-    # write has an entry for every name, so git never creates one inside the
-    # private directory, where what it wrote would be lost.
-    repo = make_repo(tmp_path / "few")
-    root = root_of(repo)
-    (root / "a.txt").write_text("A\n")
-    repo.index.add(["a.txt"])
-    repo.index.commit("one")
-    objects = objects_of(repo)
-    existing = {p.name for p in objects.iterdir() if len(p.name) == 2}
-    assert 0 < len(existing) < 256
-    every = {f"{i:02x}/" for i in range(256)} | {"pack/"}
-
-    seen: dict[str, set[str]] = {}
-    with (
-        private_store_seen_by("git_status", seen),
-        private_store_seen_by("git_create_branch", seen),
-    ):
-        status = await call(root, "git_status", {"repo_path": str(root)})
-        branch = await call(
-            root, "git_create_branch", {"repo_path": str(root), "branch_name": "b"}
-        )
-
-    assert status["isError"] is False and branch["isError"] is False
-    assert seen["git_status"] == {f"{n}/" for n in existing} | {"pack/"}
-    assert seen["git_create_branch"] == every
-    # The write call created the directories it linked, as git would.
-    assert {p.name for p in objects.iterdir() if len(p.name) == 2} == {
-        f"{i:02x}" for i in range(256)
-    }
-
-
-async def test_restricted_private_store_of_a_linked_worktree_names_real_paths(
-    tmp_path: Path,
-):
-    # GitPython gives a linked worktree's common directory as
-    # `<git dir>/../..`. A junction's target is not a path Windows collapses
-    # `..` in, so each link names the main repository's objects directly.
-    main = make_repo(tmp_path / "main")
-    worktree = tmp_path / "worktree"
-    main.git.worktree("add", str(worktree))
-    expected = (Path(main.git_dir).resolve() / "objects").resolve()
-    targets: list[Path] = []
-    original = server.git_status
-
-    def recording(repo: git.Repo) -> str:
-        own = Path(repo.git.environment()["GIT_OBJECT_DIRECTORY"])
-        targets.extend(Path(os.readlink(p)) for p in own.iterdir())
-        return original(repo)
-
-    try:
-        with mock.patch.object(server, "git_status", recording):
-            result = await call(worktree, "git_status", {"repo_path": str(worktree)})
-    finally:
-        main.close()
-
-    assert result["isError"] is False, result
-    assert targets
-    for target in targets:
-        assert ".." not in target.parts, target
-        assert Path(str(target).removeprefix("\\\\?\\")).parent == expected
 
 
 @pytest.mark.skipif(

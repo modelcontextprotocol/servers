@@ -28,7 +28,7 @@ from unittest import mock
 
 import git
 import pytest
-from conftest import connect, make_repo, rmtree, wire
+from conftest import connect, wire
 
 windows_only = pytest.mark.skipif(
     sys.platform != "win32", reason="junctions exist only on Windows"
@@ -137,58 +137,6 @@ either = pytest.mark.parametrize(("link", "patched"), [REAL, LIKE])
 
 
 @either
-@pytest.mark.parametrize("entry", ["objects", "refs"])
-async def test_junction_leading_outside_is_refused(
-    tmp_path: Path,
-    repo: git.Repo,
-    link: Link,
-    patched: Callable[[], Any],
-    entry: str,
-):
-    # `.git/objects` (or `refs`) of a nested repository is a junction to
-    # another repository's, outside the allowed one.
-    root = root_of(repo)
-    other = make_repo(tmp_path / "other")
-    nested = make_repo(root / "nested")
-    nested_git = Path(nested.git_dir).resolve()
-    nested.close()
-    target = Path(other.git_dir) / entry
-    rmtree(nested_git / entry)
-    link(nested_git / entry, target)
-    try:
-        with patched():
-            result = await status(root, root / "nested")
-        assert refuses_entry(result, nested_git / entry), result
-    finally:
-        other.close()
-
-
-@either
-async def test_junction_staying_inside_is_followed_and_checked(
-    tmp_path: Path, repo: git.Repo, link: Link, patched: Callable[[], Any]
-):
-    # A junction to a directory in the git directory is allowed, and git
-    # follows it, so what it leads to is checked: here a second junction, in
-    # that directory, to outside.
-    root = root_of(repo)
-    other = make_repo(tmp_path / "other")
-    git_dir = Path(repo.git_dir).resolve()
-    store = git_dir / "store"
-    store.mkdir()
-    link(git_dir / "extra", store)
-    escape = Path(other.git_dir) / "objects"
-    link(store / "elsewhere", escape)
-    # A cycle of allowed junctions ends rather than being walked forever.
-    link(store / "loop", store)
-    try:
-        with patched():
-            result = await status(root, root)
-        assert refuses_entry(result, store / "elsewhere"), result
-    finally:
-        other.close()
-
-
-@either
 async def test_junctions_that_stay_inside_are_accepted(
     tmp_path: Path, repo: git.Repo, link: Link, patched: Callable[[], Any]
 ):
@@ -201,32 +149,6 @@ async def test_junctions_that_stay_inside_are_accepted(
     with patched():
         result = await status(root, root)
     assert result["isError"] is False, result
-
-
-@either
-async def test_junctions_into_the_working_tree_or_at_hooks_are_refused(
-    tmp_path: Path, repo: git.Repo, link: Link, patched: Callable[[], Any]
-):
-    # Git writes through a junction into the working tree, where a checkout
-    # can put a link to anywhere first, and through a `hooks` junction too.
-    root = root_of(repo)
-    git_dir = Path(repo.git_dir).resolve()
-    docs = root / "docs"
-    docs.mkdir()
-    link(git_dir / "extra", docs)
-    with patched():
-        result = await status(root, root)
-    assert refuses_entry(result, git_dir / "extra"), result
-    unlink_dir(git_dir / "extra")
-    shared_hooks = tmp_path / "shared-hooks"
-    shared_hooks.mkdir()
-    hooks = git_dir / "hooks"
-    if hooks.exists():
-        rmtree(hooks)
-    link(hooks, shared_hooks)
-    with patched():
-        result = await status(root, root)
-    assert refuses_entry(result, hooks), result
 
 
 @windows_only
