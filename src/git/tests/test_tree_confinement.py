@@ -11,15 +11,15 @@ directory (#5599, the follow-up to GHSA-9vjp-x34c-xg6v). Every tree-writing
 command goes through `_rewrite_tree`, which runs the check again before any
 other git command, and stops the call when the repository no longer passes.
 
-A `.git/config` linked to a tracked file is now refused when the call opens
-the repository (`_refuse_config_git_writes`, before the confinement check's
-own refusal of a link that leads out of a git directory), so the tests that
-link it stop before
-any git command runs, and assert that a directory outside the allowed
-repository is left exactly as it was. They skip on Windows, where creating a
-symbolic link needs a privilege.
+A `.git/config` linked to a tracked file is refused when the call opens the
+repository, as a link in the Git directory that leads out of it
+(`_check_git_dir_contents`), so the tests that link it stop before any git
+command runs, and assert that a directory outside the allowed repository is
+left exactly as it was. They skip on Windows, where creating a symbolic link
+needs a privilege. These checks are the repository-content confinement #5844
+removes, and this file with them.
 
-The re-check after the write stays the last line of defence, so one test per
+The re-check after the write is the last line of defence, so one test per
 tree-writing tool reaches it: the check passes when the call opens the
 repository and fails when `_rewrite_tree` runs it again
 (`fails_after_the_write`), standing in for a write that moves the
@@ -46,10 +46,8 @@ needs_symlinks = pytest.mark.skipif(
 )
 
 REFUSED = (
-    "Error executing tool {tool}: The repository at '{root}' keeps its "
-    "configuration in a file that is a link, has another name, or is tracked "
-    "in its working tree, where a Git command could rewrite it while it runs; "
-    "such a repository is not opened."
+    "Error executing tool {tool}: Repository path '{root}' has '{config}' in its "
+    "git directory, which leads outside it: not allowed with --repository"
 )
 
 
@@ -115,7 +113,7 @@ def track_config(repo: git.Repo) -> None:
 def link_config(repo: git.Repo) -> None:
     """Make `.git/config` a link to the tracked `repo.cfg`.
 
-    The check at open refuses it (`_refuse_config_git_writes`).
+    The check at open refuses it (`_check_git_dir_contents`).
     """
     config = Path(repo.git_dir) / "config"
     config.unlink()
@@ -142,7 +140,8 @@ async def call(repo: git.Repo, tool: str, **arguments: object) -> dict[str, obje
 
 
 def refused(repo: git.Repo, tool: str) -> dict[str, object]:
-    text = REFUSED.format(tool=tool, root=root_of(repo))
+    config = Path(repo.git_dir) / "config"
+    text = REFUSED.format(tool=tool, root=root_of(repo), config=config)
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
