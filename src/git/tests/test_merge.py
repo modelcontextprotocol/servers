@@ -18,7 +18,11 @@ import git
 import pytest
 from conftest import connect, make_repo, text_result, tool_error, wire
 
-from mcp_server_git.server import _merge_failure, _on_disk_spelling
+from mcp_server_git.server import (
+    _merge_failure,
+    _on_disk_spelling,
+    _unsafe_index_entry,
+)
 
 
 def root_of(repo: git.Repo) -> Path:
@@ -860,3 +864,28 @@ async def test_merge_is_refused_when_the_merge_base_cannot_be_read(
         "fatal: could not read commit",
     )
     assert_untouched(repo, head)
+
+
+# A path a source's tree names that git never writes itself, which git_merge
+# refuses before git or any check looks on disk (`_unsafe_source_path`).
+@pytest.mark.parametrize(
+    ("entry", "posix", "windows"),
+    [
+        (b"src/main.py", False, False),
+        (b"a.git/b..c/.gitignore", False, False),
+        (b"..", True, True),
+        (b"../x", True, True),
+        (b"/x", True, True),
+        (b"x/", True, True),
+        (b".Git/config", True, True),
+        (b"..\\x", False, True),
+        (b"sub\\.git\\config", False, True),
+        (b"C:x", False, True),
+        (b"a/.../b", False, True),
+        (b"a/.. /b", False, True),
+        (b"a/.git./b", False, True),
+    ],
+)
+def test_unsafe_index_entry(entry: bytes, posix: bool, windows: bool):
+    assert _unsafe_index_entry(entry, windows=False) is posix
+    assert _unsafe_index_entry(entry, windows=True) is windows

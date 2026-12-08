@@ -1421,6 +1421,90 @@ async def test_restricted_server_rejects_symlink_escape(tmp_path: Path, repo: gi
         other.close()
 
 
+async def test_restricted_server_rejects_a_symlink_earlier_in_the_path(
+    tmp_path: Path, repo: git.Repo
+):
+    # The link is a directory the given path passes through, not its last
+    # component: `<root>/up` leads to the root's parent, so `<root>/up/other`
+    # is the repository beside the allowed one. Links anywhere in the path are
+    # resolved before the path is compared with the root.
+    root = root_of(repo)
+    other = make_repo(tmp_path / "other")
+    (root / "up").symlink_to(tmp_path, target_is_directory=True)
+    sneaky = root / "up" / "other"
+    try:
+        for tool, arguments in (
+            ("git_status", {}),
+            ("git_log", {}),
+            ("git_create_branch", {"branch_name": "escaped"}),
+        ):
+            result = await call(root, tool, {"repo_path": str(sneaky), **arguments})
+            assert result == tool_error(
+                tool,
+                f"Repository path '{sneaky}' is outside the allowed repository "
+                f"'{root}'",
+            ), (tool, result)
+        assert "escaped" not in {head.name for head in other.heads}
+    finally:
+        other.close()
+
+
+async def test_restricted_server_merges_and_checks_out(tmp_path: Path) -> None:
+    # The tools that write the working tree, under --repository: a
+    # fast-forward merge and a checkout report what they did.
+    repo = make_repo(tmp_path / "repo")
+    root = root_of(repo)
+    repo.git.checkout("-b", "feature")
+    (root / "new.txt").write_text("new\n")
+    repo.index.add(["new.txt"])
+    commit = repo.index.commit("new")
+    repo.git.checkout("main")
+    try:
+        async with connect(root) as session:
+            merged = wire(
+                await session.call_tool(
+                    "git_merge", {"repo_path": str(root), "source_branch": "feature"}
+                )
+            )
+            switched = wire(
+                await session.call_tool(
+                    "git_checkout", {"repo_path": str(root), "branch_name": "feature"}
+                )
+            )
+        assert merged == text_result(
+            f"Fast-forwarded 'main' to 'feature' ({commit.hexsha[:7]})"
+        )
+        assert switched == text_result("Switched to branch 'feature'")
+    finally:
+        repo.close()
+
+
+def add_submodule(superproject: git.Repo, source: Path, path: str) -> None:
+    """`git submodule add`, which absorbs the git directory into `.git/modules`."""
+    superproject.git(c="protocol.file.allow=always").submodule(
+        "add", "-q", str(source), path
+    )
+    superproject.git.commit("-m", f"add {path}")
+
+
+async def test_restricted_server_serves_a_repository_with_a_submodule(
+    tmp_path: Path, repo: git.Repo
+):
+    # The submodule is one entry of the superproject, staged by its commit;
+    # the submodule's own checkout is served as a root of its own.
+    make_repo(tmp_path / "source").close()
+    add_submodule(repo, tmp_path / "source", "sm")
+    root = root_of(repo)
+    (root / "sm" / "test.txt").write_text("changed\n")
+    (root / "test.txt").write_text("more\n")
+    added = await call(root, "git_add", {"repo_path": str(root), "files": ["."]})
+    assert added == text_result("Files staged successfully")
+    submodule = root / "sm"
+    status = await call(submodule, "git_status", {"repo_path": str(submodule)})
+    assert status["isError"] is False, status
+    assert "test.txt" in status["content"][0]["text"]
+
+
 def uses_outside(
     result: dict[str, Any], used: Path, allowed: Path, kind: str = "git directory"
 ) -> bool:

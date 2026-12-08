@@ -25,8 +25,6 @@ from test_eras import MODERN
 from test_eras import connect as connect_era
 from test_junction import junction, windows_only
 
-from mcp_server_git.server import _unsafe_index_entry
-
 MARKER = "MARKER-OUTSIDE-THE-REPOSITORY"
 REFUSED = "that git would read outside the working tree"
 
@@ -195,29 +193,6 @@ async def test_split_and_sparse_indexes_are_accepted(tmp_path: Path):
         assert result["isError"] is False
     finally:
         repo.close()
-
-
-@pytest.mark.parametrize(
-    ("entry", "posix", "windows"),
-    [
-        (b"src/main.py", False, False),
-        (b"a.git/b..c/.gitignore", False, False),
-        (b"..", True, True),
-        (b"../x", True, True),
-        (b"/x", True, True),
-        (b"x/", True, True),
-        (b".Git/config", True, True),
-        (b"..\\x", False, True),
-        (b"sub\\.git\\config", False, True),
-        (b"C:x", False, True),
-        (b"a/.../b", False, True),
-        (b"a/.. /b", False, True),
-        (b"a/.git./b", False, True),
-    ],
-)
-def test_unsafe_index_entry(entry: bytes, posix: bool, windows: bool):
-    assert _unsafe_index_entry(entry, windows=False) is posix
-    assert _unsafe_index_entry(entry, windows=True) is windows
 
 
 # An unmerged entry behind a symbolic link.

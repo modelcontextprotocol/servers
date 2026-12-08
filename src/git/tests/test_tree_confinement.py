@@ -314,29 +314,6 @@ async def test_an_autostash_stops_when_the_check_fails_after_it(
     repo.close()
 
 
-@pytest.mark.anyio
-async def test_an_ordinary_repository_merges_and_checks_out_as_before(
-    tmp_path: Path,
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    root = root_of(repo)
-    repo.git.checkout("-b", "feature")
-    (root / "new.txt").write_text("new\n")
-    repo.index.add(["new.txt"])
-    commit = repo.index.commit("new")
-    repo.git.checkout("main")
-
-    merged = await call(repo, "git_merge", source_branch="feature")
-    switched = await call(repo, "git_checkout", branch_name="feature")
-
-    text = f"Fast-forwarded 'main' to 'feature' ({commit.hexsha[:7]})"
-    assert merged["content"] == [{"type": "text", "text": text}]
-    assert switched["content"] == [
-        {"type": "text", "text": "Switched to branch 'feature'"}
-    ]
-    repo.close()
-
-
 def test_without_an_allowed_repository_nothing_is_checked(repo: git.Repo) -> None:
     repo.git.branch("feature")
     with mock.patch.object(server, "validate_opened_repo") as validate:
