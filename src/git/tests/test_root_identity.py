@@ -9,6 +9,7 @@ serve whatever repository now sits there. Each test drives the server through
 an in-process MCP client and asserts on what comes back.
 """
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -102,4 +103,10 @@ async def test_a_link_and_dot_dot_that_resolve_inside_open_what_was_checked(
     async with connect(root) as session:
         result = wire(await session.call_tool("git_show", show))
     assert OTHER_TEXT not in str(result)
-    assert result == text_result(ROOT_TEXT)
+    if os.name == "nt":
+        # Windows applies `..` to the path's text before following a link,
+        # so the path resolves to `<tmp>/sub` and is refused as outside.
+        assert result["isError"]
+        assert "is outside the allowed repository" in result["content"][0]["text"]
+    else:
+        assert result == text_result(ROOT_TEXT)
