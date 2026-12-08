@@ -1097,16 +1097,22 @@ def fixed_root(allowed_repository: Path) -> Path:
     return resolved
 
 
-def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None:
-    """Validate that repo_path is within the allowed repository path.
+def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> Path:
+    """Validate that repo_path is within the allowed repository path, and
+    return the path to open.
 
     `allowed_repository` is the repository root `--repository` resolved to at
     startup. When it is None (the server was started without `--repository`),
     no restriction is configured and this check passes for every path, so a
-    tool call may reach any repository the server process can reach.
+    tool call may reach any repository the server process can reach, and
+    `repo_path` is returned as given. Otherwise the resolved path that was
+    checked is returned, and is what must be opened: GitPython normalizes a
+    `..` lexically, so `<root>/link/../x`, with `link` a symbolic link
+    deeper into the root, would otherwise be checked as one directory and
+    opened as another, outside the root.
     """
     if allowed_repository is None:
-        return  # No restriction configured
+        return repo_path  # No restriction configured
 
     # The root as fixed at startup, never the configured path resolved again.
     resolved_allowed = fixed_root(allowed_repository)
@@ -1123,6 +1129,7 @@ def validate_repo_path(repo_path: Path, allowed_repository: Path | None) -> None
         raise ValueError(
             f"Repository path '{repo_path}' is outside the allowed repository '{allowed_repository}'"
         )
+    return resolved_repo
 
 
 def _unsafe_index_entry(entry: bytes, windows: bool = os.name == "nt") -> bool:
@@ -1644,11 +1651,11 @@ def create_server(repository: Path | None) -> MCPServer:
         repository is trusted the way git trusts it, so where its own
         contents lead is git's business (#5844).
         """
-        path = Path(repo_path)
-        validate_repo_path(path, repository)
-        # Opened at exactly the path checked above. GitPython expands a leading
-        # `~` in a relative path whatever `expand_vars` says, so it is made
-        # absolute first, which leaves nothing for it to expand.
+        # Opened at exactly the path checked (`validate_repo_path` returns
+        # it). GitPython expands a leading `~` in a relative path whatever
+        # `expand_vars` says, so it is made absolute first, which leaves
+        # nothing for it to expand.
+        path = validate_repo_path(Path(repo_path), repository)
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
         opened = _OPENED.get()
         if opened is not None:
