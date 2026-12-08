@@ -184,7 +184,11 @@ this order:
    and `…/blob/v2/main/src/git/README.md#security-model`) rather than the
    bare file names.
 
-   Transition reply (fill in what the report bypassed):
+   Transition reply. Fill in what the report bypassed, and pick the release
+   wording by the date you **reply**, not the date it was filed: "the next
+   release of mcp-server-git removes … will no longer claim" before the
+   release that ships #5844 is published, "mcp-server-git <version> removed
+   … no longer claims" (naming that version) after.
 
    ```text
    Thank you for this report. When you filed it, mcp-server-git's README did
@@ -200,10 +204,11 @@ this order:
    same model. The repository is trusted; the model's tool-call arguments
    are not.
 
-   In line with that, the next release of mcp-server-git removes the
-   hardening this report bypasses, along with the README's claim. The new
-   boundary is documented in SECURITY.md and in the server's README
-   ("Security model"). Since the server will no longer claim this boundary,
+   In line with that, <the next release of mcp-server-git removes |
+   mcp-server-git <version> removed> the hardening this report bypasses,
+   along with the README's claim. The new boundary is documented in
+   SECURITY.md and in the server's README ("Security model"). Since the
+   server <will no longer claim | no longer claims> this boundary,
    we are closing the report rather than fixing it, and no advisory will be
    published for it. A tool call whose arguments reach outside
    --repository, inject an option into a Git command or expose a credential
