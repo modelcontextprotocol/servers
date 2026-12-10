@@ -343,6 +343,37 @@ gh pr create --repo modelcontextprotocol/servers --base main --label v2 \
 
 This is the one PR in the repository that targets `main`.
 
+⚠️ **Its required check, Source is v2/main, needs a repository Actions
+policy.** `main-source.yml` runs on `pull_request_target`, which GitHub blocks
+by default in public repositories since 2026-12-02
+([docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)).
+It starts only because the policy `main-source: allow pull_request_target`
+(Settings → Actions: enforcement Active, rule "Restrict events" allowing
+`pull_request_target`, workflow path `.github/workflows/main-source.yml`)
+allows it (#5827). Read it back before opening the PR, its enforcement,
+event and workflow path alike; this needs a maintainer's token, not a
+workflow's:
+
+```sh
+ID=$(gh api repos/modelcontextprotocol/servers/actions/policies --jq '.policies[]
+  | select(.name == "main-source: allow pull_request_target") | .id')
+[ -n "$ID" ] || echo "policy not found by name; list them and look" >&2
+[ -n "$ID" ] && gh api "repos/modelcontextprotocol/servers/actions/policies/$ID" --jq '
+  .enforcement == "active"
+  and .conditions.workflow_path.include == [".github/workflows/main-source.yml"]
+  and .conditions.workflow_path.exclude == []
+  and any(.rules[]; .type == "restrict_action_events"
+          and (.parameters.allowed_events | index("pull_request_target") != null))'
+# must print: true
+```
+
+If the check shows `startup_failure` with no jobs and no annotations, and
+never reports, the policy is missing, disabled or no longer matches the path:
+a repo admin restores it as above (allowing only that event, for only that
+workflow). Then start a fresh run by closing and reopening the PR
+(`reopened` is one of the workflow's triggers), which is how v2.7.0's check
+finally reported; a run that failed at startup has no jobs to re-run.
+
 ⚠️ **It is merged with "Create a merge commit", never squashed or rebased.** A
 squash writes one new commit that `v2/main` does not contain, so the two
 branches stop sharing history and the next milestone merge conflicts with
