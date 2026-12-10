@@ -2,7 +2,7 @@
 
 Simplification (the pure-Python extractor, the hidden-content check, the
 Markdown conversion and the title) runs in a worker process that is stopped
-after ``simplify.WORKER_TIMEOUT_SECONDS``, and its Markdown is capped at
+when the page's deadline (``simplify.DEADLINE_SECONDS``) passes, and its Markdown is capped at
 ``simplify.OUTPUT_LIMIT_BYTES``. A table cell's ``colspan`` is clamped before
 conversion, so a table's Markdown stays proportional to its HTML.
 
@@ -130,7 +130,7 @@ async def test_simplification_that_runs_too_long_is_stopped(
     from mcp_server_fetch import readability_js, simplify
 
     monkeypatch.setattr(simplify, "WORKER_BOOTSTRAP", SLEEPING_WORKER)
-    monkeypatch.setattr(simplify, "WORKER_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(simplify, "DEADLINE_SECONDS", 1.0)
     started = time.monotonic()
     text = await fetch(web, page("<p>body</p>"))
     elapsed = time.monotonic() - started
@@ -148,7 +148,7 @@ async def test_prompt_reports_a_stopped_simplification(
     from mcp_server_fetch import simplify
 
     monkeypatch.setattr(simplify, "WORKER_BOOTSTRAP", SLEEPING_WORKER)
-    monkeypatch.setattr(simplify, "WORKER_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(simplify, "DEADLINE_SECONDS", 1.0)
     web.add(PAGE, html(page("<p>body</p>")))
     async with connect() as (session, _):
         result = await session.get_prompt("fetch", {"url": PAGE})
