@@ -6,6 +6,7 @@
 // refusal happens before any file system call, so a server built for a
 // Windows drive path can be driven over the protocol without that drive.
 
+import type { Dirent } from "fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("path", async () => {
@@ -260,5 +261,38 @@ describe("the tools on win32 refuse device names and trailing dots or spaces", (
       await conn.close();
       vi.restoreAllMocks();
     }
+  });
+});
+
+// search_files and list_directory_with_sizes validate a plain listed entry
+// from the listing rather than through validatePath (#5825), so the same
+// refusal has to hold there: a name another Win32 API could have created is
+// never admitted.
+describe("validateListedEntry on win32 refuses a listed device name or trailing dot or space", () => {
+  const listedFile = (name: string) =>
+    ({
+      name,
+      isFile: () => true,
+      isDirectory: () => false,
+      isSymbolicLink: () => false,
+    }) as Dirent;
+
+  it.each([
+    ["NUL", DEVICE],
+    ["com1.txt", DEVICE],
+    ["file.txt.", TRAILING],
+    ["file.txt ", TRAILING],
+  ])("refuses %s", async (name, refusal) => {
+    const { validateListedEntry } = await import("../lib.js");
+    await expect(
+      validateListedEntry("C:\\work", listedFile(name), ["C:\\work"]),
+    ).rejects.toThrow(refusal);
+  });
+
+  it("admits an ordinary name", async () => {
+    const { validateListedEntry } = await import("../lib.js");
+    await expect(
+      validateListedEntry("C:\\work", listedFile("notes.txt"), ["C:\\work"]),
+    ).resolves.toBe("C:\\work\\notes.txt");
   });
 });
