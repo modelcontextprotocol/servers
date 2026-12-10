@@ -623,6 +623,34 @@ async def test_git_reset_unstages_everything(repo: git.Repo):
     assert (root / "test.txt").read_text() == "edited\n"
 
 
+async def test_git_reset_on_an_unborn_branch(tmp_path: Path):
+    """With no commits yet there is no HEAD to reset to (#5742): the index is
+    emptied, the staged files become untracked, and their contents stay."""
+    unborn = git.Repo.init(tmp_path / "unborn", initial_branch="main")
+    try:
+        root = root_of(unborn)
+        (root / "hello.txt").write_text("hello\n", newline="\n")
+        (root / "sub").mkdir()
+        (root / "sub" / "b.txt").write_text("b\n", newline="\n")
+        await call(None, "git_add", {"repo_path": str(root), "files": ["."]})
+        assert set(unborn.index.entries) == {("hello.txt", 0), ("sub/b.txt", 0)}
+        # A further edit after staging is kept too.
+        (root / "hello.txt").write_text("edited\n", newline="\n")
+
+        result = await call(None, "git_reset", {"repo_path": str(root)})
+        assert result == text_result("All staged changes reset")
+        assert not unborn.head.is_valid()
+        assert unborn.index.entries == {}
+        assert set(unborn.untracked_files) == {"hello.txt", "sub/b.txt"}
+        assert (root / "hello.txt").read_text() == "edited\n"
+
+        # Nothing staged: a second reset is still a success.
+        result = await call(None, "git_reset", {"repo_path": str(root)})
+        assert result == text_result("All staged changes reset")
+    finally:
+        unborn.close()
+
+
 # --------------------------------------------------------------------------
 # git_log
 # --------------------------------------------------------------------------
