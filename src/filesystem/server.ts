@@ -30,6 +30,7 @@ import {
   tailFile,
   headFile,
   listValidatedDirectory,
+  validateListedEntry,
   createEntryBudget,
 } from "./lib.js";
 import { registerFileResources } from "./file-resources.js";
@@ -787,16 +788,16 @@ export function createServer(
       };
       const detailedEntries = await Promise.all(
         entries.map(async (entry): Promise<SizedEntry> => {
-          const entryPath = path.join(validPath, entry.name);
           try {
             // Validate each entry, so a symlink whose target is outside the
             // allowed directories is listed with no size rather than the
             // target's; the size is then read from the resolved entry,
-            // anchored to its directory (lib.ts).
-            const validEntryPath = await validatePath(
-              entryPath,
+            // anchored to its directory (lib.ts). An entry that is not a
+            // link is validated from the listing itself (#5825).
+            const validEntryPath = await validateListedEntry(
+              validPath,
+              entry,
               allowedDirectories,
-              "read",
             );
             const stats = await getFileStats(validEntryPath);
             return {
