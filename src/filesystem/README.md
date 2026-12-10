@@ -221,7 +221,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - Whitespace normalization with indentation preservation
     - Multiple simultaneous edits with correct positioning
     - Indentation style detection and preservation: when only whitespace differs, each replacement line takes the indentation of the line it replaces
-    - Preserves the file's line endings (LF or CRLF)
+    - Preserves the file's line endings (LF or CRLF): lines the edits leave alone keep their own, and new or changed lines take the file's predominant ending
     - Git-style diff output with context
     - Preview changes with dry run mode
   - Inputs:

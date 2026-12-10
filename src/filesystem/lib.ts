@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
 import { StringDecoder } from "string_decoder";
-import { createTwoFilesPatch } from "diff";
+import { createTwoFilesPatch, diffArrays } from "diff";
 import { minimatch } from "minimatch";
 import {
   assertRepresentableRequestPath,
@@ -1058,13 +1058,67 @@ interface FileEdit {
 
 /**
  * The line ending a file predominantly uses: CRLF when more of its line breaks
- * are CRLF than bare LF, otherwise LF. A file with mixed endings is written
- * back with its predominant one.
+ * are CRLF than bare LF, otherwise LF. An edit's new and changed lines take
+ * it (see restoreLineEndings).
  */
 export function detectLineEnding(text: string): "\r\n" | "\n" {
   const crlf = text.match(/\r\n/g)?.length ?? 0;
   const lf = (text.match(/\n/g)?.length ?? 0) - crlf;
   return crlf > lf ? "\r\n" : "\n";
+}
+
+/**
+ * Turns edited LF text back into the text to write, given the raw text it was
+ * edited from (#5829). A file with one kind of line ending gets that ending
+ * on every line, as before. In a file with mixed endings, a line the edits
+ * did not change keeps the ending it had in the raw text, and a new or
+ * changed line takes the predominant ending, so lines no edit touched are
+ * written back byte for byte. Unchanged lines are found by diffing the lines
+ * before and after the edits.
+ */
+export function restoreLineEndings(
+  rawText: string,
+  editedText: string,
+): string {
+  const eol = detectLineEnding(rawText);
+  const crlf = rawText.match(/\r\n/g)?.length ?? 0;
+  const lf = (rawText.match(/\n/g)?.length ?? 0) - crlf;
+  if (crlf === 0 || lf === 0) {
+    return eol === "\r\n" ? editedText.replace(/\n/g, "\r\n") : editedText;
+  }
+
+  // Each line of the raw text, and the ending that follows it ("" after the
+  // last line, which has none).
+  const rawParts = rawText.split(/(\r\n|\n)/);
+  const rawLines: string[] = [];
+  const rawEnds: string[] = [];
+  for (let i = 0; i < rawParts.length; i += 2) {
+    rawLines.push(rawParts[i]);
+    rawEnds.push(rawParts[i + 1] ?? "");
+  }
+
+  const editedLines = editedText.split("\n");
+  let out = "";
+  let rawIndex = 0;
+  let editedIndex = 0;
+  for (const change of diffArrays(rawLines, editedLines)) {
+    if (change.removed) {
+      rawIndex += change.count;
+      continue;
+    }
+    for (let k = 0; k < change.count; k++) {
+      out += editedLines[editedIndex];
+      if (editedIndex < editedLines.length - 1) {
+        // An unchanged line keeps its own ending; one that had none (the raw
+        // text's last line, now followed by more) takes the predominant one.
+        const kept = change.added ? "" : rawEnds[rawIndex + k];
+        out += kept || eol;
+      }
+      editedIndex++;
+    }
+    if (!change.added) rawIndex += change.count;
+  }
+  return out;
 }
 
 function leadingWhitespace(line: string): string {
@@ -1308,10 +1362,10 @@ export async function applyFileEdits(
   edits: FileEdit[],
   dryRun: boolean = false,
 ): Promise<string> {
-  // Read file content and normalize line endings, remembering which ending
-  // the file uses so the edited file is written back with it (#4991).
+  // Read file content and normalize line endings, keeping the raw text so the
+  // edited file is written back with the endings it was read with (#4991,
+  // #5829).
   const rawContent = await readFileContent(filePath);
-  const eol = detectLineEnding(rawContent);
   const content = normalizeLineEndings(rawContent);
 
   // Apply edits sequentially
@@ -1409,10 +1463,9 @@ export async function applyFileEdits(
   // Create unified diff
   const diff = createUnifiedDiff(content, modifiedContent, filePath);
 
-  // Write the file back with the line ending it was read with (#4991).
-  if (eol === "\r\n") {
-    modifiedContent = modifiedContent.replace(/\n/g, "\r\n");
-  }
+  // Write the file back with the line endings it was read with (#4991,
+  // #5829): lines the edits left alone keep their own.
+  modifiedContent = restoreLineEndings(rawContent, modifiedContent);
 
   // Format diff with appropriate number of backticks
   let numBackticks = 3;
