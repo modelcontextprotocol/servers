@@ -414,8 +414,9 @@ describe("the gate's name", () => {
 
   // Each suite runs once, under coverage (#5759): the TypeScript `check` and
   // `coverage` (#4854), the Python chain without pytest and `coverage:py`
-  // (#4855), and the boot smoke, for every server in the full scope.
-  it("runs every server's checks, coverage and smoke in the full scope", () => {
+  // (#4855), the boot smoke, and the conformance suite (#5657), for every
+  // server in the full scope.
+  it("runs every server's checks, coverage, smoke and conformance in the full scope", () => {
     const plan = gatePlan({ servers: SERVERS });
     for (const name of [
       "check",
@@ -423,6 +424,7 @@ describe("the gate's name", () => {
       "validate:py",
       "coverage:py",
       "smoke",
+      "conformance",
     ])
       assert.ok(
         plan.some((step) => step.argv[2] === name),

@@ -1,0 +1,86 @@
+# The MCP conformance suite's expected failures for `everything` at
+# `--requirements 2026-07-28`, the 2026-07-28 era: stateless, with per-request `_meta` (#5657).
+#
+# `npm run conformance` (scripts/conformance.mjs, whose header has the whole
+# design) runs the pinned suite against the built server over Streamable HTTP
+# and hands it this file. The suite fails the run on a check that fails and is
+# not listed here, AND on a listed check that passes: when a fix lands, its
+# entry has to go in the same change, so this list cannot go stale.
+#
+# The rules, enforced by the script before the suite runs:
+#   - One check per entry, `<scenario>:<check-id>`, never a whole scenario,
+#     so a scenario's other checks (the wire-schema validation of every
+#     message among them) stay enforced. The ids are the ones a run prints.
+#   - Each entry ends in a comment giving the reason and the issue that tracks
+#     it. "Mind the space": `- a:b` is an entry, `- a: b` is a mapping.
+#
+# Every entry below is a scenario that calls the conformance suite's fixture
+# surface (tools, prompts and resources its reference server defines by name,
+# such as `test_simple_text`), which `everything` does not serve: it serves
+# its own showcase. Whether it should serve the fixture too is #5874. A check
+# flagged as a SHOULD warning is one the suite reports as a warning, which
+# still fails an unlisted run. Entries for scenarios the requirement set does
+# not score (an extension such as Tasks, or a scenario the suite marks
+# pending) are listed too, so that every failure the run prints has a record.
+server:
+  - completion-complete:completion-complete # fixture prompt test_prompt_with_arguments not served (#5874)
+  - input-required-result-basic-elicitation:sep-2322-elicitation-incomplete # fixture tool test_input_required_result_elicitation not served (#5874)
+  - input-required-result-basic-list-roots:sep-2322-list-roots-incomplete # fixture tool test_input_required_result_list_roots not served (#5874)
+  - input-required-result-basic-sampling:sep-2322-sampling-incomplete # fixture tool test_input_required_result_sampling not served (#5874)
+  - input-required-result-capability-check:sep-2322-respect-client-capabilities # fixture tool test_input_required_result_capabilities not served (#5874)
+  - input-required-result-ignore-extra-params:sep-2322-ignore-unexpected-params # fixture tool test_input_required_result_elicitation not served (a SHOULD warning) (#5874)
+  - input-required-result-missing-input-response:sep-2322-missing-response-rerequests # fixture tool test_input_required_result_elicitation not served (a SHOULD warning) (#5874)
+  - input-required-result-multi-round:sep-2322-multi-round-r1 # fixture test_input_required_result_* tools not served (#5874)
+  - input-required-result-multiple-input-requests:sep-2322-multiple-inputs-incomplete # fixture tool test_input_required_result_multiple_inputs not served (#5874)
+  - input-required-result-non-tool-request:sep-2322-non-tool-incomplete # fixture prompt test_input_required_result_prompt not served (#5874)
+  - input-required-result-request-state:sep-2322-request-state-incomplete # fixture tool test_input_required_result_request_state not served (#5874)
+  - input-required-result-result-type:sep-2322-result-type-included # fixture tool test_input_required_result_elicitation not served (#5874)
+  - input-required-result-tampered-state:sep-2322-reject-tampered-state # fixture test_input_required_result_* tools not served (#5874)
+  - json-schema-2020-12:json-schema-2020-12-tool-found # fixture tool json_schema_2020_12_tool not served (#5874)
+  - prompts-get-embedded-resource:prompts-get-embedded-resource # fixture prompt test_prompt_with_embedded_resource not served (#5874)
+  - prompts-get-simple:prompts-get-simple # fixture prompt test_simple_prompt not served (#5874)
+  - prompts-get-with-args:prompts-get-with-args # fixture prompt test_prompt_with_arguments not served (#5874)
+  - prompts-get-with-image:prompts-get-with-image # fixture prompt test_prompt_with_image not served (#5874)
+  - resources-read-binary:resources-read-binary # fixture resource test://static-binary not served (#5874)
+  - resources-read-text:resources-read-text # fixture resource test://static-text not served (#5874)
+  - resources-templates-read:resources-templates-read # fixture resource test://template/123/data not served (#5874)
+  - server-stateless:sep-2575-server-rejects-undeclared-capability # fixture tool test_missing_capability not served (#5874)
+  - server-stateless:sep-2575-missing-capability-http-400 # fixture tool test_missing_capability not served (#5874)
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream # fixture tool test_streaming_elicitation not served (#5874)
+  - server-stateless:sep-2575-server-no-log-without-loglevel # fixture tool test_logging_tool not served (#5874)
+  - server-stateless:sep-2575-server-sends-prompts-list-changed-on-subscription # fixture tool test_trigger_tool_change not served (a SHOULD warning) (#5874)
+  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription # fixture tool test_trigger_tool_change not served (a SHOULD warning) (#5874)
+  - tasks-capability-negotiation:sep-2663-server-rejects-undeclared-client # fixture tool slow_compute not served (#5874)
+  - tasks-capability-negotiation:tasks-per-request-meta-opt-in # fixture tool slow_compute not served (#5874)
+  - tasks-dispatch-and-envelope:tasks-server-directed-creation-no-hint # fixture tool failing_job not served (#5874)
+  - tasks-dispatch-and-envelope:sep-2663-legacy-task-param-ignored # fixture tool greet not served (#5874)
+  - tasks-dispatch-and-envelope:tasks-immediate-result-shortcut # fixture tool slow_compute not served (#5874)
+  - tasks-dispatch-and-envelope:tasks-result-type-complete-on-non-task-responses # fixture tool greet not served (#5874)
+  - tasks-dispatch-and-envelope:sep-2663-durable-create-strong-consistency # fixture tool slow_compute not served (#5874)
+  - tasks-lifecycle:tasks-sync-tool-call # fixture tool greet not served (#5874)
+  - tasks-lifecycle:sep-2663-result-type-task-on-create # fixture tool slow_compute not served (#5874)
+  - tasks-lifecycle:sep-2663-tasks-get-status-working # follows a task fixture tool that is not served (#5874)
+  - tasks-lifecycle:sep-2663-tasks-get-status-completed # follows a task fixture tool that is not served (#5874)
+  - tasks-lifecycle:sep-2663-tool-error-uses-completed-status # fixture tool failing_job not served (#5874)
+  - tasks-lifecycle:sep-2663-tasks-get-status-failed # fixture tool protocol_error_job not served (#5874)
+  - tasks-lifecycle:sep-2663-cancel-ack-empty-result # fixture tool slow_compute not served (#5874)
+  - tasks-lifecycle:tasks-cancel-terminal-idempotent-ack # fixture tool slow_compute not served (#5874)
+  - tasks-mrtr-composition:sep-2663-mrtr-synchronous-before-task-creation # fixture tool test_tool_with_task not served (#5874)
+  - tasks-mrtr-input:sep-2663-tasks-get-status-input-required # fixture tool confirm_delete not served (#5874)
+  - tasks-mrtr-input:tasks-mrtr-tasks-update-resumes # fixture tool confirm_delete not served (#5874)
+  - tasks-mrtr-input:tasks-mrtr-partial-fulfillment # fixture tool multi_input not served (#5874)
+  - tasks-request-headers:tasks-headers-tolerate-mcp-method-on-tools-call # fixture tool greet not served (#5874)
+  - tasks-request-headers:sep-2663-routing-headers-accepted-on-tasks-get # fixture tool slow_compute not served (#5874)
+  - tasks-request-headers:sep-2663-server-rejects-mismatched-mcp-name-on-tasks-get # follows a task fixture tool that is not served (#5874)
+  - tasks-request-state-removal:tasks-request-state-removal-setup # fixture tool slow_compute not served (#5874)
+  - tasks-required-task-error:sep-2663-server-returns-missing-capability-when-required # fixture tool failing_job not served (#5874)
+  - tasks-wire-fields:tasks-wire-field-renames # fixture tool slow_compute not served (#5874)
+  - tasks-wire-fields:tasks-no-early-ttl-expiry # follows a task fixture tool that is not served (#5874)
+  - tasks-wire-fields:tasks-no-related-task-meta-on-inlined-result # fixture tool slow_compute not served (#5874)
+  - tools-call-audio:tools-call-audio # fixture tool test_audio_content not served (#5874)
+  - tools-call-embedded-resource:tools-call-embedded-resource # fixture tool test_embedded_resource not served (#5874)
+  - tools-call-error:tools-call-error # fixture tool test_error_handling not served (#5874)
+  - tools-call-image:tools-call-image # fixture tool test_image_content not served (#5874)
+  - tools-call-mixed-content:tools-call-mixed-content # fixture tool test_multiple_content_types not served (#5874)
+  - tools-call-simple-text:tools-call-simple-text # fixture tool test_simple_text not served (#5874)
+  - tools-call-with-progress:tools-call-with-progress # fixture tool test_tool_with_progress not served (#5874)

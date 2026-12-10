@@ -1,0 +1,48 @@
+# The MCP conformance suite's expected failures for `everything` at
+# `--requirements 2025-11-25`, the 2025 era: the stateful initialize handshake (#5657).
+#
+# `npm run conformance` (scripts/conformance.mjs, whose header has the whole
+# design) runs the pinned suite against the built server over Streamable HTTP
+# and hands it this file. The suite fails the run on a check that fails and is
+# not listed here, AND on a listed check that passes: when a fix lands, its
+# entry has to go in the same change, so this list cannot go stale.
+#
+# The rules, enforced by the script before the suite runs:
+#   - One check per entry, `<scenario>:<check-id>`, never a whole scenario,
+#     so a scenario's other checks (the wire-schema validation of every
+#     message among them) stay enforced. The ids are the ones a run prints.
+#   - Each entry ends in a comment giving the reason and the issue that tracks
+#     it. "Mind the space": `- a:b` is an entry, `- a: b` is a mapping.
+#
+# Every entry below is a scenario that calls the conformance suite's fixture
+# surface (tools, prompts and resources its reference server defines by name,
+# such as `test_simple_text`), which `everything` does not serve: it serves
+# its own showcase. Whether it should serve the fixture too is #5874. A check
+# flagged as a SHOULD warning is one the suite reports as a warning, which
+# still fails an unlisted run. Entries for scenarios the requirement set does
+# not score (an extension such as Tasks, or a scenario the suite marks
+# pending) are listed too, so that every failure the run prints has a record.
+server:
+  - completion-complete:completion-complete # fixture prompt test_prompt_with_arguments not served (#5874)
+  - elicitation-sep1034-defaults:elicitation-sep1034-general # fixture tool test_elicitation_sep1034_defaults not served (#5874)
+  - elicitation-sep1330-enums:elicitation-sep1330-general # fixture tool test_elicitation_sep1330_enums not served (#5874)
+  - json-schema-2020-12:json-schema-2020-12-tool-found # fixture tool json_schema_2020_12_tool not served (#5874)
+  - prompts-get-embedded-resource:prompts-get-embedded-resource # fixture prompt test_prompt_with_embedded_resource not served (#5874)
+  - prompts-get-simple:prompts-get-simple # fixture prompt test_simple_prompt not served (#5874)
+  - prompts-get-with-args:prompts-get-with-args # fixture prompt test_prompt_with_arguments not served (#5874)
+  - prompts-get-with-image:prompts-get-with-image # fixture prompt test_prompt_with_image not served (#5874)
+  - resources-read-binary:resources-read-binary # fixture resource test://static-binary not served (#5874)
+  - resources-read-text:resources-read-text # fixture resource test://static-text not served (#5874)
+  - resources-templates-read:resources-templates-read # fixture resource test://template/123/data not served (#5874)
+  - server-sse-polling:server-sse-retry-field # fixture tool test_reconnection not served (a SHOULD warning) (#5874)
+  - server-sse-polling:server-sse-disconnect-resume # fixture tool test_reconnection not served (a SHOULD warning) (#5874)
+  - tools-call-audio:tools-call-audio # fixture tool test_audio_content not served (#5874)
+  - tools-call-elicitation:tools-call-elicitation # fixture tool test_elicitation not served (#5874)
+  - tools-call-embedded-resource:tools-call-embedded-resource # fixture tool test_embedded_resource not served (#5874)
+  - tools-call-error:tools-call-error # fixture tool test_error_handling not served (#5874)
+  - tools-call-image:tools-call-image # fixture tool test_image_content not served (#5874)
+  - tools-call-mixed-content:tools-call-mixed-content # fixture tool test_multiple_content_types not served (#5874)
+  - tools-call-sampling:tools-call-sampling # fixture tool test_sampling not served (#5874)
+  - tools-call-simple-text:tools-call-simple-text # fixture tool test_simple_text not served (#5874)
+  - tools-call-with-logging:tools-call-with-logging # fixture tool test_tool_with_logging not served (#5874)
+  - tools-call-with-progress:tools-call-with-progress # fixture tool test_tool_with_progress not served (#5874)
