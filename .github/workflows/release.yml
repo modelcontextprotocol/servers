@@ -502,7 +502,10 @@ jobs:
           skip-existing: true
 
   publish-mcp-registry:
-    timeout-minutes: 10
+    # Well above the publish step's wait budget (REGISTRY_WAIT_SECONDS below),
+    # so a lagging package registry fails the step with its own error rather
+    # than being cut off by the timeout.
+    timeout-minutes: 15
     needs: [detect-packages, publish-npm, publish-pypi]
     # After the package publish legs, whatever their results: an entry is only
     # accepted for a package version that is on npm or PyPI, so one package's
@@ -533,9 +536,12 @@ jobs:
           echo "$MCP_PUBLISHER_SHA256  $ARCHIVE" | sha256sum --check --strict -
           tar -xzf "$ARCHIVE" mcp-publisher
 
-      # One `entries/<server>/server.json` per server, and `plan.tsv` naming
-      # each for the shell below. An empty or unreadable output fails here:
-      # nothing is registered from a release that recorded no entries.
+      # One `entries/<server>/server.json` per server, `plan.tsv` naming each
+      # for the shell below, and `packages.tsv` holding, per server, the URL at
+      # which npm or PyPI serves each of its packages at that version: the
+      # same document the MCP Registry fetches to validate the entry. An empty
+      # or unreadable output fails here: nothing is registered from a release
+      # that recorded no entries.
       - name: Write the entries the released commit declares
         env:
           ENTRIES: ${{ needs.detect-packages.outputs.mcp_registry }}
@@ -545,19 +551,31 @@ jobs:
             const entries = Object.entries(JSON.parse(process.env.ENTRIES));
             if (entries.length === 0) throw new Error("no MCP Registry entries were recorded");
             const plan = [];
+            const packages = [];
             for (const [dir, entry] of entries) {
               const { name, version } = entry;
               // These three reach a URL and a path in the next step.
               if (!/^[a-z0-9-]+$/.test(dir)) throw new Error("unexpected server directory " + JSON.stringify(dir));
               if (typeof name !== "string" || !/^io\.github\.modelcontextprotocol\/[a-zA-Z0-9._-]+$/.test(name)) throw new Error("unexpected server name " + JSON.stringify(name));
               if (typeof version !== "string" || !/^[0-9A-Za-z.-]+$/.test(version)) throw new Error("unexpected version " + JSON.stringify(version));
+              // The identifier reaches a URL too. An npm scope slash is
+              // escaped the way the MCP Registry escapes it.
+              for (const pkg of entry.packages ?? []) {
+                const id = pkg.identifier;
+                if (pkg.registryType === "npm" && typeof id === "string" && /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(id))
+                  packages.push([dir, "https://registry.npmjs.org/" + id.replace("/", "%2F") + "/" + version].join("\t"));
+                else if (pkg.registryType === "pypi" && typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id))
+                  packages.push([dir, "https://pypi.org/pypi/" + id + "/" + version + "/json"].join("\t"));
+                else throw new Error("unexpected package " + JSON.stringify({ registryType: pkg.registryType, identifier: id }));
+              }
               fs.mkdirSync("entries/" + dir, { recursive: true });
               fs.writeFileSync("entries/" + dir + "/server.json", JSON.stringify(entry, null, 2) + "\n");
               plan.push([dir, name, version].join("\t"));
             }
             fs.writeFileSync("plan.tsv", plan.join("\n") + "\n");
+            fs.writeFileSync("packages.tsv", packages.map((p) => p + "\n").join(""));
           '
-          cat plan.tsv
+          cat plan.tsv packages.tsv
 
       # The registry-diff guard for the MCP Registry: a version it already
       # lists is skipped, not failed, and a published entry cannot be changed,
@@ -566,8 +584,46 @@ jobs:
       # than guessing. The token is asked for only when there is something to
       # publish. One entry's failure does not stop the others; it fails the
       # job at the end, and the next release (or a re-run) picks it up.
+      #
+      # npm and PyPI can take minutes to serve a version they have just
+      # accepted, and the MCP Registry refuses an entry whose package version
+      # it cannot see yet (#5828). So the step first waits for each pending
+      # entry's package versions (`packages.tsv`) to be served, then publishes,
+      # and retries a publish the registry refused for that reason alone: a
+      # refusal naming this version as not found on npm or PyPI. Any other
+      # refusal (a bad `server.json`, a missing `mcpName`) fails at once. All
+      # of the waiting shares one budget, REGISTRY_WAIT_SECONDS, kept well
+      # inside the job's timeout; an entry still unseen when it runs out fails.
       - name: Publish each entry the registry does not have
+        env:
+          REGISTRY_WAIT_SECONDS: 480
         run: |
+          budget="${REGISTRY_WAIT_SECONDS:-480}"
+          waited=0
+          # Sleep for $1 seconds if the budget still allows it; fail if not.
+          # The budget bounds both the seconds slept and the step's elapsed
+          # time (bash's SECONDS), so slow lookups and publishes count too.
+          pause() {
+            [ $((waited + $1)) -le "$budget" ] || return 1
+            [ $((SECONDS + $1)) -le "$budget" ] || return 1
+            sleep "$1"
+            waited=$((waited + $1))
+          }
+          # Whether npm or PyPI serves every package of entry $1 at its version.
+          served() {
+            while IFS="$(printf '\t')" read -r pdir url; do
+              [ "$pdir" = "$1" ] || continue
+              [ "$(curl -sS --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' "$url")" = 200 ] || return 1
+            done < packages.tsv
+          }
+          # Whether a refusal ($2) says version $1 is not on npm or PyPI yet.
+          lagging() {
+            grep -qF \
+              -e "version '$1' was not found (status: 404)" \
+              -e "version '$1' not found (status: 404)" \
+              -e "version '$1' (version status: 404" <<<"$2"
+          }
+
           pending=""
           failed=0
           while IFS="$(printf '\t')" read -r dir name version; do
@@ -585,13 +641,55 @@ jobs:
           if [ -z "$pending" ]; then
             exit "$failed"
           fi
-          ./mcp-publisher login github-oidc
+
+          # Wait, with a capped doubling backoff, until npm and PyPI serve
+          # every pending entry's package version.
+          unseen="$pending"
+          delay=10
+          while :; do
+            still=""
+            for dir in $unseen; do
+              served "$dir" || still="$still $dir"
+            done
+            unseen="$still"
+            [ -z "$unseen" ] && break
+            echo "Not yet served by npm or PyPI:$unseen. Checking again in ${delay}s."
+            pause "$delay" || break
+            delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
+          done
+
+          # The registry's token lasts five minutes and the publisher does not
+          # refresh it, so log in again after any retry delay and before any
+          # publish that would use a token four minutes old.
+          login() {
+            ./mcp-publisher login github-oidc
+            logged_in=$SECONDS
+          }
+          login
           for dir in $pending; do
-            if ./mcp-publisher publish "entries/$dir/server.json"; then
-              echo "Registered src/$dir."
-            else
-              echo "::error::The MCP Registry refused the entry for src/$dir (see the output above). If its package failed to publish in this run, fix that first."
+            version="$(awk -F '\t' -v d="$dir" '$1 == d { print $3 }' plan.tsv)"
+            delay=15
+            while :; do
+              [ $((SECONDS - logged_in)) -lt 240 ] || login
+              if out="$(./mcp-publisher publish "entries/$dir/server.json" 2>&1)"; then
+                printf '%s\n' "$out"
+                echo "Registered src/$dir."
+                break
+              fi
+              printf '%s\n' "$out"
+              if lagging "$version" "$out" && pause "$delay"; then
+                echo "The registry cannot see src/$dir's package at $version yet; retrying after ${delay}s."
+                login
+                delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
+                continue
+              fi
+              if lagging "$version" "$out"; then
+                echo "::error::The MCP Registry still could not see src/$dir's package at $version after waiting ${waited}s. If its package failed to publish in this run, fix that first; otherwise re-run this job."
+              else
+                echo "::error::The MCP Registry refused the entry for src/$dir (see the output above). If its package failed to publish in this run, fix that first."
+              fi
               failed=1
-            fi
+              break
+            done
           done
           exit "$failed"
