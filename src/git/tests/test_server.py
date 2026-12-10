@@ -1086,6 +1086,24 @@ def test_git_log_rejects_non_positive_max_count(test_repository):
         git_log(test_repository, max_count=-1)
 
 
+@pytest.mark.parametrize(
+    "diff",
+    [
+        lambda repo: git_diff_unstaged(repo, context_lines=-1),
+        lambda repo: git_diff_staged(repo, context_lines=-1),
+        lambda repo: git_diff(repo, "HEAD", context_lines=-1),
+    ],
+    ids=["unstaged", "staged", "target"],
+)
+def test_diff_tools_reject_negative_context_lines(test_repository, diff):
+    """The diff helpers refuse a negative context_lines (#5861): git accepts a
+    negative --unified and returns hunk headers with wrong line numbers."""
+    with pytest.raises(
+        ValueError, match="Invalid context_lines: -1 - must be at least 0"
+    ):
+        diff(test_repository)
+
+
 def test_git_branch_rejects_contains_flag_injection(test_repository):
     """git_branch should reject contains/not_contains values starting with '-'."""
     with pytest.raises(BadName):
