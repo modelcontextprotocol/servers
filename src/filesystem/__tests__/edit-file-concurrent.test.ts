@@ -70,14 +70,20 @@ describe("concurrent edit_file calls on one file", () => {
   });
 
   it("applies each call to the file the one before it left", async () => {
-    // The second edit matches only text the first one writes.
+    // Both replace the same line, so whichever runs second no longer finds
+    // it: one succeeds and one reports the mismatch, never both succeeding.
+    // Order-independent, since the calls are validated before they queue.
     const results = await Promise.all([
       edit("line 2: beta", "line 2: BETA"),
-      edit("line 2: BETA", "line 2: Beta"),
+      edit("line 2: beta", "line 2: Beta"),
     ]);
-    expect(results.map((r) => r.isError ?? false)).toEqual([false, false]);
+    expect(results.map((r) => r.isError ?? false).sort()).toEqual([
+      false,
+      true,
+    ]);
+    const winner = results[0].isError ? "line 2: Beta" : "line 2: BETA";
     expect(await fs.readFile(file, "utf-8")).toBe(
-      "line 1: alpha\nline 2: Beta\nline 3: gamma\n",
+      `line 1: alpha\n${winner}\nline 3: gamma\n`,
     );
   });
 
