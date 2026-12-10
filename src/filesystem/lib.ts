@@ -1008,6 +1008,7 @@ async function overwriteInPlace(
   filePath: string,
   content: string,
   readOnlyDirectories: ReadOnlyDirectories,
+  unchangedFrom?: Buffer,
 ): Promise<void> {
   const expected = await fs.lstat(filePath, { bigint: true });
   if (!expected.isFile()) {
@@ -1018,6 +1019,7 @@ async function overwriteInPlace(
     content,
     expected,
     readOnlyDirectories.identities,
+    unchangedFrom,
   );
 }
 
@@ -1440,17 +1442,53 @@ export function describeEditMismatch(
   return parts.join("\n\n");
 }
 
+// The edit_file call in progress on each path, which the next call on that
+// path waits for (#5856). Without it two concurrent calls both read the
+// original file, and the write that landed last discarded the other's edit
+// while both reported success.
+const editsInProgress = new Map<string, Promise<unknown>>();
+
+/**
+ * Apply `edits` to the file at `filePath` and return the diff. Calls on one
+ * path in this process run one after the other, each on the file as the one
+ * before left it; a write by another process between this call's read and
+ * its write makes it fail rather than overwrite that write (see
+ * overwriteFileInDirectory).
+ */
 export async function applyFileEdits(
   filePath: string,
   edits: FileEdit[],
   dryRun: boolean = false,
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
+  const previous = editsInProgress.get(filePath) ?? Promise.resolve();
+  const run = () =>
+    applyFileEditsInTurn(filePath, edits, dryRun, readOnlyDirectories);
+  // Whether the previous call succeeded or failed, this one runs next.
+  const result = previous.then(run, run);
+  const settled = result.catch(() => undefined);
+  editsInProgress.set(filePath, settled);
+  try {
+    return await result;
+  } finally {
+    if (editsInProgress.get(filePath) === settled) {
+      editsInProgress.delete(filePath);
+    }
+  }
+}
+
+async function applyFileEditsInTurn(
+  filePath: string,
+  edits: FileEdit[],
+  dryRun: boolean,
+  readOnlyDirectories: ReadOnlyDirectories,
+): Promise<string> {
   // Read file content and normalize line endings, remembering each line
   // break so the edited file is written back with the endings it was read
   // with (#4991): the breaks no edit replaced keep their own, even in a file
   // with mixed endings (#5829), and new ones take the predominant ending.
-  const rawContent = await readFileContent(filePath);
+  const rawBytes = await readFileInDirectory(filePath);
+  const rawContent = rawBytes.toString("utf-8");
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
@@ -1571,7 +1609,12 @@ export async function applyFileEdits(
   const formattedDiff = `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n\n`;
 
   if (!dryRun) {
-    await overwriteInPlace(filePath, modifiedContent, readOnlyDirectories);
+    await overwriteInPlace(
+      filePath,
+      modifiedContent,
+      readOnlyDirectories,
+      rawBytes,
+    );
   }
 
   return formattedDiff;
