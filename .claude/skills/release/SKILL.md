@@ -350,13 +350,21 @@ by default in public repositories since 2026-12-02
 It starts only because the policy `main-source: allow pull_request_target`
 (Settings → Actions: enforcement Active, rule "Restrict events" allowing
 `pull_request_target`, workflow path `.github/workflows/main-source.yml`)
-allows it (#5827). Read it back before opening the PR; this needs a
-maintainer's token, not a workflow's:
+allows it (#5827). Read it back before opening the PR, its enforcement,
+event and workflow path alike; this needs a maintainer's token, not a
+workflow's:
 
 ```sh
-gh api repos/modelcontextprotocol/servers/actions/policies --jq '.policies[]
-  | select(.name == "main-source: allow pull_request_target")
-  | .enforcement'                                  # must print: active
+ID=$(gh api repos/modelcontextprotocol/servers/actions/policies --jq '.policies[]
+  | select(.name == "main-source: allow pull_request_target") | .id')
+[ -n "$ID" ] || echo "policy not found by name; list them and look" >&2
+[ -n "$ID" ] && gh api "repos/modelcontextprotocol/servers/actions/policies/$ID" --jq '
+  .enforcement == "active"
+  and .conditions.workflow_path.include == [".github/workflows/main-source.yml"]
+  and .conditions.workflow_path.exclude == []
+  and any(.rules[]; .type == "restrict_action_events"
+          and (.parameters.allowed_events | index("pull_request_target") != null))'
+# must print: true
 ```
 
 If the check shows `startup_failure` with no jobs and no annotations, and
