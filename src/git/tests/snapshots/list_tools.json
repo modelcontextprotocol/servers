@@ -36,7 +36,8 @@
           },
           "context_lines": {
             "default": 3,
-            "description": "Number of context lines to show around each change. Defaults to 3.",
+            "description": "Number of context lines to show around each change. Must be at least 0. Defaults to 3.",
+            "minimum": 0,
             "title": "Context Lines",
             "type": "integer"
           }
@@ -66,7 +67,8 @@
           },
           "context_lines": {
             "default": 3,
-            "description": "Number of context lines to show around each change. Defaults to 3.",
+            "description": "Number of context lines to show around each change. Must be at least 0. Defaults to 3.",
+            "minimum": 0,
             "title": "Context Lines",
             "type": "integer"
           }
@@ -101,7 +103,8 @@
           },
           "context_lines": {
             "default": 3,
-            "description": "Number of context lines to show around each change. Defaults to 3.",
+            "description": "Number of context lines to show around each change. Must be at least 0. Defaults to 3.",
+            "minimum": 0,
             "title": "Context Lines",
             "type": "integer"
           }
