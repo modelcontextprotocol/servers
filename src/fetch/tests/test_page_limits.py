@@ -257,7 +257,11 @@ async def test_a_hung_readability_js_still_leaves_the_worker_time(
         result = await session.call_tool("fetch", {"url": PAGE})
     assert time.monotonic() - started < 3
     assert "Enough words to count" in text_of(result)
-    assert len(given) == 1 and given[0] is not None and given[0] <= 0.3
+    # Half of what is left, computed from clock readings: `(t + 0.6) - t` can
+    # round to a hair over 0.6 (on Windows, Python 3.11's coarse
+    # `time.monotonic()` often returns the same reading for every call), so
+    # the bound allows for floating-point rounding, not for extra time (#5906).
+    assert len(given) == 1 and given[0] is not None and given[0] <= 0.3 + 1e-9
 
 
 @pytest.mark.usefixtures("python_readability")
