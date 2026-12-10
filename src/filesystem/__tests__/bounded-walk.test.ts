@@ -24,7 +24,6 @@ import { FS_CALL_TIMEOUT_MS, MAX_WALK_ENTRIES } from "../lib.js";
 
 const realReaddir = fs.readdir.bind(fs);
 const realRealpath = fs.realpath.bind(fs);
-const realLstat = fs.lstat.bind(fs);
 const realReaddirSync = fsSync.readdirSync.bind(fsSync);
 
 // The cap tests walk MAX_WALK_ENTRIES + 1 entries on purpose, so their cost is
@@ -136,35 +135,6 @@ function listManyFiles(): void {
         )) as typeof fsSync.readdirSync);
 }
 
-/**
- * Resolve the names listManyFiles lists, which are not on disk, without a
- * filesystem call, so each entry search_files validates costs a string check
- * rather than a real lookup, and the cap test measures the cap (#5824).
- * Validation walks an entry from its allowed directory with an lstat per
- * component and ends with a realpath (lib.ts), so both are answered here: the
- * listed name lstats as a plain file, and every realpath resolves to itself.
- * A real lookup would miss and cost a filesystem round trip per entry, which
- * took the test from about 2 s to 13–30 s once validation began to lstat.
- */
-function resolveListedFilesInMemory(): void {
-  const listed = new Set(
-    fileEntries(dir, MAX_WALK_ENTRIES + 1).map((entry) =>
-      path.join(dir, entry.name),
-    ),
-  );
-  const plainFile = {
-    isFile: () => true,
-    isDirectory: () => false,
-    isSymbolicLink: () => false,
-  };
-  vi.spyOn(fs, "lstat").mockImplementation(((target: PathLike) =>
-    listed.has(target.toString())
-      ? Promise.resolve(plainFile)
-      : realLstat(target)) as typeof fs.lstat);
-  vi.spyOn(fs, "realpath").mockImplementation(((target: PathLike) =>
-    Promise.resolve(target.toString())) as typeof fs.realpath);
-}
-
 describe("search_files", () => {
   it("applies excludePatterns before touching an entry: an excluded subtree is never realpath'd or read", async () => {
     const realpath = vi.spyOn(fs, "realpath");
@@ -214,8 +184,10 @@ describe("search_files", () => {
     `stops with an error after visiting ${MAX_WALK_ENTRIES} entries`,
     WALK_CAP,
     async () => {
+      // The listed names are not on disk, and cost no lookup: a plain file
+      // is validated from its listing (#5825), so the walk measures the cap
+      // (#5824) rather than 100,001 filesystem misses.
       listManyFiles();
-      resolveListedFilesInMemory();
       const result = await call(client, "search_files", {
         path: dir,
         pattern: "nothing-matches",
