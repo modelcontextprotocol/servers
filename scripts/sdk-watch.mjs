@@ -146,6 +146,21 @@ export const SDK_GROUPS = [
     ecosystem: "pypi",
     packages: ["mcp"],
   },
+  {
+    // Not an SDK, but an `@modelcontextprotocol/*` package a manifest here
+    // declares (#5657): the conformance suite the gate runs against the
+    // servers, exact-pinned at the root. Its 2026-07-28 scenarios ship only
+    // under the `alpha` dist-tag, behind a `latest` that predates them, so its
+    // target is the highest of the two tags (`distTags`) rather than `latest`
+    // alone. A new release means new or changed scenarios, so the issue it
+    // files is "bump the pin and re-baseline".
+    key: "conformance",
+    label: "MCP conformance suite",
+    repo: "modelcontextprotocol/conformance",
+    ecosystem: "npm",
+    packages: ["@modelcontextprotocol/conformance"],
+    distTags: ["latest", "alpha"],
+  },
 ];
 
 /** Every npm package under this scope is in scope for the watch. */
@@ -621,7 +636,49 @@ export function readInstalls(readFile, exists) {
   };
 }
 
-function latestNpm(pkg, spawn) {
+/**
+ * The highest version among the named dist-tags, from `npm view <pkg>
+ * dist-tags --json`. A tag the package does not carry is ignored; none at
+ * all, or an unusable payload, throws, as a failed lookup does.
+ *
+ * @param {string} pkg
+ * @param {string} json
+ * @param {string[]} tags
+ * @returns {string}
+ */
+export function highestDistTag(pkg, json, tags) {
+  let all;
+  try {
+    all = JSON.parse(json);
+  } catch (error) {
+    throw new Error(`npm view ${pkg} dist-tags returned unreadable JSON`, {
+      cause: error,
+    });
+  }
+  const versions = tags
+    .map((tag) => all?.[tag])
+    .filter((v) => typeof v === "string" && semver.valid(v) !== null);
+  if (versions.length === 0) {
+    throw new Error(
+      `npm view ${pkg} dist-tags has no usable ${tags.join(" or ")} tag`,
+    );
+  }
+  return versions.sort(semver.rcompare)[0];
+}
+
+function latestNpm(pkg, spawn, distTags) {
+  if (distTags) {
+    const result = spawn("npm", ["view", pkg, "dist-tags", "--json"], {
+      encoding: "utf8",
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new Error(
+        `npm view ${pkg} dist-tags failed (exit ${result.status}): ${(result.stderr ?? "").trim()}`,
+      );
+    }
+    return highestDistTag(pkg, result.stdout ?? "", distTags);
+  }
   const result = spawn("npm", ["view", pkg, "version"], { encoding: "utf8" });
   if (result.error) throw result.error;
   // A failed `npm view` prints nothing; reading that as "no newer version"
@@ -713,7 +770,7 @@ export function main({
       latest[name] =
         group.ecosystem === "pypi"
           ? latestPypi(name, spawn)
-          : latestNpm(name, spawn);
+          : latestNpm(name, spawn, group.distTags);
     }
     const state = markRows(group, rows, latest);
     if (!state) continue;

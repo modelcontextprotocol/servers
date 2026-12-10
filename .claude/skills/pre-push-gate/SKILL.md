@@ -1,6 +1,6 @@
 ---
 name: pre-push-gate
-description: "Run this repo's pre-push gate and fix it when it goes red. Use when npm run local:gate fails or a stage of it does (verify:install-fresh, a root guard, lint, typecheck, ruff, pyright, pytest, verify:skills:cli, the boot smoke); when the gate says it is waiting on the gate lease; or when checking whether a gate run really passed."
+description: "Run this repo's pre-push gate and fix it when it goes red. Use when npm run local:gate fails or a stage of it does (verify:install-fresh, a root guard, lint, typecheck, ruff, pyright, pytest, verify:skills:cli, the boot smoke, the conformance suite); when the gate says it is waiting on the gate lease; or when checking whether a gate run really passed."
 disable-model-invocation: false
 ---
 
@@ -47,7 +47,7 @@ that stage: the stages after it have not run yet.
 ## Which servers it ran
 
 The per-server stages (`check`, `coverage`, `validate:py`, `coverage:py`,
-`smoke`) run through `scripts/gate-servers.mjs`, which prints its choice
+`smoke`, `conformance`) run through `scripts/gate-servers.mjs`, which prints its choice
 first:
 
 ```
@@ -314,6 +314,31 @@ of the server's stderr. Re-run a subset with
   is intended, update that server's entry in `SERVERS`.
 - **A new server fails `test:scripts`** with "every server directory in the
   repo has a smoke entry": add it to `SERVERS` in `scripts/smoke-servers.mjs`.
+
+### `conformance`
+
+The pinned MCP conformance suite against each server in scope that it covers
+(`everything` so far), over Streamable HTTP, once per protocol era:
+`[conformance] <server> streamableHttp <revision>: FAILED` follows the
+suite's output. Re-run it with `npm run conformance -- <server>` (seconds;
+build first). The expected failures are
+`src/<server>/conformance/<revision>.yml`; the rules for an entry are in the
+file's header and `scripts/conformance.mjs`.
+
+- **"Unexpected failures (not in baseline)"**, or **"Failing, and not in
+  …"**: the change broke a check (or a SHOULD the server met before). Fix
+  the server; the check id and the suite's explanation are in the output.
+  Add an entry only for a failure that is deliberate, with its reason and
+  the issue that tracks it.
+- **"Stale baseline entries"**, or **"… but not failing (remove the
+  entry)"**: a listed check passes now, or its scenario no longer runs.
+  Delete the entry in the same change.
+- **A baseline rule** (`name one check`, `give the reason in a trailing
+  comment that names its issue`, `listed twice`): fix the file as the
+  message says. `- a: b` (a space after the colon) is a YAML mapping, not an
+  entry.
+- **"dist/index.js does not exist — build first"**, or **"is not
+  installed"**: as for `smoke`; `npm install` installs the pinned suite.
 
 ### `interface-diff`
 

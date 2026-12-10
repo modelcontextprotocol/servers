@@ -8,6 +8,7 @@
 - Run SSE server: `npm run start:sse` - Starts the MCP server with SSE transport
 - Run StreamableHttp server: `npm run start:streamableHttp` - Starts the MCP server with StreamableHttp transport
 - Prepare release: `npm run prepare` - Builds the project for publishing
+- Conformance: `npm run conformance -- everything` at the repository root, after a build - Runs the pinned MCP conformance suite against this server over Streamable HTTP in both protocol eras. Its expected failures are `conformance/<revision>.yml`; a change that makes a listed check pass removes the entry (the rules are in each file's header and in `scripts/conformance.mjs`)
 
 ## Code style
 
