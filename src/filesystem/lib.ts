@@ -1070,9 +1070,9 @@ export function detectLineEnding(text: string): "\r\n" | "\n" {
 /**
  * The line breaks of a file being edited, one per break of its LF-normalized
  * text, in order (#5829): the break as it is on disk ("\r\n" or "\n"), or
- * undefined for a break an edit put there. An edit replaces only the breaks
- * inside the text it replaced, so every other break keeps its own ending, and
- * a new break takes the file's predominant one when the file is written.
+ * undefined for a break an edit put there. Only the breaks inside the text an
+ * edit replaced can change, so every other break keeps its own ending, and a
+ * new break takes the file's predominant one when the file is written.
  */
 type LineBreaks = Array<"\r\n" | "\n" | undefined>;
 
@@ -1086,7 +1086,10 @@ function countBreaks(text: string): number {
 
 /**
  * Replace `removed` breaks from `first` on with `added` new ones, which take
- * the predominant ending when written.
+ * the predominant ending when written. When the counts are equal the edit
+ * replaced the text line for line (a no-op among them), so each break there
+ * keeps its ending. No spread: an edit can add more breaks than a call takes
+ * arguments.
  */
 function replaceBreaks(
   breaks: LineBreaks,
@@ -1094,7 +1097,11 @@ function replaceBreaks(
   removed: number,
   added: number,
 ): void {
-  breaks.splice(first, removed, ...new Array<undefined>(added));
+  if (removed === added) return;
+  const after = breaks.splice(first + removed);
+  breaks.length = first;
+  for (let k = 0; k < added; k++) breaks.push(undefined);
+  for (const lineBreak of after) breaks.push(lineBreak);
 }
 
 /** `text` (LF-normalized) with each break written as `breaks` records it. */
