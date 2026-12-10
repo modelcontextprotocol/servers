@@ -16,7 +16,16 @@
 #   for stdout and stderr; whatever a child prints is forwarded to stderr.
 # - npm not found on Windows (#5313). It runs a bare `npm`, which Windows'
 #   `CreateProcess` does not resolve to `npm.cmd`. Here `node` and `npm` are
-#   resolved with `shutil.which`, which honours `PATHEXT`.
+#   resolved to a full path with `find_on_path`, which honours `PATHEXT`.
+#
+# `find_on_path` walks only the absolute entries of `PATH`, never the current
+# directory (#5752). `shutil.which` cannot be used for this: on Windows it
+# searches the working directory before `PATH` (Python 3.11 always, 3.12+
+# unless `NoDefaultCurrentDirectoryInExePath` is set), so a `node.exe` or
+# `npm.cmd` in the directory the server was started from would run instead.
+# For the same reason `taskkill` is started by its full path in System32, and
+# each child on Windows gets `NoDefaultCurrentDirectoryInExePath=1`, so that a
+# `cmd.exe` running `npm.cmd` does not look in its working directory either.
 # - A failed Readability.js run raised out of the tool call. Here any failure
 #   (no Node.js, an old one, no npm, a failed install, a timeout, a crash, bad
 #   output) returns None, and the caller falls back to readabilipy's
@@ -41,8 +50,8 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -100,12 +109,52 @@ def _forward(output: str) -> None:
         sys.stderr.flush()
 
 
+def find_on_path(name: str, path: str | None = None) -> str | None:
+    """The full path of the program ``name`` in an absolute entry of ``path``
+    (default: ``PATH``), or None. Relative entries and the current directory
+    are never searched; on Windows each ``PATHEXT`` extension is tried, as the
+    shell would."""
+    if path is None:
+        path = os.environ.get("PATH", os.defpath)
+    entries = [entry for entry in path.split(os.pathsep) if os.path.isabs(entry)]
+    names = [name]
+    if sys.platform == "win32":
+        extensions = [
+            ext
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            if ext
+        ]
+        if not any(name.lower().endswith(ext.lower()) for ext in extensions):
+            names = [name + ext for ext in extensions]
+    for entry in entries:
+        for candidate in names:
+            path = os.path.join(entry, candidate)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def _taskkill() -> str:
+    """The full path of Windows' ``taskkill.exe``, never a lookup of the bare name."""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return ntpath.join(root, "System32", "taskkill.exe")
+
+
+def _child_env() -> dict[str, str] | None:
+    """The environment for a child: the server's own, plus, on Windows,
+    ``NoDefaultCurrentDirectoryInExePath`` so a ``cmd.exe`` it runs does not
+    search its working directory for programs. None (inherit) elsewhere."""
+    if sys.platform != "win32":
+        return None
+    return {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+
+
 def _kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill ``proc`` and everything it started (npm runs node, `npm.cmd` runs cmd)."""
     if sys.platform == "win32":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [_taskkill(), "/F", "/T", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -167,6 +216,7 @@ def _run(
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
+            env=_child_env(),
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -250,7 +300,7 @@ def _dependencies_installed(jsdir: Path) -> bool:
 
 def _install_dependencies(jsdir: Path) -> bool:
     """`npm install` readabilipy's JavaScript dependencies; whether it worked."""
-    npm = shutil.which("npm")
+    npm = find_on_path("npm")
     if npm is None:
         _log(
             "npm was not found on PATH, so Readability.js's dependencies cannot be "
@@ -281,7 +331,7 @@ def _install_dependencies(jsdir: Path) -> bool:
 def _find_node() -> str | None:
     """A Node.js ready to run `ExtractArticle.js`, installing its dependencies
     if they are missing, or None (the reason is logged)."""
-    node = shutil.which("node")
+    node = find_on_path("node")
     if node is None:
         _log("Node.js was not found on PATH; using the pure-Python extractor")
         return None
