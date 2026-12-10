@@ -69,10 +69,11 @@ RepoPath = Annotated[str, Field(description="The path to the Git repository.")]
 ContextLines = Annotated[
     int,
     Field(
+        ge=0,
         description=(
             "Number of context lines to show around each change. "
-            f"Defaults to {DEFAULT_CONTEXT_LINES}."
-        )
+            f"Must be at least 0. Defaults to {DEFAULT_CONTEXT_LINES}."
+        ),
     ),
 ]
 
@@ -203,18 +204,28 @@ def git_status(repo: git.Repo) -> str:
     return _git_text(repo, "status", _NO_SUBMODULE_STATUS)
 
 
+def _unified(context_lines: int) -> str:
+    """The `--unified=<n>` option for the diff tools, refusing a negative n.
+
+    Defense in depth behind the schema's minimum (#5861): git accepts a
+    negative --unified and prints hunk headers whose line numbers point past
+    the change, so a negative count would succeed with a misleading diff.
+    """
+    if context_lines < 0:
+        raise ValueError(f"Invalid context_lines: {context_lines} - must be at least 0")
+    return f"--unified={context_lines}"
+
+
 def git_diff_unstaged(
     repo: git.Repo, context_lines: int = DEFAULT_CONTEXT_LINES
 ) -> str:
     return _git_text(
-        repo, "diff", *_DIFF_FLAGS, _NO_SUBMODULE_STATUS, f"--unified={context_lines}"
+        repo, "diff", *_DIFF_FLAGS, _NO_SUBMODULE_STATUS, _unified(context_lines)
     )
 
 
 def git_diff_staged(repo: git.Repo, context_lines: int = DEFAULT_CONTEXT_LINES) -> str:
-    return _git_text(
-        repo, "diff", *_DIFF_FLAGS, f"--unified={context_lines}", "--cached"
-    )
+    return _git_text(repo, "diff", *_DIFF_FLAGS, _unified(context_lines), "--cached")
 
 
 def _validate_diff_target(repo: git.Repo, target: str) -> None:
@@ -262,7 +273,7 @@ def git_diff(
         "diff",
         *_DIFF_FLAGS,
         _NO_SUBMODULE_STATUS,
-        f"--unified={context_lines}",
+        _unified(context_lines),
         target,
         # The target is always a revision or range (validated above), so end
         # the revisions here: without "--", git refuses a target that also
