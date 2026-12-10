@@ -275,6 +275,10 @@ def git_diff(
         _NO_SUBMODULE_STATUS,
         _unified(context_lines),
         target,
+        # The target is always a revision or range (validated above), so end
+        # the revisions here: without "--", git refuses a target that also
+        # names a path in the working tree as ambiguous (#5745).
+        "--",
     )
 
 
