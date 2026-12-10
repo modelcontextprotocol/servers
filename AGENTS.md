@@ -427,7 +427,14 @@ holds for a maintainer's own one-line fix as much as for a feature.
   is merged with a merge commit, never squashed. Both are enforced on `main`:
   its ruleset allows only merge commits, and requires the **Source is
   v2/main** check (`main-source.yml`), which fails a PR whose head carries
-  any commit not already on `v2/main`. That ruleset has no bypass actors; a
+  any commit not already on `v2/main`. That check runs on
+  `pull_request_target`, which GitHub blocks in public repositories by
+  default since 2026-12-02, so it starts only because a **repository Actions
+  policy** (`main-source: allow pull_request_target`, under Settings →
+  Actions) allows that event for `.github/workflows/main-source.yml` alone
+  (#5827). **Keep that policy**, and widen it to no other workflow; a
+  `startup_failure` with no jobs on **Source is v2/main** means it is gone or
+  no longer matches the path. The `main` ruleset has no bypass actors; a
   release that cannot be a pure merge (a release branch, a hotfix) goes
   through only by a repo admin disabling it for that one merge and
   re-enabling it at once, which is never automated. The flow is the

@@ -1,4 +1,12 @@
 from .allowlist import parse_allowed_host
+from .concurrency import (
+    DEFAULT_MAX_CONCURRENT_EXTRACTIONS,
+    MAX_CONCURRENT_EXTRACTIONS_ENV,
+    MAX_MAX_CONCURRENT_EXTRACTIONS,
+    MIN_MAX_CONCURRENT_EXTRACTIONS,
+    max_concurrent_extractions_from_env,
+    parse_max_concurrent_extractions,
+)
 from .server import serve
 from .timeout import (
     DEFAULT_TIMEOUT_MS,
@@ -55,6 +63,15 @@ def main():
         "or npm (by default Readability.js is used when Node.js is on PATH)",
     )
     parser.add_argument(
+        "--max-concurrent-extractions",
+        type=parse_max_concurrent_extractions,
+        metavar="N",
+        help=f"Simplify at most N fetched pages at once, "
+        f"{MIN_MAX_CONCURRENT_EXTRACTIONS} to {MAX_MAX_CONCURRENT_EXTRACTIONS} "
+        f"(default: ${MAX_CONCURRENT_EXTRACTIONS_ENV}, else "
+        f"{DEFAULT_MAX_CONCURRENT_EXTRACTIONS}); more wait for a slot",
+    )
+    parser.add_argument(
         "--transport",
         choices=TRANSPORTS,
         default="stdio",
@@ -67,8 +84,13 @@ def main():
     # the flag outranks a value already there; a bad value stops it here.
     if args.timeout_ms is not None:
         os.environ[TIMEOUT_ENV] = str(args.timeout_ms)
+    if args.max_concurrent_extractions is not None:
+        os.environ[MAX_CONCURRENT_EXTRACTIONS_ENV] = str(
+            args.max_concurrent_extractions
+        )
     try:
         timeout_ms_from_env()
+        max_concurrent_extractions_from_env()
     except ValueError as e:
         parser.error(str(e))
     if args.transport == "streamable-http":

@@ -210,8 +210,8 @@ def generous_subprocess_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
         )
     monkeypatch.setattr(
         simplify,
-        "WORKER_TIMEOUT_SECONDS",
-        simplify.WORKER_TIMEOUT_SECONDS * SUBPROCESS_TIMEOUT_SCALE,
+        "DEADLINE_SECONDS",
+        simplify.DEADLINE_SECONDS * SUBPROCESS_TIMEOUT_SCALE,
     )
 
 
@@ -226,7 +226,10 @@ def in_process_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     def run_worker(
-        html: str, article: str | None, recovered: str | None = None
+        html: str,
+        article: str | None,
+        recovered: str | None = None,
+        timeout: float | None = None,
     ) -> simplify.Simplified:
         return simplify.convert(html, article, recovered, simplify.OUTPUT_LIMIT_BYTES)
 

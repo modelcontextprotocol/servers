@@ -243,3 +243,32 @@ test("resolveBase: --base wins, then GATE_BASE, so one GATE_BASE scopes every ga
   );
   assert.throws(() => resolveBase(null, { GATE_BASE: "no-such-ref-5759" }));
 });
+
+test("resolveBase: an unresolvable default base keeps git's own diagnostic (#5636)", (t) => {
+  // Point git at a repository that does not exist, so the default branch's
+  // `rev-parse` fails for a reason no fetch can fix. `git` reads
+  // `process.env`, so the variable is set there and restored afterwards.
+  const saved = process.env.GIT_DIR;
+  t.after(() => {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  });
+  process.env.GIT_DIR = "no-such-repository-5636";
+
+  let caught;
+  try {
+    resolveBase(null, {});
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof Error, "resolveBase should have thrown");
+  // git's own words, the command and its exit status lead the message...
+  assert.match(
+    caught.message,
+    /^`git rev-parse --verify origin\/v2\/main` exited \d+:\n[\s\S]*not a git repository/,
+  );
+  // ...and the hint follows, no longer claiming a fetch is the only fix.
+  assert.match(caught.message, /If the ref is only missing, run `git fetch/);
+  assert.match(caught.message, /--base <ref>/);
+  assert.ok(caught.cause instanceof Error, "the git error is kept as cause");
+});

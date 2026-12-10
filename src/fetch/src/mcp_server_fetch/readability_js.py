@@ -57,10 +57,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import IO, Any
 
 import readabilipy
+
+from . import memory
 
 # How long one Readability.js run may take before it is killed.
 EXTRACT_TIMEOUT_SECONDS = 30.0
@@ -199,19 +202,51 @@ def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
         pass
 
 
+def _wait(
+    proc: subprocess.Popen[Any], timeout: float, memory_limit: int | None
+) -> str | None:
+    """Wait for ``proc`` to exit: None when it did, else why it must be killed.
+
+    Where the parent has to watch a child's memory (`memory.watcher`, macOS),
+    a ``memory_limit`` is enforced by reading it between short waits."""
+    watch = memory.watcher() if memory_limit is not None else None
+    if watch is None or memory_limit is None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"did not finish within {round(timeout, 1):g} s"
+        return None
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            proc.wait(timeout=min(memory.POLL_INTERVAL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            used = watch(proc.pid)
+            if used is not None and used > memory_limit:
+                return f"used more than {memory_limit} bytes of memory"
+        else:
+            return None
+    return f"did not finish within {round(timeout, 1):g} s"
+
+
 def _run(
     argv: list[str],
     timeout: float,
     cwd: Path | None = None,
     input: bytes | None = None,
     output_limit: int | None = None,
+    memory_limit: int | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``argv`` detached from the server's stdio, or None if it could not
-    start or did not finish within ``timeout`` seconds (it is killed then).
+    start, did not finish within ``timeout`` seconds, or went over
+    ``memory_limit`` bytes where the parent enforces it (it is killed then).
 
     Its stdin is ``input``, or the null device. Its stdout and stderr are
     returned decoded as UTF-8; stderr is cut at OUTPUT_LIMIT_BYTES, and
-    stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES)."""
+    stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES). A
+    ``memory_limit`` is set by the kernel on Windows (`memory.limit_child`)
+    and watched by this process on macOS (`memory.watcher`); on Linux the
+    child is expected to lower its own limit."""
     try:
         proc = subprocess.Popen(
             argv,
@@ -227,6 +262,33 @@ def _run(
     except OSError as e:
         _log(f"could not start {argv[0]}: {e}")
         return None
+    release = _no_limit
+    if memory_limit is not None:
+        try:
+            release = memory.limit_child(proc.pid, memory_limit)
+        except OSError as e:
+            # The time limit still bounds the child.
+            _log(f"could not limit the memory of {Path(argv[0]).name}: {e}")
+    try:
+        return _supervise(proc, argv, timeout, input, output_limit, memory_limit)
+    finally:
+        release()
+
+
+def _no_limit() -> None:
+    return None
+
+
+def _supervise(
+    proc: subprocess.Popen[bytes],
+    argv: list[str],
+    timeout: float,
+    input: bytes | None,
+    output_limit: int | None,
+    memory_limit: int | None,
+) -> subprocess.CompletedProcess[str] | None:
+    """`_run`'s work once ``proc`` has started: feed it, collect its output,
+    and wait for it, killing it on a timeout or over its memory limit."""
     out, err = bytearray(), bytearray()
     limits = (
         OUTPUT_LIMIT_BYTES if output_limit is None else output_limit,
@@ -251,9 +313,8 @@ def _run(
         )
     for reader in readers:
         reader.start()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    stopped = _wait(proc, timeout, memory_limit)
+    if stopped is not None:
         stop_feeding.set()
         _kill_tree(proc)
         # Reap the child, but do not wait for the readers: a descendant that
@@ -263,7 +324,7 @@ def _run(
             proc.wait(timeout=KILL_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             pass
-        _log(f"{Path(argv[0]).name} did not finish within {timeout:g} s and was killed")
+        _log(f"{Path(argv[0]).name} {stopped} and was killed")
         return None
     for reader in readers:
         reader.join(DRAIN_TIMEOUT_SECONDS)
@@ -364,9 +425,20 @@ def node_path() -> str | None:
         return _node
 
 
-def extract_article(html: str) -> str | None:
+def extract_article(html: str, timeout: float | None = None) -> str | None:
     """Readability.js's article HTML for ``html`` ("" when it finds none), or
-    None when Readability.js is unavailable or failed, to fall back on."""
+    None when Readability.js is unavailable or failed, to fall back on.
+
+    It runs for at most EXTRACT_TIMEOUT_SECONDS, or ``timeout`` when that is
+    shorter (what is left of the page's deadline)."""
+    limit = (
+        EXTRACT_TIMEOUT_SECONDS
+        if timeout is None
+        else min(timeout, EXTRACT_TIMEOUT_SECONDS)
+    )
+    if limit <= 0:
+        _log("no time is left for Readability.js; using the pure-Python extractor")
+        return None
     node = node_path()
     if node is None:
         return None
@@ -396,7 +468,7 @@ def extract_article(html: str) -> str | None:
                 "-o",
                 str(result),
             ],
-            timeout=EXTRACT_TIMEOUT_SECONDS,
+            timeout=limit,
             cwd=jsdir,
         )
         if done is None:
