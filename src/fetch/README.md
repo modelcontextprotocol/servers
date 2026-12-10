@@ -304,24 +304,55 @@ environment variables (honoring `NO_PROXY`). Both `http(s)://` and SOCKS5 proxie
 installed with the server). A `socks://` proxy URL, as many desktop proxy settings export it, is treated as
 `socks5://`. A proxy setting the server cannot use makes each fetch fail with a tool error that says so.
 
+### Customization - Concurrent extractions
+
+At most 4 pages are simplified at once, across every client the server serves. Simplifying a page is the costly part of
+a fetch (a Node.js process and a Python process, each allowed up to the page's deadline, and the Python one up to 2 GiB
+of memory), so the cap bounds what concurrent requests can take together. A page beyond it waits for a slot; the wait
+counts against its 60 second deadline, and a page that gets no slot in time fails with a tool error saying the server is
+busy. Fetches that simplify nothing (`raw`, Markdown, JSON, plain text) take no slot.
+
+Set the cap, from 1 to 64, with `--max-concurrent-extractions` in the `args` list, or with the
+`FETCH_MAX_CONCURRENT_EXTRACTIONS` environment variable when the flag is not given. An invalid value stops the server at
+startup.
+
+```json
+{
+  "mcpServers": {
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch", "--max-concurrent-extractions", "2"]
+    }
+  }
+}
+```
+
 ### Customization - HTML extraction
 
 HTML is converted to Markdown with [readabilipy](https://github.com/alan-turing-institute/ReadabiliPy). When Node.js 14
 or newer is on the `PATH`, the server runs Mozilla's Readability.js (readabilipy's `ExtractArticle.js`) in a Node.js
-subprocess; otherwise it uses readabilipy's pure-Python extractor, which keeps headings and text but drops link
-targets. The subprocess runs off the server's event loop, so other requests are answered while it works, and under a
-30 second timeout: a Node.js that hangs is killed, together with anything it started, and that page is extracted with
-the pure-Python extractor instead. If Readability.js fails in any other way, the same fallback is used. Every reason
-for a fallback is written to stderr (the server's log), never to stdout, which carries the protocol.
+subprocess; otherwise it uses readabilipy's pure-Python extractor, which keeps headings and text but drops link targets.
+The subprocess runs off the server's event loop, so other requests are answered while it works, and under a timeout of
+30 seconds or half the time left before the page's deadline (below), whichever is shorter: a Node.js that hangs is
+killed, together with anything it started, and that page is extracted with the pure-Python extractor instead. If
+Readability.js fails in any other way, the same fallback is used. Every reason for a fallback is written to stderr (the
+server's log), never to stdout, which carries the protocol.
 
 The rest of the work (the pure-Python extractor, the conversion to Markdown and the page title) runs in a separate
-Python process under a 30 second time limit. If it takes longer, that process is stopped and the tool returns
-`<error>Page failed to be simplified from HTML</error>` for the page; it returns the same when the process fails. On
-Linux that process is also limited to 2 GiB of address space. The Markdown is capped at 10 MiB (twice the HTML the
-server reads); longer Markdown is cut there and ends with a note saying so. Table cells' `colspan` values are limited
-before conversion, so that a table's Markdown stays proportional to its HTML: across a page, cells may span at most as
-many extra columns as the page has cells, or 1000 if that is more. Readability.js's result is read up to 20 MiB; a
-larger one counts as a failure, and that page is extracted with the pure-Python extractor.
+Python process. **Simplifying a page has one deadline, 60 seconds from when the page has been read**, which every stage
+draws from: waiting for an extraction slot (see [Customization - Concurrent
+extractions](#customization---concurrent-extractions)), each Readability.js run, and each run of that process. When the
+deadline passes, the process is stopped and the tool returns `<error>Page failed to be simplified from HTML</error>` for
+the page; it returns the same when the process fails. The deadline does not cover the download, which `timeout_ms`
+bounds (see [Customization - Timeout](#customization---timeout)), nor, on the first page after the server starts, the
+one-time npm install described below. That process is limited to 2 GiB of memory on every platform: on Linux by its
+address-space limit, on Windows by a job object, and on macOS, which refuses both, by the server checking its memory
+footprint every 50 ms and stopping it once it is over, so there the limit holds to within what it can allocate in that
+time. The Markdown is capped at 10 MiB (twice the HTML the server reads); longer Markdown is cut there and ends with a
+note saying so. Table cells' `colspan` values are limited before conversion, so that a table's Markdown stays
+proportional to its HTML: across a page, cells may span at most as many extra columns as the page has cells, or 1000 if
+that is more. Readability.js's result is read up to 20 MiB; a larger one counts as a failure, and that page is extracted
+with the pure-Python extractor.
 
 The page is passed to that process over a pipe, so the pure-Python extractor writes no files and works on a read-only
 filesystem. Readability.js reads and writes its input and output in a temporary directory; when none can be created,
