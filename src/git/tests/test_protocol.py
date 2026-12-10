@@ -1255,6 +1255,77 @@ async def test_git_show_revision_path_to_a_directory_lists_it(repo: git.Repo):
     assert result == text_result("logic/\ntest.txt")
 
 
+def _add_logic_dir(repo: git.Repo) -> Path:
+    root = root_of(repo)
+    (root / "logic" / "deep").mkdir(parents=True)
+    (root / "logic" / "infos.py").write_text("print('infos')\n", newline="\n")
+    (root / "logic" / "deep" / "x.txt").write_text("x\n", newline="\n")
+    repo.index.add(["logic/infos.py", "logic/deep/x.txt"])
+    repo.index.commit("add logic")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("revision", "expected"),
+    [
+        # The trailing-slash form git_show's own listing prints (#5863).
+        ("HEAD:logic/", "deep/\ninfos.py"),
+        ("HEAD:logic/deep/", "x.txt"),
+        # A path relative to the working tree's root, as git reads `./`.
+        ("HEAD:./", "logic/\ntest.txt"),
+        ("HEAD:./logic/", "deep/\ninfos.py"),
+        ("HEAD:./logic/infos.py", "print('infos')\n"),
+        ("HEAD~0:./logic/deep/x.txt", "x\n"),
+    ],
+)
+async def test_git_show_accepts_the_paths_git_accepts(
+    repo: git.Repo, revision: str, expected: str
+):
+    root = _add_logic_dir(repo)
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": revision}
+    )
+    assert result == text_result(expected)
+
+
+async def test_git_show_listing_round_trips(repo: git.Repo):
+    """Every directory git_show lists can be passed back to it as printed."""
+    root = _add_logic_dir(repo)
+    listing = await call(
+        None, "git_show", {"repo_path": str(root), "revision": "HEAD:"}
+    )
+    directories = [
+        name for name in listing["content"][0]["text"].split("\n") if name.endswith("/")
+    ]
+    assert directories == ["logic/"]
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": f"HEAD:{directories[0]}"}
+    )
+    assert result == text_result("deep/\ninfos.py")
+
+
+@pytest.mark.parametrize(
+    ("revision", "message"),
+    [
+        # git refuses these too: `.` without a slash, and a leading `/`.
+        ("HEAD:.", "\"Blob or Tree named '.' not found\""),
+        ("HEAD:/test.txt", "\"Blob or Tree named '' not found\""),
+        ("HEAD:nope/", "\"Blob or Tree named 'nope' not found\""),
+        ("HEAD:./nope.txt", "\"Blob or Tree named '.' not found\""),
+    ],
+)
+async def test_git_show_refuses_the_paths_git_refuses(
+    repo: git.Repo, revision: str, message: str
+):
+    root = _add_logic_dir(repo)
+    with pytest.raises(git.GitCommandError):
+        repo.git.rev_parse("--verify", "--quiet", revision)
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": revision}
+    )
+    assert result == tool_error("git_show", message)
+
+
 async def test_git_show_revision_path_not_found_is_error(repo: git.Repo):
     result = await call(
         None,
