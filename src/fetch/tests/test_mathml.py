@@ -219,6 +219,8 @@ def linear(mathml: str) -> str:
             ),
             "x if y>0",
         ),
+        # A token's text is kept whole, markup inside it included.
+        ("<math><mtext>for <b>all</b> x</mtext></math>", "for all x"),
         # Other tokens lose padding.
         ("<math><mrow><mi> x </mi><mo> = </mo><mn> 1 </mn></mrow></math>", "x=1"),
         # Text between layout elements is not part of the formula.
@@ -260,6 +262,21 @@ def test_page_without_mathml_is_returned_unchanged() -> None:
         # Punctuation and spaces around an equation are left as they are.
         ("<p>So <math><mn>1</mn></math>, then</p>", "So 1, then"),
         ("<p><math><mn>1</mn></math><!-- c --></p>", "1"),
+        # Empty markup or a comment between them does not hide a neighbour.
+        (
+            (
+                "<p>2<span></span><!-- c --><math><mfrac><mn>1</mn><mn>3</mn></mfrac>"
+                "</math></p>"
+            ),
+            "2 1/3",
+        ),
+        (
+            (
+                "<p><math><mfrac><mn>1</mn><mn>2</mn></mfrac></math><span></span>"
+                "<math><mfrac><mn>1</mn><mn>4</mn></mfrac></math></p>"
+            ),
+            "1/2 1/4",
+        ),
     ],
 )
 def test_equations_keep_apart_from_their_neighbours(html: str, expected: str) -> None:

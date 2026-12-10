@@ -21,16 +21,20 @@
 # (`2 1/3`, not `21/3`), however deeply a fraction is wrapped. Annotations
 # (`<annotation>`, `<annotation-xml>`, such as a LaTeX source in
 # `<semantics>`) are dropped: the presentation markup is what the page shows.
-# An `<mtext>` keeps a space at its edges (`x if y`), and an equation gets a
-# space between it and a neighbour it would otherwise run into (two display
-# equations `1/2` and `1/4`, or a number before one).
+# A token element's text is read whole, markup inside it included, and an
+# `<mtext>` keeps a space at its edges (`x if y`). An equation gets a space
+# between it and the nearest visible neighbour it would otherwise run into
+# (two display equations `1/2` and `1/4`, or a number before one), however
+# much empty markup lies between them.
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import NamedTuple
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, Tag
+from bs4.element import PageElement
 
 # A token that needs no parentheses as an operand: a number or a name
 # (letters, digits and dots, in any script), or any single character.
@@ -38,6 +42,8 @@ from bs4 import BeautifulSoup, Tag
 # parenthesised.
 _ATOM = re.compile(r"[\w.]+|.")
 _ANNOTATIONS = frozenset({"annotation", "annotation-xml"})
+# The token elements: their text is read whole, whatever markup it holds.
+_TOKENS = frozenset({"mi", "mn", "mo", "mtext", "ms"})
 # The characters at a boundary between two pieces that would run together.
 _JOINS = re.compile(r"[\w.()]")
 
@@ -78,6 +84,13 @@ def _render(node: Tag) -> _Rendered:
     name = node.name
     if name in _ANNOTATIONS:
         return _Rendered("", False)
+    if name in _TOKENS:
+        # A token's text, even when it holds HTML formatting (`for <b>all</b>
+        # x`). Whitespace runs collapse to one space; `<mtext>` keeps a space
+        # at its edges (`x if y`, often written with no-break spaces), the
+        # others none.
+        text = re.sub(r"\s+", " ", node.get_text())
+        return _Rendered(text if name == "mtext" else text.strip(), True)
     # Text between child elements is ignored, as MathML layout ignores it.
     parts = [_render(child) for child in node.children if isinstance(child, Tag)]
     o = [_operand(p) for p in parts]
@@ -98,11 +111,8 @@ def _render(node: Tag) -> _Rendered:
         return parts[0]
     if parts:
         return _join(parts)
-    # A token element (`<mi>`, `<mn>`, `<mo>`, `<mtext>`) or any other leaf.
-    # Whitespace runs collapse to one space; `<mtext>` keeps a space at its
-    # edges (`x if y`, often written with no-break spaces), the others none.
-    text = re.sub(r"\s+", " ", node.get_text())
-    return _Rendered(text if name == "mtext" else text.strip(), True)
+    # Any other element with no child elements: its text, as a token.
+    return _Rendered(" ".join(node.get_text().split()), True)
 
 
 def linearize_math(soup: BeautifulSoup) -> None:
@@ -113,24 +123,24 @@ def linearize_math(soup: BeautifulSoup) -> None:
             text = _render(math).text
             # Two equations side by side (`1/2` then `1/4`), or a number and
             # an equation, would run together: keep a space between them.
-            before, after = math.previous_sibling, math.next_sibling
-            if text and _merges(_edge(before, -1), text[0]):
+            if text and _merges(_edge(math.previous_siblings, -1), text[0]):
                 text = " " + text
-            if text and _merges(text[-1], _edge(after, 0)):
+            if text and _merges(text[-1], _edge(math.next_siblings, 0)):
                 text += " "
             math.replace_with(text)
 
 
-def _edge(node: object, index: int) -> str:
-    """The first (``index`` 0) or last (-1) character of a sibling's text,
-    or "" when there is none."""
-    if isinstance(node, Tag):
-        text = node.get_text()
-    elif isinstance(node, str):
-        text = node
-    else:
-        return ""
-    return text[index] if text else ""
+def _edge(siblings: Iterable[PageElement], index: int) -> str:
+    """The first (``index`` 0) or last (-1) character of the nearest sibling
+    with visible text, looking past empty elements and comments; "" when
+    there is none."""
+    for node in siblings:
+        if isinstance(node, Comment):
+            continue
+        text = node.get_text() if isinstance(node, Tag) else str(node)
+        if text:
+            return text[index]
+    return ""
 
 
 def _merges(left: str, right: str) -> bool:
