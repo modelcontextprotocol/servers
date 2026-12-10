@@ -447,11 +447,22 @@ for (const [registry, dir] of [
       });
       assert.equal(result.publish, 0, result.stderr);
       assert.deepEqual(result.sleeps, [15, 30]);
-      assert.equal(
-        result.calls.filter((c) => c === `publish entries/${dir}/server.json`)
-          .length,
-        3,
-      );
+      // Each retry logs in again first: the registry's token lasts five
+      // minutes and the publisher does not refresh it.
+      const publish = `publish entries/${dir}/server.json`;
+      const others = ["a", "b", "c"]
+        .filter((d) => d !== dir)
+        .map((d) => `publish entries/${d}/server.json`);
+      assert.deepEqual(result.calls, [
+        "login github-oidc",
+        ...(dir === "b" ? [others[0]] : []),
+        publish,
+        "login github-oidc",
+        publish,
+        "login github-oidc",
+        publish,
+        ...(dir === "b" ? [others[1]] : others),
+      ]);
       assert.match(result.stdout, new RegExp(`Registered src/${dir}\\.`));
     },
   );
@@ -566,6 +577,19 @@ test("shape: the publisher is pinned by release and checksum, verified before it
     "the archive must be checked before it is unpacked",
   );
   assert.match(script, /\$MCP_PUBLISHER_SHA256 {2}\$ARCHIVE/);
+});
+
+test("shape: each npm or PyPI lookup is bounded in time (#5828)", () => {
+  const probes = step(PUBLISH_STEP).run.match(/curl [^\n]*"\$url"\)" = 200/g);
+  assert.ok(probes?.length, "the publish step no longer probes npm or PyPI");
+  for (const probe of probes) {
+    assert.match(probe, /--connect-timeout \d+/);
+    assert.match(probe, /--max-time \d+/);
+  }
+  assert.match(
+    step(PUBLISH_STEP).run,
+    /\$\(\(SECONDS \+ \$1\)\) -le "\$budget"/,
+  );
 });
 
 test("shape: the download comes first, and the only login is github-oidc", () => {

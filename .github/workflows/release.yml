@@ -601,8 +601,11 @@ jobs:
           budget="${REGISTRY_WAIT_SECONDS:-480}"
           waited=0
           # Sleep for $1 seconds if the budget still allows it; fail if not.
+          # The budget bounds both the seconds slept and the step's elapsed
+          # time (bash's SECONDS), so slow lookups and publishes count too.
           pause() {
             [ $((waited + $1)) -le "$budget" ] || return 1
+            [ $((SECONDS + $1)) -le "$budget" ] || return 1
             sleep "$1"
             waited=$((waited + $1))
           }
@@ -610,7 +613,7 @@ jobs:
           served() {
             while IFS="$(printf '\t')" read -r pdir url; do
               [ "$pdir" = "$1" ] || continue
-              [ "$(curl -sS -o /dev/null -w '%{http_code}' "$url")" = 200 ] || return 1
+              [ "$(curl -sS --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' "$url")" = 200 ] || return 1
             done < packages.tsv
           }
           # Whether a refusal ($2) says version $1 is not on npm or PyPI yet.
@@ -655,11 +658,19 @@ jobs:
             delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
           done
 
-          ./mcp-publisher login github-oidc
+          # The registry's token lasts five minutes and the publisher does not
+          # refresh it, so log in again after any retry delay and before any
+          # publish that would use a token four minutes old.
+          login() {
+            ./mcp-publisher login github-oidc
+            logged_in=$SECONDS
+          }
+          login
           for dir in $pending; do
             version="$(awk -F '\t' -v d="$dir" '$1 == d { print $3 }' plan.tsv)"
             delay=15
             while :; do
+              [ $((SECONDS - logged_in)) -lt 240 ] || login
               if out="$(./mcp-publisher publish "entries/$dir/server.json" 2>&1)"; then
                 printf '%s\n' "$out"
                 echo "Registered src/$dir."
@@ -667,7 +678,8 @@ jobs:
               fi
               printf '%s\n' "$out"
               if lagging "$version" "$out" && pause "$delay"; then
-                echo "The registry cannot see src/$dir's package at $version yet; retried after ${delay}s."
+                echo "The registry cannot see src/$dir's package at $version yet; retrying after ${delay}s."
+                login
                 delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
                 continue
               fi
