@@ -106,7 +106,7 @@ def linear(mathml: str) -> str:
         ("<math><msub><mi>a</mi><mn>1.5</mn></msub></math>", "a_1.5"),
         (
             "<math><mfrac><mrow><mi>x</mi><mi>y</mi></mrow><mi>π</mi></mfrac></math>",
-            "xy/π",
+            "(xy)/π",
         ),
         (
             "<math><msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup></math>",
@@ -150,6 +150,38 @@ def linear(mathml: str) -> str:
             "<math><mrow><msup><mi>x</mi><mn>2</mn></msup><mi>y</mi></mrow></math>",
             "x^2 y",
         ),
+        # Wrapped in a row or <semantics>, a fraction still stays apart.
+        (
+            (
+                "<math><mrow><mn>2</mn><mrow><mfrac><mn>1</mn><mn>3</mn></mfrac>"
+                "</mrow></mrow></math>"
+            ),
+            "2 1/3",
+        ),
+        (
+            (
+                "<math><mrow><mrow><mfrac><mn>1</mn><mn>2</mn></mfrac></mrow>"
+                "<semantics><mfrac><mn>1</mn><mn>4</mn></mfrac></semantics></mrow></math>"
+            ),
+            "1/2 1/4",
+        ),
+        # A square root's radicand is a row too.
+        (
+            "<math><msqrt><mn>2</mn><mfrac><mn>1</mn><mn>3</mn></mfrac></msqrt></math>",
+            "sqrt(2 1/3)",
+        ),
+        # A compound base is grouped, though its text is all letters and digits.
+        (
+            "<math><msup><mrow><mn>2</mn><mi>x</mi></mrow><mn>2</mn></msup></math>",
+            "(2x)^2",
+        ),
+        ("<math><msup><mrow><mi>x</mi></mrow><mn>2</mn></msup></math>", "x^2"),
+        (
+            "<math><msup><mfrac><mn>1</mn><mn>2</mn></mfrac><mn>2</mn></msup></math>",
+            "(1/2)^2",
+        ),
+        # Tokens side by side are a product, as written.
+        ("<math><mrow><mn>2</mn><mi>x</mi></mrow></math>", "2x"),
         # but operators sit next to it as before.
         (
             (
