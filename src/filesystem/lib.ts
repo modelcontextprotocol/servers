@@ -957,15 +957,21 @@ export async function readFileContent(
 export async function writeFileContent(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     // Security: exclusive creation fails if a file or symlink exists, so a
     // pre-existing symlink is never written through; the directory is pinned
     // (see pinned-directory.ts), so a swapped one is never written through.
-    await createFileInDirectory(filePath, content);
+    await createFileInDirectory(
+      filePath,
+      content,
+      false,
+      readOnlyDirectories.identities,
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      await overwriteInPlace(filePath, content);
+      await overwriteInPlace(filePath, content, readOnlyDirectories);
     } else {
       throw error;
     }
@@ -1001,13 +1007,20 @@ export async function writeFileContent(
 async function overwriteInPlace(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories,
   unchangedFrom?: Buffer,
 ): Promise<void> {
   const expected = await fs.lstat(filePath, { bigint: true });
   if (!expected.isFile()) {
     throw new Error(`Refusing to write: not a regular file: ${filePath}`);
   }
-  await overwriteFileInDirectory(filePath, content, expected, unchangedFrom);
+  await overwriteFileInDirectory(
+    filePath,
+    content,
+    expected,
+    readOnlyDirectories.identities,
+    unchangedFrom,
+  );
 }
 
 /**
@@ -1024,11 +1037,17 @@ async function overwriteInPlace(
 export async function appendFileContent(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     // O_APPEND here too: another append can reach the file between its
     // creation and this write, and must not be overwritten.
-    await createFileInDirectory(filePath, content, true);
+    await createFileInDirectory(
+      filePath,
+      content,
+      true,
+      readOnlyDirectories.identities,
+    );
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
@@ -1039,17 +1058,26 @@ export async function appendFileContent(
   if (!expected.isFile()) {
     throw new Error(`Refusing to append: not a regular file: ${filePath}`);
   }
-  await appendFileInDirectory(filePath, content, expected);
+  await appendFileInDirectory(
+    filePath,
+    content,
+    expected,
+    readOnlyDirectories.identities,
+  );
 }
 
 /** Create a directory and any missing parents (see pinned-directory.ts). */
-export async function createDirectory(directoryPath: string): Promise<void> {
-  createDirectoryInPlace(directoryPath);
+export async function createDirectory(
+  directoryPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<void> {
+  createDirectoryInPlace(directoryPath, readOnlyDirectories.identities);
 }
 
 export async function moveFile(
   sourcePath: string,
   destinationPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   // The move_file tool contract (and README) state the operation fails if the
   // destination already exists. fs.rename would silently overwrite it, which is
@@ -1062,13 +1090,22 @@ export async function moveFile(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       // The destination's directory is pinned (see pinned-directory.ts).
       try {
-        renameIntoDirectory(sourcePath, destinationPath);
+        renameIntoDirectory(
+          sourcePath,
+          destinationPath,
+          readOnlyDirectories.identities,
+          readOnlyDirectories.ancestors,
+        );
       } catch (renameError) {
         // rename cannot cross a device boundary: copy, then remove (#5188).
         if ((renameError as NodeJS.ErrnoException).code !== "EXDEV") {
           throw renameError;
         }
-        await moveFileAcrossDevices(sourcePath, destinationPath);
+        await moveFileAcrossDevices(
+          sourcePath,
+          destinationPath,
+          readOnlyDirectories.identities,
+        );
       }
       return;
     }
@@ -1087,12 +1124,17 @@ export async function moveFile(
 export async function copyFile(
   sourcePath: string,
   destinationPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     await fs.lstat(destinationPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      await copyFileInDirectory(sourcePath, destinationPath);
+      await copyFileInDirectory(
+        sourcePath,
+        destinationPath,
+        readOnlyDirectories.identities,
+      );
       return;
     }
     throw error;
@@ -1417,9 +1459,11 @@ export async function applyFileEdits(
   filePath: string,
   edits: FileEdit[],
   dryRun: boolean = false,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   const previous = editsInProgress.get(filePath) ?? Promise.resolve();
-  const run = () => applyFileEditsInTurn(filePath, edits, dryRun);
+  const run = () =>
+    applyFileEditsInTurn(filePath, edits, dryRun, readOnlyDirectories);
   // Whether the previous call succeeded or failed, this one runs next.
   const result = previous.then(run, run);
   const settled = result.catch(() => undefined);
@@ -1437,6 +1481,7 @@ async function applyFileEditsInTurn(
   filePath: string,
   edits: FileEdit[],
   dryRun: boolean,
+  readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string> {
   // Read file content and normalize line endings, remembering each line
   // break so the edited file is written back with the endings it was read
@@ -1564,7 +1609,12 @@ async function applyFileEditsInTurn(
   const formattedDiff = `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n\n`;
 
   if (!dryRun) {
-    await overwriteInPlace(filePath, modifiedContent, rawBytes);
+    await overwriteInPlace(
+      filePath,
+      modifiedContent,
+      readOnlyDirectories,
+      rawBytes,
+    );
   }
 
   return formattedDiff;
