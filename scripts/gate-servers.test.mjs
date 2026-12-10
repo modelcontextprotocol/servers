@@ -1,6 +1,6 @@
 // Tests for the gate's per-server stages (#5759): which commands a scope
 // runs, that each suite runs once (under coverage) in the full gate, that the
-// draft gate runs no coverage or smoke, and that the scope and its reason are
+// draft gate runs no coverage, smoke or conformance suite, and that the scope and its reason are
 // printed before anything runs. Commands are faked; nothing is spawned.
 // Run via `npm run test:scripts`.
 
@@ -40,11 +40,26 @@ describe("gatePlan", () => {
       "npm run validate:py -- --no-pytest fetch git time",
       "npm run coverage:py -- fetch git time",
       "npm run smoke -- everything filesystem memory sequentialthinking fetch git time",
+      "npm run conformance -- everything",
     ]);
     // `validate` (TS) ends in `npm run test`, and plain `validate:py` runs
     // pytest: neither may sit beside a coverage run of the same suite.
     assert.ok(!plan.some((c) => /npm run validate(?: |$)/.test(c)));
     assert.ok(!plan.some((c) => /validate:py -- (?!--no-pytest)/.test(c)));
+  });
+
+  it("runs the conformance suite after the smoke, for a server it covers (#5657)", () => {
+    assert.deepEqual(commands(gatePlan(only("everything", "memory"))), [
+      "npm run check -w src/everything -w src/memory",
+      "npm run coverage -w src/everything -w src/memory",
+      "npm run smoke -- everything memory",
+      "npm run conformance -- everything",
+    ]);
+    assert.ok(
+      !commands(gatePlan(only("everything"), { draft: true })).some((c) =>
+        c.includes("conformance"),
+      ),
+    );
   });
 
   it("runs only each touched server's validate in the draft gate", () => {
