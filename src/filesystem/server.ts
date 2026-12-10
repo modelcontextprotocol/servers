@@ -592,7 +592,7 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      await writeFileContent(validPath, args.content);
+      await writeFileContent(validPath, args.content, readOnlyDirectories);
       const text = `Successfully wrote to ${args.path}`;
       return {
         content: [{ type: "text" as const, text }],
@@ -626,7 +626,7 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      await appendFileContent(validPath, args.content);
+      await appendFileContent(validPath, args.content, readOnlyDirectories);
       const text = `Successfully appended to ${args.path}`;
       return {
         content: [{ type: "text" as const, text }],
@@ -666,7 +666,12 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      const result = await applyFileEdits(validPath, args.edits, args.dryRun);
+      const result = await applyFileEdits(
+        validPath,
+        args.edits,
+        args.dryRun,
+        readOnlyDirectories,
+      );
       return {
         content: [{ type: "text" as const, text: result }],
         structuredContent: { content: result },
@@ -699,7 +704,7 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      await createDirectory(validPath);
+      await createDirectory(validPath, readOnlyDirectories);
       const text = `Successfully created directory ${args.path}`;
       return {
         content: [{ type: "text" as const, text }],
@@ -988,7 +993,7 @@ export function createServer(
         "move",
         readOnlyDirectories,
       );
-      await moveFile(validSourcePath, validDestPath);
+      await moveFile(validSourcePath, validDestPath, readOnlyDirectories);
       const text = `Successfully moved ${args.source} to ${args.destination}`;
       const contentBlock = { type: "text" as const, text };
       return {
@@ -1028,7 +1033,7 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      await copyFile(validSourcePath, validDestPath);
+      await copyFile(validSourcePath, validDestPath, readOnlyDirectories);
       const text = `Successfully copied ${args.source} to ${args.destination}`;
       return {
         content: [{ type: "text" as const, text }],

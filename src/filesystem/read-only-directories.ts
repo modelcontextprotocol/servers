@@ -394,7 +394,8 @@ export function findReadOnlyDirectory(
   );
 }
 
-function refusal(
+/** The error a write into, or a move of, a read-only directory is refused with. */
+export function readOnlyRefusal(
   resolvedPath: string,
   relation: "is in" | "contains",
   directory: string,
@@ -424,7 +425,7 @@ export async function assertWritable(
   const { spellings, identities, ancestors } = readOnlyDirectories;
   const directory = findReadOnlyDirectory(resolvedPath, spellings, platform);
   if (directory !== undefined) {
-    throw refusal(resolvedPath, "is in", directory);
+    throw readOnlyRefusal(resolvedPath, "is in", directory);
   }
   if (access === "move") {
     const target = comparable(resolvedPath, platform);
@@ -432,7 +433,7 @@ export async function assertWritable(
       isPathWithinAllowedDirectories(comparable(dir, platform), [target]),
     );
     if (contained !== undefined) {
-      throw refusal(resolvedPath, "contains", contained);
+      throw readOnlyRefusal(resolvedPath, "contains", contained);
     }
   }
   if (identities.size === 0) return;
@@ -443,11 +444,11 @@ export async function assertWritable(
     if (identity === undefined) continue;
     const inside = identities.get(identity);
     if (inside !== undefined) {
-      throw refusal(resolvedPath, "is in", inside);
+      throw readOnlyRefusal(resolvedPath, "is in", inside);
     }
     const above = ancestors.get(identity);
     if (access === "move" && index === 0 && above !== undefined) {
-      throw refusal(resolvedPath, "contains", above);
+      throw readOnlyRefusal(resolvedPath, "contains", above);
     }
   }
 }
