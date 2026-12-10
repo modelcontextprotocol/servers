@@ -50,7 +50,7 @@ from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
 from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
-from . import simplify
+from . import readability_js, simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
 from .concurrency import max_concurrent_extractions_from_env
 from .pinning import pin_direct_connections
@@ -260,6 +260,13 @@ def extract_content_from_html(
     """
     if deadline is None:
         deadline = time.monotonic() + simplify.DEADLINE_SECONDS
+    if use_readability_js:
+        # Finding Node.js, and the one-time npm install on first use (or the
+        # wait for another call's), has its own timeouts and is not part of
+        # the page's deadline: the time it takes is added back.
+        started = time.monotonic()
+        readability_js.node_path()
+        deadline += time.monotonic() - started
 
     def left() -> float:
         return deadline - time.monotonic()

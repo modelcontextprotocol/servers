@@ -114,6 +114,40 @@ def test_every_stage_draws_from_one_deadline(monkeypatch: pytest.MonkeyPatch) ->
     assert calls == [("js", 20), ("worker", 20), ("js", 9.5), ("worker", 9.5)]
 
 
+def test_finding_node_is_not_part_of_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A first-use npm install that takes longer than the whole deadline (or a
+    # wait for another call's) still leaves every stage its full budget.
+    clock = FakeClock()
+    monkeypatch.setattr(server_module, "time", clock)
+
+    def slow_probe() -> None:
+        clock.now += 100
+
+    calls: list[tuple[str, float]] = []
+
+    def extract_article(html: str, timeout: float | None = None) -> None:
+        assert timeout is not None
+        calls.append(("js", timeout))
+
+    def run_worker(
+        html: str,
+        article: str | None,
+        recovered: str | None = None,
+        timeout: float | None = None,
+    ) -> simplify.Simplified:
+        assert timeout is not None
+        calls.append(("worker", timeout))
+        return simplify.Simplified("md")
+
+    monkeypatch.setattr(readability_js, "node_path", slow_probe)
+    monkeypatch.setattr(server_module, "extract_article", extract_article)
+    monkeypatch.setattr(simplify, "run_worker", run_worker)
+    assert server_module.extract_content_from_html("p", True, clock.now + 40) == "md"
+    assert calls == [("js", 20), ("worker", 40)]
+
+
 def test_the_deadline_defaults_to_deadline_seconds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -296,6 +330,8 @@ def test_a_watched_child_over_its_limit_is_killed(
         pids.append(pid)
         return 10**12
 
+    # The watching loop alone: no kernel limit on Windows as well.
+    monkeypatch.setattr(memory, "limit_child", lambda pid, limit: lambda: None)
     monkeypatch.setattr(memory, "watcher", lambda: reader)
     started = time.monotonic()
     assert readability_js._run(python("0", "3600"), timeout=60, memory_limit=10) is None
@@ -309,6 +345,8 @@ def test_a_watched_child_under_its_limit_finishes(
 ) -> None:
     # An unreadable figure (None: the child is exiting) is not a breach.
     readings = iter([None, 5])
+    # The watching loop alone: no kernel limit on Windows as well.
+    monkeypatch.setattr(memory, "limit_child", lambda pid, limit: lambda: None)
     monkeypatch.setattr(memory, "watcher", lambda: lambda pid: next(readings, 5))
     done = readability_js._run(python("0", "0"), timeout=60, memory_limit=10)
     assert done is not None and done.returncode == 0
@@ -318,6 +356,8 @@ def test_a_watched_child_under_its_limit_finishes(
 def test_a_watched_child_still_times_out(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
+    # The watching loop alone: no kernel limit on Windows as well.
+    monkeypatch.setattr(memory, "limit_child", lambda pid, limit: lambda: None)
     monkeypatch.setattr(memory, "watcher", lambda: lambda pid: 0)
     assert (
         readability_js._run(python("0", "3600"), timeout=0.5, memory_limit=10) is None
@@ -331,6 +371,8 @@ def test_a_child_without_a_memory_limit_is_not_watched(
     def never(pid: int) -> int:
         raise AssertionError("watched")
 
+    # The watching loop alone: no kernel limit on Windows as well.
+    monkeypatch.setattr(memory, "limit_child", lambda pid, limit: lambda: None)
     monkeypatch.setattr(memory, "watcher", lambda: never)
     done = readability_js._run(python("0", "0"), timeout=60)
     assert done is not None and done.returncode == 0
