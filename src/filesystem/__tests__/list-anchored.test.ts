@@ -131,7 +131,7 @@ describe("a listed directory swapped for a link after validation", () => {
     expect(JSON.stringify(result)).not.toContain(OUTSIDE_NAME);
   });
 
-  it("search_files does not search a subdirectory through it, and says so", async () => {
+  it("search_files does not search a subdirectory through it, and skips it as validation would", async () => {
     swapAfterListingParent();
     const result = await call(client, "search_files", {
       path: dir,
@@ -139,9 +139,11 @@ describe("a listed directory swapped for a link after validation", () => {
     });
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result)).not.toContain(OUTSIDE_NAME);
-    // The swapped directory is reported as unreadable, not as empty.
-    expect(textOf(result)).toContain(`${flip}`);
-    expect(textOf(result)).toMatch(/could not be read/i);
+    // Validated in full once its listing fails, the link to a directory
+    // outside is refused, so the subdirectory is skipped silently rather than
+    // reported as unreadable, which would describe its target (#5908).
+    expect(textOf(result)).not.toContain(flip);
+    expect(textOf(result)).not.toMatch(/could not be read/i);
   });
 });
 
