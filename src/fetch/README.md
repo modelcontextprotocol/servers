@@ -429,7 +429,9 @@ This addresses character encoding issues that can cause the server to timeout on
 
 Readability.js works on Windows as it does elsewhere: the server finds Node.js and npm (`npm.cmd`) on the `PATH`, and
 installs Readability.js's dependencies on first use as described in
-[Customization - HTML extraction](#customization---html-extraction).
+[Customization - HTML extraction](#customization---html-extraction). Only the absolute directories on the `PATH` are
+searched, on every platform: a `node` or `npm` in the directory the server was started from is never run, as Windows
+would otherwise do, and the `taskkill` that stops a timed-out child is run from `%SystemRoot%\System32`.
 
 ## Debugging
 
