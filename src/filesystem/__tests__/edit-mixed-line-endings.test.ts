@@ -2,14 +2,14 @@
 // normalized to LF, and the result used to be written back with the file's
 // predominant ending on every line, so lines no edit touched silently changed
 // their endings while the returned diff (computed on normalized text) showed
-// nothing. Untouched lines now keep their own endings; new and changed lines
-// take the predominant one. The protocol tests write mixed files and assert
-// the exact bytes on disk; the unit tests cover restoreLineEndings' edges.
+// nothing. Each line break is now tracked through the edits: a break inside
+// the text an edit replaced goes with it, a break the edit adds takes the
+// predominant ending, and every other break keeps its own. These tests write
+// mixed files and assert the exact bytes on disk.
 
 import fs from "fs/promises";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { restoreLineEndings } from "../lib.js";
 import {
   call,
   connect,
@@ -99,26 +99,52 @@ describe("edit_file on a file with mixed line endings", () => {
     await edit("b", "B\nB2");
     expect(await bytes()).toBe("a\nB\nB2\nc\n");
   });
-});
 
-describe("restoreLineEndings", () => {
-  it("gives a last line without an ending the predominant one when lines follow it", () => {
-    expect(restoreLineEndings("a\r\nb\nc\r\nd", "a\nb\nc\nd\ne")).toBe(
-      "a\r\nb\nc\r\nd\r\ne",
-    );
+  it("keeps the surviving line's ending when one of two equal lines is deleted", async () => {
+    // The two deletions leave the same text, but different lines survive.
+    await fs.writeFile(file, "a\nx\r\nx\nz\n");
+    await edit("a\nx\n", "a\n");
+    expect(await bytes()).toBe("a\nx\nz\n");
+    await fs.writeFile(file, "a\nx\r\nx\nz\n");
+    await edit("x\nz", "z");
+    expect(await bytes()).toBe("a\nx\r\nz\n");
   });
 
-  it("keeps a missing final ending missing", () => {
-    expect(restoreLineEndings("a\nb\r\nc", "a\nb\nC")).toBe("a\nb\r\nC");
+  it("keeps a changed line's own ending when the edit leaves its break alone", async () => {
+    await fs.writeFile(file, "a\nb\r\nc\n");
+    await edit("b", "B");
+    expect(await bytes()).toBe("a\nB\r\nc\n");
   });
 
-  it("treats a lone CR inside a line as part of the line", () => {
-    expect(restoreLineEndings("a\rx\nb\r\nc\n", "a\rx\nB\nc\n")).toBe(
-      "a\rx\nB\nc\n",
-    );
+  it("gives a break added after a last line without one the predominant ending", async () => {
+    await fs.writeFile(file, "a\r\nb\nc\r\nd");
+    await edit("d", "d\ne");
+    expect(await bytes()).toBe("a\r\nb\nc\r\nd\r\ne");
   });
 
-  it("drops the endings of removed lines", () => {
-    expect(restoreLineEndings("a\r\nb\nc\r\n", "a\nc\n")).toBe("a\r\nc\r\n");
+  it("keeps a missing final ending missing", async () => {
+    await fs.writeFile(file, "a\nb\r\nc");
+    await edit("c", "C");
+    expect(await bytes()).toBe("a\nb\r\nC");
+  });
+
+  it("treats a lone CR inside a line as part of the line", async () => {
+    await fs.writeFile(file, "a\rx\nb\r\nc\n");
+    await edit("c", "C");
+    expect(await bytes()).toBe("a\rx\nb\r\nC\n");
+  });
+
+  it("drops the breaks of removed lines and keeps the rest", async () => {
+    await fs.writeFile(file, "a\r\nb\nc\r\n");
+    await edit("b\n", "");
+    expect(await bytes()).toBe("a\r\nc\r\n");
+  });
+
+  it("tracks breaks through a whitespace-tolerant match that joins the next line", async () => {
+    await fs.writeFile(file, "head\r\n  one\n  two\ntail\r\nend\n");
+    // oldText ends a line and newText does not, so newText's last line runs
+    // into the line after the match, as an exact replacement would leave it.
+    await edit("one\ntwo\n", "ONE");
+    expect(await bytes()).toBe("head\r\n  ONEtail\r\nend\n");
   });
 });

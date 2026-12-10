@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
 import { StringDecoder } from "string_decoder";
-import { createTwoFilesPatch, diffArrays } from "diff";
+import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
 import {
   assertRepresentableRequestPath,
@@ -1058,8 +1058,8 @@ interface FileEdit {
 
 /**
  * The line ending a file predominantly uses: CRLF when more of its line breaks
- * are CRLF than bare LF, otherwise LF. An edit's new and changed lines take
- * it (see restoreLineEndings).
+ * are CRLF than bare LF, otherwise LF. The line breaks an edit adds take it
+ * (see LineBreaks).
  */
 export function detectLineEnding(text: string): "\r\n" | "\n" {
   const crlf = text.match(/\r\n/g)?.length ?? 0;
@@ -1068,57 +1068,43 @@ export function detectLineEnding(text: string): "\r\n" | "\n" {
 }
 
 /**
- * Turns edited LF text back into the text to write, given the raw text it was
- * edited from (#5829). A file with one kind of line ending gets that ending
- * on every line, as before. In a file with mixed endings, a line the edits
- * did not change keeps the ending it had in the raw text, and a new or
- * changed line takes the predominant ending, so lines no edit touched are
- * written back byte for byte. Unchanged lines are found by diffing the lines
- * before and after the edits.
+ * The line breaks of a file being edited, one per break of its LF-normalized
+ * text, in order (#5829): the break as it is on disk ("\r\n" or "\n"), or
+ * undefined for a break an edit put there. An edit replaces only the breaks
+ * inside the text it replaced, so every other break keeps its own ending, and
+ * a new break takes the file's predominant one when the file is written.
  */
-export function restoreLineEndings(
-  rawText: string,
-  editedText: string,
+type LineBreaks = Array<"\r\n" | "\n" | undefined>;
+
+function lineBreaksOf(rawText: string): LineBreaks {
+  return (rawText.match(/\r\n|\n/g) ?? []) as LineBreaks;
+}
+
+function countBreaks(text: string): number {
+  return text.split("\n").length - 1;
+}
+
+/**
+ * Replace `removed` breaks from `first` on with `added` new ones, which take
+ * the predominant ending when written.
+ */
+function replaceBreaks(
+  breaks: LineBreaks,
+  first: number,
+  removed: number,
+  added: number,
+): void {
+  breaks.splice(first, removed, ...new Array<undefined>(added));
+}
+
+/** `text` (LF-normalized) with each break written as `breaks` records it. */
+function withLineBreaks(
+  text: string,
+  breaks: LineBreaks,
+  eol: "\r\n" | "\n",
 ): string {
-  const eol = detectLineEnding(rawText);
-  const crlf = rawText.match(/\r\n/g)?.length ?? 0;
-  const lf = (rawText.match(/\n/g)?.length ?? 0) - crlf;
-  if (crlf === 0 || lf === 0) {
-    return eol === "\r\n" ? editedText.replace(/\n/g, "\r\n") : editedText;
-  }
-
-  // Each line of the raw text, and the ending that follows it ("" after the
-  // last line, which has none).
-  const rawParts = rawText.split(/(\r\n|\n)/);
-  const rawLines: string[] = [];
-  const rawEnds: string[] = [];
-  for (let i = 0; i < rawParts.length; i += 2) {
-    rawLines.push(rawParts[i]);
-    rawEnds.push(rawParts[i + 1] ?? "");
-  }
-
-  const editedLines = editedText.split("\n");
-  let out = "";
-  let rawIndex = 0;
-  let editedIndex = 0;
-  for (const change of diffArrays(rawLines, editedLines)) {
-    if (change.removed) {
-      rawIndex += change.count;
-      continue;
-    }
-    for (let k = 0; k < change.count; k++) {
-      out += editedLines[editedIndex];
-      if (editedIndex < editedLines.length - 1) {
-        // An unchanged line keeps its own ending; one that had none (the raw
-        // text's last line, now followed by more) takes the predominant one.
-        const kept = change.added ? "" : rawEnds[rawIndex + k];
-        out += kept || eol;
-      }
-      editedIndex++;
-    }
-    if (!change.added) rawIndex += change.count;
-  }
-  return out;
+  let index = 0;
+  return text.replace(/\n/g, () => breaks[index++] ?? eol);
 }
 
 function leadingWhitespace(line: string): string {
@@ -1362,10 +1348,13 @@ export async function applyFileEdits(
   edits: FileEdit[],
   dryRun: boolean = false,
 ): Promise<string> {
-  // Read file content and normalize line endings, keeping the raw text so the
-  // edited file is written back with the endings it was read with (#4991,
-  // #5829).
+  // Read file content and normalize line endings, remembering each line
+  // break so the edited file is written back with the endings it was read
+  // with (#4991): the breaks no edit replaced keep their own, even in a file
+  // with mixed endings (#5829), and new ones take the predominant ending.
   const rawContent = await readFileContent(filePath);
+  const eol = detectLineEnding(rawContent);
+  const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
 
   // Apply edits sequentially
@@ -1375,7 +1364,14 @@ export async function applyFileEdits(
     const normalizedNew = normalizeLineEndings(edit.newText);
 
     // If exact match exists, use it
-    if (modifiedContent.includes(normalizedOld)) {
+    const at = modifiedContent.indexOf(normalizedOld);
+    if (at !== -1) {
+      replaceBreaks(
+        breaks,
+        countBreaks(modifiedContent.slice(0, at)),
+        countBreaks(normalizedOld),
+        countBreaks(normalizedNew),
+      );
       modifiedContent = modifiedContent.replace(
         normalizedOld,
         () => normalizedNew,
@@ -1439,8 +1435,10 @@ export async function applyFileEdits(
           // that followed the match. An empty newText just removes the lines.
           newLines[newLines.length - 1] += contentLines[i + oldLines.length];
           contentLines.splice(i, oldLines.length + 1, ...newLines);
+          replaceBreaks(breaks, i, oldLines.length, newLines.length - 1);
         } else {
           contentLines.splice(i, oldLines.length, ...newLines);
+          replaceBreaks(breaks, i, oldLines.length - 1, newLines.length - 1);
         }
         modifiedContent = contentLines.join("\n");
         matchFound = true;
@@ -1464,8 +1462,8 @@ export async function applyFileEdits(
   const diff = createUnifiedDiff(content, modifiedContent, filePath);
 
   // Write the file back with the line endings it was read with (#4991,
-  // #5829): lines the edits left alone keep their own.
-  modifiedContent = restoreLineEndings(rawContent, modifiedContent);
+  // #5829).
+  modifiedContent = withLineBreaks(modifiedContent, breaks, eol);
 
   // Format diff with appropriate number of backticks
   let numBackticks = 3;
