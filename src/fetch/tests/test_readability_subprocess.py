@@ -622,14 +622,14 @@ def test_a_failed_second_run_keeps_the_first_result(
         + "</p></div></body></html>"
     )
     results = iter(["<p>short shell</p>", None])
-    monkeypatch.setattr(server_module, "extract_article", lambda _: next(results))
+    monkeypatch.setattr(server_module, "extract_article", lambda *_: next(results))
     assert server_module.extract_content_from_html(page).strip() == "short shell"
 
 
 def test_unavailable_readability_js_falls_back_to_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(server_module, "extract_article", lambda _: None)
+    monkeypatch.setattr(server_module, "extract_article", lambda *_: None)
     text = server_module.extract_content_from_html(ARTICLE)
     assert "This is a link in a paragraph" in text
     assert "https://example.com/x" not in text
