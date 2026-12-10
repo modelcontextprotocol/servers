@@ -314,6 +314,33 @@ async def test_git_diff_honors_context_lines(repo: git.Repo):
     )
 
 
+@pytest.mark.parametrize("target", ["dev", "main..dev"])
+async def test_git_diff_target_named_like_a_tracked_path(repo: git.Repo, target: str):
+    """A branch that shares its name with a tracked file is still read as the
+    revision (#5745): without "--" after it, git refused it as ambiguous."""
+    root = root_of(repo)
+    (root / "dev").write_text("dev v1\n", newline="\n")
+    repo.index.add(["dev"])
+    repo.index.commit("add dev")
+    repo.git.branch("dev")
+    repo.git.checkout("dev")
+    (root / "dev").write_text("dev v2\n", newline="\n")
+    repo.index.add(["dev"])
+    repo.index.commit("change dev")
+    repo.git.checkout("main")
+    (root / "dev").write_text("dev v3\n", newline="\n")
+
+    result = await call(None, "git_diff", {"repo_path": str(root), "target": target})
+    assert result == text_result(
+        f"Diff with {target}:\n" + repo.git.diff("--unified=3", target, "--")
+    )
+    text = result["content"][0]["text"]
+    # Against the dev branch the working tree's v3 replaces dev's v2; across
+    # main..dev the branch's v2 replaces main's v1.
+    assert ("-dev v2\n+dev v3" in text) is (target == "dev")
+    assert ("-dev v1\n+dev v2" in text) is (target == "main..dev")
+
+
 async def test_git_diff_unknown_target_is_error(repo: git.Repo):
     assert await call(
         None, "git_diff", {"repo_path": str(root_of(repo)), "target": "nope"}
