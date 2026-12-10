@@ -281,6 +281,44 @@ describe("a read-only directory renamed into a validated path", () => {
 });
 
 describe("a read-only directory renamed onto move_file's source", () => {
+  it("refuses the cross-device fallback's source removal, and discards its copy", async () => {
+    const source = path.join(work, "notes.txt");
+    const destination = path.join(allowed, "moved.txt");
+    // The rename crosses a device, so moveFile copies and then removes.
+    const realRename = fsSync.renameSync;
+    let crossed = false;
+    vi.spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+      if (from === "notes.txt") {
+        crossed = true;
+        throw Object.assign(new Error("EXDEV: cross-device link"), {
+          code: "EXDEV",
+        });
+      }
+      realRename(from, to);
+    });
+    // The read-only directory takes work's place once the rename has been
+    // tried, as the fallback enters the source's directory to copy it.
+    const realChdir = process.chdir.bind(process);
+    let swapped = false;
+    vi.spyOn(process, "chdir").mockImplementation((directory) => {
+      if (crossed && !swapped && directory === work) {
+        swapped = true;
+        fsSync.renameSync(work, `${work}.away`);
+        fsSync.renameSync(readOnlyDir, work);
+      }
+      realChdir(directory);
+    });
+    const result = await call(client, "move_file", { source, destination });
+    expect(swapped).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `Access denied - read-only directory: ${source} is in ${readOnlyDir}`,
+    );
+    // The protected file stays, and the fallback's copy is gone.
+    expect(await readOnlyContents()).toEqual(untouched);
+    expect(fsSync.existsSync(destination)).toBe(false);
+  });
+
   it("refuses to move the read-only directory itself", async () => {
     swapInReadOnlyWhenEntering(allowed);
     const result = await call(client, "move_file", {
