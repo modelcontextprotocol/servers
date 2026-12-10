@@ -789,6 +789,7 @@ describe("Lib Functions", () => {
           "/test/script.sh",
           "new content",
           REGULAR_FILE,
+          undefined,
         );
         // No temp file, no rename over the target (#3199), no chmod to repair
         // the permission bits of a replaced inode.
@@ -1135,6 +1136,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\nmodified line2\nline3\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1152,6 +1154,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\nprice=$$; match=$&; before=$`; after=$'\nline3\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1176,6 +1179,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "first line\nline2\nthird line\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1190,6 +1194,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "  line1\n    modified line2\n  line3\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1202,6 +1207,7 @@ describe("Lib Functions", () => {
           "/test/script.sh",
           "line1\nmodified line2\nline3\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
         expect(mockFs.writeFile).not.toHaveBeenCalled();
         expect(mockFs.rename).not.toHaveBeenCalled();
@@ -1243,6 +1249,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           'function test() {\n  console.log("world");\n  console.log("test");\n  return false;\n}',
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1262,6 +1269,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "    if (condition) {\n        doSomethingElse();\n        doAnotherThing();\n    }",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
 
@@ -1276,6 +1284,7 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\r\nmodified line2\r\nline3\r\n",
           REGULAR_FILE,
+          expect.any(Buffer),
         );
       });
     });
