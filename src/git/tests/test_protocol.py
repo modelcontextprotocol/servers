@@ -314,6 +314,61 @@ async def test_git_diff_honors_context_lines(repo: git.Repo):
     )
 
 
+@pytest.mark.parametrize("target", ["dev", "main..dev"])
+async def test_git_diff_target_named_like_a_tracked_path(repo: git.Repo, target: str):
+    """A branch that shares its name with a tracked file is still read as the
+    revision (#5745): without "--" after it, git refused it as ambiguous."""
+    root = root_of(repo)
+    (root / "dev").write_text("dev v1\n", newline="\n")
+    repo.index.add(["dev"])
+    repo.index.commit("add dev")
+    repo.git.branch("dev")
+    repo.git.checkout("dev")
+    (root / "dev").write_text("dev v2\n", newline="\n")
+    repo.index.add(["dev"])
+    repo.index.commit("change dev")
+    repo.git.checkout("main")
+    (root / "dev").write_text("dev v3\n", newline="\n")
+
+    result = await call(None, "git_diff", {"repo_path": str(root), "target": target})
+    assert result == text_result(
+        f"Diff with {target}:\n" + repo.git.diff("--unified=3", target, "--")
+    )
+    text = result["content"][0]["text"]
+    # Against the dev branch the working tree's v3 replaces dev's v2; across
+    # main..dev the branch's v2 replaces main's v1.
+    assert ("-dev v2\n+dev v3" in text) is (target == "dev")
+    assert ("-dev v1\n+dev v2" in text) is (target == "main..dev")
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "model"),
+    [
+        ("git_diff_unstaged", {}, "diff_unstagedArguments"),
+        ("git_diff_staged", {}, "diff_stagedArguments"),
+        ("git_diff", {"target": "HEAD"}, "diffArguments"),
+    ],
+)
+async def test_diff_tools_reject_negative_context_lines(
+    repo: git.Repo, tool: str, args: dict[str, str], model: str
+):
+    # #5861: git accepts a negative --unified and prints hunk headers whose
+    # line numbers point past the change. The schema's minimum makes
+    # MCPServer reject it before the tool runs.
+    root = root_of(repo)
+    (root / "test.txt").write_text(
+        "line 1\nline 2\nCHANGED\nline 4\nline 5\n", newline="\n"
+    )
+    result = await call(
+        None, tool, {"repo_path": str(root), "context_lines": -1, **args}
+    )
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith(
+        f"Error executing tool {tool}: 1 validation error for {model}\n"
+        "context_lines\n  Input should be greater than or equal to 0"
+    )
+
+
 async def test_git_diff_unknown_target_is_error(repo: git.Repo):
     assert await call(
         None, "git_diff", {"repo_path": str(root_of(repo)), "target": "nope"}
@@ -621,6 +676,34 @@ async def test_git_reset_unstages_everything(repo: git.Repo):
     assert staged_paths(repo) == set()
     # The working tree is untouched.
     assert (root / "test.txt").read_text() == "edited\n"
+
+
+async def test_git_reset_on_an_unborn_branch(tmp_path: Path):
+    """With no commits yet there is no HEAD to reset to (#5742): the index is
+    emptied, the staged files become untracked, and their contents stay."""
+    unborn = git.Repo.init(tmp_path / "unborn", initial_branch="main")
+    try:
+        root = root_of(unborn)
+        (root / "hello.txt").write_text("hello\n", newline="\n")
+        (root / "sub").mkdir()
+        (root / "sub" / "b.txt").write_text("b\n", newline="\n")
+        await call(None, "git_add", {"repo_path": str(root), "files": ["."]})
+        assert set(unborn.index.entries) == {("hello.txt", 0), ("sub/b.txt", 0)}
+        # A further edit after staging is kept too.
+        (root / "hello.txt").write_text("edited\n", newline="\n")
+
+        result = await call(None, "git_reset", {"repo_path": str(root)})
+        assert result == text_result("All staged changes reset")
+        assert not unborn.head.is_valid()
+        assert unborn.index.entries == {}
+        assert set(unborn.untracked_files) == {"hello.txt", "sub/b.txt"}
+        assert (root / "hello.txt").read_text() == "edited\n"
+
+        # Nothing staged: a second reset is still a success.
+        result = await call(None, "git_reset", {"repo_path": str(root)})
+        assert result == text_result("All staged changes reset")
+    finally:
+        unborn.close()
 
 
 # --------------------------------------------------------------------------
@@ -1170,6 +1253,77 @@ async def test_git_show_revision_path_to_a_directory_lists_it(repo: git.Repo):
     repo.index.commit("add infos")
     result = await call(None, "git_show", {"repo_path": str(root), "revision": "HEAD:"})
     assert result == text_result("logic/\ntest.txt")
+
+
+def _add_logic_dir(repo: git.Repo) -> Path:
+    root = root_of(repo)
+    (root / "logic" / "deep").mkdir(parents=True)
+    (root / "logic" / "infos.py").write_text("print('infos')\n", newline="\n")
+    (root / "logic" / "deep" / "x.txt").write_text("x\n", newline="\n")
+    repo.index.add(["logic/infos.py", "logic/deep/x.txt"])
+    repo.index.commit("add logic")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("revision", "expected"),
+    [
+        # The trailing-slash form git_show's own listing prints (#5863).
+        ("HEAD:logic/", "deep/\ninfos.py"),
+        ("HEAD:logic/deep/", "x.txt"),
+        # A path relative to the working tree's root, as git reads `./`.
+        ("HEAD:./", "logic/\ntest.txt"),
+        ("HEAD:./logic/", "deep/\ninfos.py"),
+        ("HEAD:./logic/infos.py", "print('infos')\n"),
+        ("HEAD~0:./logic/deep/x.txt", "x\n"),
+    ],
+)
+async def test_git_show_accepts_the_paths_git_accepts(
+    repo: git.Repo, revision: str, expected: str
+):
+    root = _add_logic_dir(repo)
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": revision}
+    )
+    assert result == text_result(expected)
+
+
+async def test_git_show_listing_round_trips(repo: git.Repo):
+    """Every directory git_show lists can be passed back to it as printed."""
+    root = _add_logic_dir(repo)
+    listing = await call(
+        None, "git_show", {"repo_path": str(root), "revision": "HEAD:"}
+    )
+    directories = [
+        name for name in listing["content"][0]["text"].split("\n") if name.endswith("/")
+    ]
+    assert directories == ["logic/"]
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": f"HEAD:{directories[0]}"}
+    )
+    assert result == text_result("deep/\ninfos.py")
+
+
+@pytest.mark.parametrize(
+    ("revision", "message"),
+    [
+        # git refuses these too: `.` without a slash, and a leading `/`.
+        ("HEAD:.", "\"Blob or Tree named '.' not found\""),
+        ("HEAD:/test.txt", "\"Blob or Tree named '' not found\""),
+        ("HEAD:nope/", "\"Blob or Tree named 'nope' not found\""),
+        ("HEAD:./nope.txt", "\"Blob or Tree named '.' not found\""),
+    ],
+)
+async def test_git_show_refuses_the_paths_git_refuses(
+    repo: git.Repo, revision: str, message: str
+):
+    root = _add_logic_dir(repo)
+    with pytest.raises(git.GitCommandError):
+        repo.git.rev_parse("--verify", "--quiet", revision)
+    result = await call(
+        None, "git_show", {"repo_path": str(root), "revision": revision}
+    )
+    assert result == tool_error("git_show", message)
 
 
 async def test_git_show_revision_path_not_found_is_error(repo: git.Repo):

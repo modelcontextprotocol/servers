@@ -165,6 +165,55 @@ export async function listValidatedDirectory(
 }
 
 /**
+ * What validatePath(path.join(validDirectory, entry.name), …, "read") returns,
+ * for an `entry` listed by listValidatedDirectory(validDirectory), computed
+ * without a filesystem call when the entry is not a link (#5825).
+ *
+ * validatePath resolves a path by walking it from its allowed directory with
+ * one lstat per component and a realpath at the end, which is what a link
+ * needs. A directory listing already holds the rest of the answer: the listed
+ * directory is a real path validatePath returned, the listing was anchored to
+ * it (readDirectoryInPlace), and the entry's own type is in the listing. An
+ * entry of a known type that is not a link is therefore the directory's real
+ * path plus its name as stored on disk, the string the walk would end at, so
+ * only the string checks validatePath makes on it run here (the path is valid
+ * UTF-8 and inside the allowed directories; on Windows, no component is a
+ * reserved device name or ends in a dot or a space). A link, or an entry the
+ * file system did not type (every is*() false), still goes through
+ * validatePath. An entry swapped for a link after the listing is no different
+ * from one swapped after validatePath: a directory is then listed anchored,
+ * which refuses it, and a file is only named.
+ */
+export async function validateListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<string> {
+  const entryPath = path.join(validDirectory, entry.name);
+  const typedNonLink =
+    !entry.isSymbolicLink() &&
+    (entry.isFile() ||
+      entry.isDirectory() ||
+      entry.isFIFO() ||
+      entry.isSocket() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice());
+  if (!typedNonLink) {
+    return validatePath(entryPath, allowedDirectories, "read");
+  }
+  assertRepresentableRequestPath(entryPath);
+  if (
+    !isPathWithinAllowedDirectories(
+      normalizePathFormat(entryPath),
+      allowedDirectories,
+    )
+  ) {
+    throw new OutsideAllowedDirectoriesError(entryPath, allowedDirectories);
+  }
+  return entryPath;
+}
+
+/**
  * A counter for a recursive walk: each call records one visited entry and
  * throws WalkLimitError once the walk has visited more than MAX_WALK_ENTRIES.
  */
@@ -1058,13 +1107,60 @@ interface FileEdit {
 
 /**
  * The line ending a file predominantly uses: CRLF when more of its line breaks
- * are CRLF than bare LF, otherwise LF. A file with mixed endings is written
- * back with its predominant one.
+ * are CRLF than bare LF, otherwise LF. The line breaks an edit adds take it
+ * (see LineBreaks).
  */
 export function detectLineEnding(text: string): "\r\n" | "\n" {
   const crlf = text.match(/\r\n/g)?.length ?? 0;
   const lf = (text.match(/\n/g)?.length ?? 0) - crlf;
   return crlf > lf ? "\r\n" : "\n";
+}
+
+/**
+ * The line breaks of a file being edited, one per break of its LF-normalized
+ * text, in order (#5829): the break as it is on disk ("\r\n" or "\n"), or
+ * undefined for a break an edit put there. Only the breaks inside the text an
+ * edit replaced can change, so every other break keeps its own ending, and a
+ * new break takes the file's predominant one when the file is written.
+ */
+type LineBreaks = Array<"\r\n" | "\n" | undefined>;
+
+function lineBreaksOf(rawText: string): LineBreaks {
+  return (rawText.match(/\r\n|\n/g) ?? []) as LineBreaks;
+}
+
+function countBreaks(text: string): number {
+  return text.split("\n").length - 1;
+}
+
+/**
+ * Replace `removed` breaks from `first` on with `added` new ones, which take
+ * the predominant ending when written. When the counts are equal the edit
+ * replaced the text line for line (a no-op among them), so each break there
+ * keeps its ending. No spread: an edit can add more breaks than a call takes
+ * arguments.
+ */
+function replaceBreaks(
+  breaks: LineBreaks,
+  first: number,
+  removed: number,
+  added: number,
+): void {
+  if (removed === added) return;
+  const after = breaks.splice(first + removed);
+  breaks.length = first;
+  for (let k = 0; k < added; k++) breaks.push(undefined);
+  for (const lineBreak of after) breaks.push(lineBreak);
+}
+
+/** `text` (LF-normalized) with each break written as `breaks` records it. */
+function withLineBreaks(
+  text: string,
+  breaks: LineBreaks,
+  eol: "\r\n" | "\n",
+): string {
+  let index = 0;
+  return text.replace(/\n/g, () => breaks[index++] ?? eol);
 }
 
 function leadingWhitespace(line: string): string {
@@ -1308,10 +1404,13 @@ export async function applyFileEdits(
   edits: FileEdit[],
   dryRun: boolean = false,
 ): Promise<string> {
-  // Read file content and normalize line endings, remembering which ending
-  // the file uses so the edited file is written back with it (#4991).
+  // Read file content and normalize line endings, remembering each line
+  // break so the edited file is written back with the endings it was read
+  // with (#4991): the breaks no edit replaced keep their own, even in a file
+  // with mixed endings (#5829), and new ones take the predominant ending.
   const rawContent = await readFileContent(filePath);
   const eol = detectLineEnding(rawContent);
+  const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
 
   // Apply edits sequentially
@@ -1321,7 +1420,14 @@ export async function applyFileEdits(
     const normalizedNew = normalizeLineEndings(edit.newText);
 
     // If exact match exists, use it
-    if (modifiedContent.includes(normalizedOld)) {
+    const at = modifiedContent.indexOf(normalizedOld);
+    if (at !== -1) {
+      replaceBreaks(
+        breaks,
+        countBreaks(modifiedContent.slice(0, at)),
+        countBreaks(normalizedOld),
+        countBreaks(normalizedNew),
+      );
       modifiedContent = modifiedContent.replace(
         normalizedOld,
         () => normalizedNew,
@@ -1385,8 +1491,10 @@ export async function applyFileEdits(
           // that followed the match. An empty newText just removes the lines.
           newLines[newLines.length - 1] += contentLines[i + oldLines.length];
           contentLines.splice(i, oldLines.length + 1, ...newLines);
+          replaceBreaks(breaks, i, oldLines.length, newLines.length - 1);
         } else {
           contentLines.splice(i, oldLines.length, ...newLines);
+          replaceBreaks(breaks, i, oldLines.length - 1, newLines.length - 1);
         }
         modifiedContent = contentLines.join("\n");
         matchFound = true;
@@ -1409,10 +1517,9 @@ export async function applyFileEdits(
   // Create unified diff
   const diff = createUnifiedDiff(content, modifiedContent, filePath);
 
-  // Write the file back with the line ending it was read with (#4991).
-  if (eol === "\r\n") {
-    modifiedContent = modifiedContent.replace(/\n/g, "\r\n");
-  }
+  // Write the file back with the line endings it was read with (#4991,
+  // #5829).
+  modifiedContent = withLineBreaks(modifiedContent, breaks, eol);
 
   // Format diff with appropriate number of backticks
   let numBackticks = 3;
@@ -1617,10 +1724,10 @@ export async function searchFilesWithValidation(
       // results as if they were complete.
       let validEntryPath: string;
       try {
-        validEntryPath = await validatePath(
-          fullPath,
+        validEntryPath = await validateListedEntry(
+          validPath,
+          entry,
           allowedDirectories,
-          "read",
         );
       } catch (error) {
         if (error instanceof FsTimeoutError) {

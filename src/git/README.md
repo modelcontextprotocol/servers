@@ -26,14 +26,14 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Shows changes in working directory not yet staged
    - Inputs:
      - `repo_path` (string): Path to Git repository
-     - `context_lines` (number, optional): Number of context lines to show (default: 3)
+     - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
    - Returns: Diff output of unstaged changes
 
 3. `git_diff_staged`
    - Shows changes that are staged for commit
    - Inputs:
      - `repo_path` (string): Path to Git repository
-     - `context_lines` (number, optional): Number of context lines to show (default: 3)
+     - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
    - Returns: Diff output of staged changes
 
 4. `git_diff`
@@ -41,7 +41,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `target` (string): Target branch or commit to compare with, or a revision range: `a..b` (from `a` to `b`) or `a...b` (from the merge base of `a` and `b` to `b`). An omitted endpoint means `HEAD`; each endpoint must resolve and cannot start with `-`
-     - `context_lines` (number, optional): Number of context lines to show (default: 3)
+     - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
    - Returns: Diff output comparing the working tree with target, or the two endpoints of a range with each other
 
 5. `git_commit`
@@ -101,7 +101,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Shows the contents of a commit, or of a file or directory at a revision
    - Inputs:
      - `repo_path` (string): Path to Git repository
-     - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show
+     - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show. A path is read as `git show` reads it: a directory may end in `/`, as the tool's own directory listing prints it (`HEAD:src/`), and a path starting with `./` is taken from the repository root (`HEAD:./`, `HEAD:./README.md`)
    - Returns: Contents of the specified commit, file content, or directory listing
 
 13. `git_branch`

@@ -351,8 +351,10 @@ footprint every 50 ms and stopping it once it is over, so there the limit holds 
 time. The Markdown is capped at 10 MiB (twice the HTML the server reads); longer Markdown is cut there and ends with a
 note saying so. Table cells' `colspan` values are limited before conversion, so that a table's Markdown stays
 proportional to its HTML: across a page, cells may span at most as many extra columns as the page has cells, or 1000 if
-that is more. Readability.js's result is read up to 20 MiB; a larger one counts as a failure, and that page is extracted
-with the pure-Python extractor.
+that is more. MathML is written out as linear text (an `<mfrac>` of 17 and 64 as `17/64`, a superscript as `x^2`, a
+square root as `sqrt(2)`), so an equation keeps its meaning in the Markdown; `raw` returns the original MathML.
+Readability.js's result is read up to 20 MiB; a larger one counts as a failure, and that page is extracted with the
+pure-Python extractor.
 
 The page is passed to that process over a pipe, so the pure-Python extractor writes no files and works on a read-only
 filesystem. Readability.js reads and writes its input and output in a temporary directory; when none can be created,

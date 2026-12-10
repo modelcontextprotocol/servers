@@ -39,6 +39,9 @@
 #   the server puts the worker in a job object with that memory limit
 #   (`memory.py`). Either way the page is reported as failing to simplify.
 #
+# MathML is written out as linear text (`17/64`) before conversion, and before
+# the pure-Python extractor reads the page (`mathml.py`, #5859).
+#
 # `limit_colspans` clamps table cells' colspans before conversion, so that a
 # table's Markdown stays proportional to its HTML: a page's cells may add, in
 # all, as many columns beyond one per cell as it has cells, or
@@ -59,6 +62,7 @@ import readabilipy.simple_json
 from bs4 import BeautifulSoup, Tag
 
 from . import readability_js
+from .mathml import linearize_math, linearize_math_html
 from .title import with_page_title
 
 if sys.platform != "win32":  # pragma: no branch  # Windows has no resource module
@@ -219,6 +223,8 @@ def to_markdown(content_html: str) -> str:
         return FAILED
     # What `markdownify.markdownify` does, with the colspans clamped first.
     soup = BeautifulSoup(content_html, "html.parser")
+    # MathML as linear text (`17/64`), not its digits run together (#5859).
+    linearize_math(soup)
     limit_colspans(soup)
     content = markdownify.MarkdownConverter(heading_style=markdownify.ATX).convert_soup(
         soup
@@ -272,7 +278,8 @@ def convert(
     unhidden: str | None = None
     too_large = False
     if article is None:
-        content = _readability_content(html)
+        # The pure-Python extractor drops MathML; its linear text is kept.
+        content = _readability_content(linearize_math_html(html))
     elif recovered is None:
         content = article
         unhidden = _unhidden_page(html, article)
