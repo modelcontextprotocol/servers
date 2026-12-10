@@ -113,7 +113,7 @@ describe("concurrent edit_file calls on one file", () => {
         done = true;
         fsSync.writeFileSync(file, content);
       }
-      return realOpen(p, flags, mode);
+      return realOpen(p, flags ?? "r", mode);
     }) as typeof fsSync.openSync);
   }
 
