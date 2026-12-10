@@ -45,28 +45,29 @@ never a substitute for the gate.
 
 `local:gate` is exactly `node scripts/gate-lease.mjs npm run local:gate:stages`:
 the [lease](#the-gate-lease) around the stages, and nothing else. The stages run
-in this order, and the first failure stops the run. Stages 4 to 8 are the
+in this order, and the first failure stops the run. Stages 4 to 9 are the
 **per-server stages**: `scripts/gate-servers.mjs` runs them, once, for the
 servers the change touches ([below](#which-servers-the-gate-runs)), and prints
 the command and the time of each.
 
-| #   | Stage                              | What it checks                                                                                                                                                                                                                                                                      | CI counterpart                                                                                                                   |
-| --- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `verify:install-fresh`             | Every package in `node_modules` is at the version `package-lock.json` records, and every `package.json` declares what the lockfile says it does                                                                                                                                     | None needed: CI installs with `npm ci`                                                                                           |
-| 2   | `verify:dco`                       | Every commit in `origin/v2/main..HEAD` carries a `Signed-off-by:` trailer matching its author or committer (merge and bot commits exempt)                                                                                                                                           | `dco.yml` → **DCO signoff**, over the pull request's `base.sha..head.sha`                                                        |
-| 3   | `validate:guards`                  | The root guards, listed [below](#the-root-guards)                                                                                                                                                                                                                                   | `typescript.yml` → **Root guards**                                                                                               |
-| 4   | `check` (per TypeScript server)    | `format:check`, `lint` (`--max-warnings 0`), `typecheck`, `build`: the workspace's `validate` without its tests                                                                                                                                                                     | `typescript.yml` → **Validate \<server\> (Node \<n\>)** (one leg per server per Node: 24 and 26, in parallel)                    |
-| 5   | `coverage` (per TypeScript server) | The test suite, once, under `vitest run --coverage`, failing on any failed test and when any file is below 90% on lines, statements, functions or branches                                                                                                                          | `typescript.yml` → **Coverage \<server\>** (one leg each; on a draft, the Node 24 **Validate** leg runs the plain suite instead) |
-| 6   | `validate:py -- --no-pytest`       | Per Python server: `uv sync --locked`, `ruff check`, `ruff format --check`, `pyright`, `uv build`                                                                                                                                                                                   | `python.yml` → **Test \<server\>** (one leg each; on a draft it also runs `pytest`)                                              |
-| 7   | `coverage:py`                      | Per Python server: `uv sync --locked`, then the suite, once, under `uv run --frozen pytest --cov --cov-report=term-missing --cov-report=json`; then **every file** in `coverage.json` must reach **90% on lines and 90% on branches**                                               | `python.yml` → **Coverage \<server\>** (one leg each)                                                                            |
-| 8   | `smoke`                            | Each server boots over each transport it implements and answers one tool call                                                                                                                                                                                                       | `typescript.yml` → **Boot smoke** (every server)                                                                                 |
-| 9   | `verify:skills:cli`                | `claude plugin validate` on `.claude/skills`, at the pinned CLI version                                                                                                                                                                                                             | `typescript.yml` → **Root guards**                                                                                               |
-| 10  | `interface-diff`                   | For each server the change touches, its MCP interface (capabilities, tools, prompts, resources, resource templates) in this checkout's build, diffed against the same server built from the base. It fails only when a diff cannot run; a changed interface is reported, not failed | `mcp-interface-diff.yml` → **Choose the servers to diff**, then **Diff \<server\>** (one leg each, and a PR comment each)        |
-| 11  | `image-smoke`                      | For each server the change touches, its Docker image: it builds, a client lists its tools over `docker run -i`, and `docker stop` ends it without killing it, `memory` leaving no lock file behind                                                                                  | `image-smoke.yml` → **Choose the images to build**, then **Image \<server\>** (one leg each)                                     |
+| #   | Stage                              | What it checks                                                                                                                                                                                                                                                                                              | CI counterpart                                                                                                                   |
+| --- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `verify:install-fresh`             | Every package in `node_modules` is at the version `package-lock.json` records, and every `package.json` declares what the lockfile says it does                                                                                                                                                             | None needed: CI installs with `npm ci`                                                                                           |
+| 2   | `verify:dco`                       | Every commit in `origin/v2/main..HEAD` carries a `Signed-off-by:` trailer matching its author or committer (merge and bot commits exempt)                                                                                                                                                                   | `dco.yml` → **DCO signoff**, over the pull request's `base.sha..head.sha`                                                        |
+| 3   | `validate:guards`                  | The root guards, listed [below](#the-root-guards)                                                                                                                                                                                                                                                           | `typescript.yml` → **Root guards**                                                                                               |
+| 4   | `check` (per TypeScript server)    | `format:check`, `lint` (`--max-warnings 0`), `typecheck`, `build`: the workspace's `validate` without its tests                                                                                                                                                                                             | `typescript.yml` → **Validate \<server\> (Node \<n\>)** (one leg per server per Node: 24 and 26, in parallel)                    |
+| 5   | `coverage` (per TypeScript server) | The test suite, once, under `vitest run --coverage`, failing on any failed test and when any file is below 90% on lines, statements, functions or branches                                                                                                                                                  | `typescript.yml` → **Coverage \<server\>** (one leg each; on a draft, the Node 24 **Validate** leg runs the plain suite instead) |
+| 6   | `validate:py -- --no-pytest`       | Per Python server: `uv sync --locked`, `ruff check`, `ruff format --check`, `pyright`, `uv build`                                                                                                                                                                                                           | `python.yml` → **Test \<server\>** (one leg each; on a draft it also runs `pytest`)                                              |
+| 7   | `coverage:py`                      | Per Python server: `uv sync --locked`, then the suite, once, under `uv run --frozen pytest --cov --cov-report=term-missing --cov-report=json`; then **every file** in `coverage.json` must reach **90% on lines and 90% on branches**                                                                       | `python.yml` → **Coverage \<server\>** (one leg each)                                                                            |
+| 8   | `smoke`                            | Each server boots over each transport it implements and answers one tool call                                                                                                                                                                                                                               | `typescript.yml` → **Boot smoke** (every server)                                                                                 |
+| 9   | `conformance`                      | The pinned MCP conformance suite (`@modelcontextprotocol/conformance`) against each server it covers (`everything` so far), over Streamable HTTP, at the `2025-11-25` and `2026-07-28` requirement sets; every failing check must be listed in that server's baseline, and every listed one must still fail | `typescript.yml` → **Conformance suite** (every server it covers)                                                                |
+| 10  | `verify:skills:cli`                | `claude plugin validate` on `.claude/skills`, at the pinned CLI version                                                                                                                                                                                                                                     | `typescript.yml` → **Root guards**                                                                                               |
+| 11  | `interface-diff`                   | For each server the change touches, its MCP interface (capabilities, tools, prompts, resources, resource templates) in this checkout's build, diffed against the same server built from the base. It fails only when a diff cannot run; a changed interface is reported, not failed                         | `mcp-interface-diff.yml` → **Choose the servers to diff**, then **Diff \<server\>** (one leg each, and a PR comment each)        |
+| 12  | `image-smoke`                      | For each server the change touches, its Docker image: it builds, a client lists its tools over `docker run -i`, and `docker stop` ends it without killing it, `memory` leaving no lock file behind                                                                                                          | `image-smoke.yml` → **Choose the images to build**, then **Image \<server\>** (one leg each)                                     |
 
 ### Which servers the gate runs
 
-The per-server stages (4 to 8) run for the servers the change touches, decided
+The per-server stages (4 to 9) run for the servers the change touches, decided
 by `scripts/lib/gate-scope.mjs` from every file changed since the merge base
 with `origin/v2/main`, committed or not (#5759):
 
@@ -90,9 +91,9 @@ The gate prints its decision before running anything:
 ```
 
 `GATE_BASE=<ref> npm run local:gate` scopes against another commit, such as
-a stacked branch's parent; stages 10 and 11 read it too, so every stage
-compares against the same base. Stages 1 to 3 and 9 are not scoped: they check the
-repository, and run every time. Stages 10 and 11 make their own, finer
+a stacked branch's parent; stages 11 and 12 read it too, so every stage
+compares against the same base. Stages 1 to 3 and 10 are not scoped: they check the
+repository, and run every time. Stages 11 and 12 make their own, finer
 selection (below), so a change to a root file runs every per-server stage but
 diffs and builds only the servers it can reach.
 
@@ -118,15 +119,16 @@ A draft PR does not need the full gate on every push (#5759):
 
 - **While a PR is a draft**, a push needs `npm run local:gate:draft`:
   `verify:dco`, then the touched servers' full `validate` (format, lint,
-  typecheck, build and tests) and `validate:py`, with no coverage and no
-  smoke. It runs under the same lease as `local:gate`.
+  typecheck, build and tests) and `validate:py`, with no coverage, no
+  smoke and no conformance suite. It runs under the same lease as `local:gate`.
 - **Marking it ready for review** needs a full `npm run local:gate`, exit 0,
   first.
 - **After that, every push** needs `npm run local:gate` as usual.
 
 CI follows the same line. In `typescript.yml` and `python.yml`, a `draft` job
 looks up whether the pushed branch has an open draft PR; if it does, the
-**Coverage** legs and the **Boot smoke** are skipped, and the Node 24
+**Coverage** legs, the **Boot smoke** and the **Conformance suite** are
+skipped, and the Node 24
 **Validate** leg and the Python **Test** legs run the plain suite in their
 place. `mcp-interface-diff.yml` and `image-smoke.yml` skip a draft's runs
 entirely. Marking the PR ready (`ready_for_review`) runs exactly what was
@@ -186,6 +188,29 @@ dispatch, and a failed lookup all count as not a draft.
   than the default 3001. It runs after `check` and `validate:py` because it
   needs the build and each Python server's synced environment; it creates
   neither.
+- **`conformance` runs an outside reading of the spec** (#5657): the
+  servers' own tests share their authors' reading, and these are reference
+  servers. It runs the `@modelcontextprotocol/conformance` CLI, an
+  exact-pinned root devDependency (so it needs no network), against each
+  server in scope that `CONFORMANCE` in `scripts/conformance.mjs` lists
+  (`everything` so far; the others are follow-ups), started from its build
+  on a free loopback port. Each protocol era is a requirement set,
+  `--requirements 2025-11-25` (the initialize handshake) and
+  `--requirements 2026-07-28` (stateless), each against a freshly started
+  server. Only Streamable HTTP: the suite cannot launch a stdio server, and
+  stdio stays the boot smoke's.
+- **`conformance` judges against a baseline, never a skip list.** A server's
+  expected failures are `src/<server>/conformance/<revision>.yml`, one
+  `<scenario>:<check-id>` per entry (never a whole scenario), each with a
+  trailing comment giving the reason and its issue. An unlisted failure or
+  SHOULD warning fails the stage, and so does a listed check that now passes
+  or whose scenario no longer runs: a fix removes its entry in the same
+  change. The suite itself judges only the scenarios a requirement set
+  scores, so the script also audits the unscored ones (Tasks, pending
+  scenarios) from the results the suite writes. To re-run one server:
+  `npm run conformance -- <server>`, after `npm run build -w src/<server>`.
+  A new suite version is pinned deliberately, with the baselines updated in
+  the same change; the SDK watch files an issue when one is published.
 - **`interface-diff` compares against the merge-base with `origin/v2/main`**
   locally (`-- --base <ref>` names another), and against the PR's base, the
   commit before the push, or the previous release's tag in CI. It builds the
