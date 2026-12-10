@@ -224,6 +224,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - Preserves the file's line endings (LF or CRLF), line by line: only the line breaks inside the text an edit replaces change, a line break an edit adds takes the file's predominant ending, and every other line keeps its own, even in a file with mixed endings
     - Git-style diff output with context
     - Preview changes with dry run mode
+    - Concurrent calls on one file are applied one after the other, each to the file as the one before left it, so neither edit is lost. If another process writes the file between a call's read and its write, the call fails with `Refusing to write: <path> changed after it was read, so the edit was not applied` and the file keeps the other write; read the file again and retry. This narrows, but cannot close, a race with another process writing at the same moment
   - Inputs:
     - `path` (string): File to edit
     - `edits` (array): List of edit operations
