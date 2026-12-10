@@ -1,7 +1,8 @@
 // Protocol-level tests that every read is anchored to the file validation
 // resolved, as every write is (pinned-directory.ts). The swap an attacker
 // would race is staged deterministically: right after validation realpath's
-// the requested path, a directory on it is swapped for a symlink to a
+// the requested path (or, for an entry validated from its directory's
+// listing, right after that listing), a directory on it is swapped for a symlink to a
 // directory outside the allowed one (or the file itself is swapped for a
 // symlink or a FIFO). Each read must then refuse rather than return, or block
 // on, what the swap put there. Before reads were anchored, each of these
@@ -71,6 +72,31 @@ function swapAfterRealpath(requested: string, swap: () => void): void {
   });
 }
 
+/**
+ * Run `swap` once, right after the anchored listing of `listed`.
+ * list_directory_with_sizes validates a listed plain file from that listing,
+ * with no realpath to stage the swap after (#5825), so this is the last
+ * moment before it reads the entry's size.
+ */
+function swapAfterListing(listed: string, swap: () => void): void {
+  const realReaddirSync = fsSync.readdirSync.bind(fsSync) as (
+    target: fsSync.PathLike,
+    ...rest: unknown[]
+  ) => unknown;
+  let swapped = false;
+  vi.spyOn(fsSync, "readdirSync").mockImplementation(((
+    target: fsSync.PathLike,
+    ...rest: unknown[]
+  ) => {
+    const entries = realReaddirSync(target, ...rest);
+    if (!swapped && String(target) === "." && process.cwd() === listed) {
+      swapped = true;
+      swap();
+    }
+    return entries;
+  }) as typeof fsSync.readdirSync);
+}
+
 /** Swap `flip` for a symlink to `outside`. */
 function swapDirectory(): void {
   fsSync.renameSync(flip, flipReal);
@@ -131,7 +157,7 @@ describe.skipIf(process.platform === "win32")(
     });
 
     it("list_directory_with_sizes does not size an entry through it", async () => {
-      swapAfterRealpath(target, swapDirectory);
+      swapAfterListing(flip, swapDirectory);
       const result = await call(client, "list_directory_with_sizes", {
         path: flip,
       });
