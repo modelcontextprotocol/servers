@@ -223,7 +223,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - Whitespace normalization with indentation preservation
     - Multiple simultaneous edits with correct positioning
     - Indentation style detection and preservation: when only whitespace differs, each replacement line takes the indentation of the line it replaces
-    - Preserves the file's line endings (LF or CRLF), line by line: only the line breaks inside the text an edit replaces can change (none do when it replaces the text line for line), a line break an edit adds takes the file's predominant ending, and every other line keeps its own, even in a file with mixed endings
+    - Preserves the file's line endings (LF or CRLF), line by line, even in a file with mixed endings: every line the returned diff shows as unchanged keeps its own ending, including context lines repeated in `oldText` and `newText`; lines the diff replaces one for one keep theirs; and any other line an edit adds takes the file's predominant ending. So the diff (and a dry run) shows every line whose ending changes
     - Git-style diff output with context
     - Preview changes with dry run mode
     - Concurrent calls on one file are applied one after the other, each to the file as the one before left it, so neither edit is lost. If another process writes the file between a call's read and its write, the call fails with `Refusing to write: <path> changed after it was read, so the edit was not applied` and the file keeps the other write; read the file again and retry. This narrows, but cannot close, a race with another process writing at the same moment
