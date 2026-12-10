@@ -53,7 +53,7 @@ servers/
 ├── .claude/skills/            On-demand procedures (see the Skills index above)
 ├── .claude/settings.json     The SessionStart hook that checks this session's instructions are current
 ├── .changeset/               Pending changesets for the TypeScript servers, and the changesets config
-├── scripts/                  The pre-push gate (gate-lease, gate-servers, smoke-servers, conformance, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
+├── scripts/                  The pre-push gate (gate-lease, gate-servers, smoke-servers, validate-py, coverage-py, interface-diff, image-smoke), its guards (verify-*),
 │                             the skills tooling, release tooling (npm-publish-guard, prepare-python-release,
 │                             pack-and-verify, release-manifest, mcp-registry-entries, release-notes), and the issue-filing sweeps
 │                             (dependency-refresh, dependabot-alerts, sdk-watch), and the session-start
@@ -138,9 +138,8 @@ change touches each TypeScript workspace's `check` (format check, lint,
 typecheck, build) and `coverage` (its tests, under the per-file coverage
 gate), each Python server's `validate:py` without pytest (locked sync,
 `ruff check`, `ruff format --check`, pyright, build) and `coverage:py` (its
-tests, under the per-file coverage gate), `smoke` (the server booted over
-each transport it implements), and `conformance` (the pinned MCP conformance
-suite against each server it covers, in both protocol eras); then `verify:skills:cli`, `interface-diff`
+tests, under the per-file coverage gate), and `smoke` (the server booted over
+each transport it implements); then `verify:skills:cli`, `interface-diff`
 (the MCP interface of each server the change touches, diffed against the base
 it branched from), and `image-smoke` (the Docker image of each server the
 change touches, built, booted and stopped; it needs a running Docker daemon
@@ -163,20 +162,11 @@ diagnosing a red stage is the `pre-push-gate` skill.
   servers' full `validate` / `validate:py`. **Marking it ready for review
   needs a full `npm run local:gate` (exit 0) first**, and every push after
   that needs the full gate. In CI a draft skips coverage, the boot smoke, the
-  conformance suite, the interface diff and the image smoke;
-  `ready_for_review` runs them.
-- **A conformance failure is fixed or recorded, never skipped.** A check the
-  suite fails that a server deliberately does not meet is listed in
-  `src/<server>/conformance/<revision>.yml`, one `<scenario>:<check-id>` per
-  entry (never a whole scenario), with a trailing comment giving the reason
-  and the issue that tracks it. A change that makes a listed check pass
-  removes its entry; the run fails on a stale one. The suite is an
-  exact-pinned root devDependency; moving the pin updates the baselines in
-  the same change (#5657).
+  interface diff and the image smoke; `ready_for_review` runs them.
 
 - **`npm run validate` and the per-package commands above are the inner loop,
   not a substitute.** They skip the other language, the pinned skills validator,
-  the boot smoke, the conformance suite, the interface diff and the image smoke.
+  the boot smoke, the interface diff and the image smoke.
 - **Format before committing**: `npm run format` at the root (TypeScript), and
   `uv run --frozen ruff format .` in a Python server you changed. The gate only
   checks formatting; it never rewrites files.

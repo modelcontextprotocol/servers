@@ -337,7 +337,7 @@ async function exercise(client, server, ctx) {
  * below). A port held on one interface only could otherwise pass a probe on
  * another, and the client would then reach the holder, not the server.
  */
-export function freePort() {
+function freePort() {
   return new Promise((resolve, reject) => {
     const probe = createNetServer();
     probe.once("error", reject);
@@ -349,7 +349,7 @@ export function freePort() {
 }
 
 /** Resolve once something accepts connections on `port`, or the child dies. */
-export async function waitForListen(port, child, output) {
+async function waitForListen(port, child, output) {
   const deadline = Date.now() + LISTEN_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null)
@@ -373,7 +373,7 @@ export async function waitForListen(port, child, output) {
 }
 
 /** Stop a child and wait for it, escalating if it ignores SIGTERM. */
-export async function stop(child) {
+async function stop(child) {
   // A child that never started (ENOENT, EACCES on a bin that lost its
   // executable bit) emits `error` and never `exit`: waiting for one would hang
   // until the job's timeout instead of reporting the launch failure.

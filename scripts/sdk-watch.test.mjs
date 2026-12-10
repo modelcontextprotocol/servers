@@ -17,7 +17,6 @@ import { parse } from "yaml";
 import {
   ANALYSIS_MARKER,
   SDK_GROUPS,
-  highestDistTag,
   appliedScopes,
   assertEveryPackageWatched,
   bodyScopes,
@@ -60,36 +59,6 @@ test("every SDK group is an MCP-org upstream (the #5069 risk acceptance)", () =>
   for (const g of SDK_GROUPS) {
     assert.match(g.repo, /^modelcontextprotocol\//, `${g.key}: ${g.repo}`);
   }
-});
-
-test("highestDistTag takes the highest of the named tags (#5657)", () => {
-  const tags = JSON.stringify({ latest: "0.1.16", alpha: "0.2.0-alpha.12" });
-  assert.equal(
-    highestDistTag("p", tags, ["latest", "alpha"]),
-    "0.2.0-alpha.12",
-  );
-  // Once a release passes the prerelease line, the release is the target.
-  assert.equal(
-    highestDistTag(
-      "p",
-      JSON.stringify({ latest: "0.2.0", alpha: "0.2.0-alpha.12" }),
-      ["latest", "alpha"],
-    ),
-    "0.2.0",
-  );
-  // A missing tag is ignored; no usable tag at all throws.
-  assert.equal(
-    highestDistTag("p", JSON.stringify({ latest: "1.0.0" }), [
-      "latest",
-      "alpha",
-    ]),
-    "1.0.0",
-  );
-  assert.throws(
-    () => highestDistTag("p", JSON.stringify({ next: "1.0.0" }), ["alpha"]),
-    /no usable alpha tag/,
-  );
-  assert.throws(() => highestDistTag("p", "<html>", ["latest"]), /unreadable/);
 });
 
 test("markers round-trip", () => {

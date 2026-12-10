@@ -11,11 +11,7 @@
 //
 //   - **npm**: `npm outdated` across the root and every workspace, in one run
 //     (`--workspaces --include-workspace-root`), split by the manifest that
-//     declares each package. A package installed at or past its registry's
-//     `latest` tag is left out: that is a deliberate prerelease pin (the
-//     conformance suite's 2026-07-28 scenarios ship only as `alpha`, #5657),
-//     and `latest` would name a downgrade. The SDK watch follows such a pin's
-//     own dist-tag instead.
+//     declares each package.
 //   - **uv**: each Python server's `uv.lock`. `uv lock --upgrade --dry-run`
 //     says what a lock refresh would move (the analogue of npm's `wanted`, and
 //     it covers transitive packages too); `uv tree --outdated --depth 1` adds
@@ -48,7 +44,6 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import semver from "semver";
 import { EXACT_VERSION, SHA_REF, parseUses } from "./lib/action-refs.mjs";
 import {
   SERVERS,
@@ -97,21 +92,6 @@ export function installLabel(dependent, workspaceNames = {}) {
 }
 
 /**
- * Whether an `npm outdated` entry is installed at or past its `latest` tag,
- * with nothing newer wanted: a prerelease pin, not a package that is behind.
- *
- * @param {{current?: string, wanted?: string, latest?: string}} entry
- */
-export function aheadOfLatest({ current, wanted, latest }) {
-  return (
-    semver.valid(current ?? "") !== null &&
-    semver.valid(latest ?? "") !== null &&
-    current === wanted &&
-    semver.gte(current, latest)
-  );
-}
-
-/**
  * Split `npm outdated --json --workspaces --include-workspace-root` by the
  * manifest that declares each package. A package several manifests declare
  * comes back as an array, one entry per dependent.
@@ -132,9 +112,6 @@ export function parseNpmOutdated(json, workspaceNames = {}) {
       // One manifest can reach a package twice (a dependency and a
       // devDependency); report it once.
       if (rows.some((r) => r.name === name)) continue;
-      // Installed at or past `latest`, and where the range wants it: a
-      // prerelease pin ahead of the `latest` tag, which only names a downgrade.
-      if (aheadOfLatest(entry)) continue;
       rows.push({
         name,
         current: entry.current ?? "(missing)",
