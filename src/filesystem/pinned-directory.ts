@@ -48,12 +48,22 @@
 // That gap is a decided limit of the implementation, not pending work:
 // closing it needs handle-relative opens, so native code (#5260, closed as
 // not planned). The README states it for users, under "Access Control".
+//
+// Anchoring proves the process entered the directory validated, by its path;
+// it does not prove that directory is not read-only (#5867). A read-only
+// directory (--read-only-dir) renamed into the place of a validated one,
+// between validation and the write, is entered under the validated path. So
+// every write, once anchored, also compares the directory it entered, and
+// each directory above it (reached through "..", so from the directory
+// entered rather than by path), with the read-only directories' identities,
+// and refuses a match before it writes anything.
 
 import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
 import { getSystemErrorMessage } from "util";
 import { isWindowsUncRoot } from "./path-validation.js";
+import { readOnlyRefusal } from "./read-only-directories.js";
 
 // Descriptor I/O, looked up on fs at call time so tests can stand in for it.
 function ftruncate(fd: number): Promise<void> {
@@ -222,6 +232,45 @@ function enterDirectory(
 }
 
 /**
+ * The read-only directories' identities (device and inode, as
+ * read-only-directories.ts records them), each mapped to the directory's
+ * resolved path: what a write's anchor is checked against (#5867).
+ */
+export type ReadOnlyIdentities = ReadonlyMap<string, string>;
+
+const NO_READ_ONLY_IDENTITIES: ReadOnlyIdentities = new Map();
+
+/**
+ * Refuse a write to `target` when the working directory, the anchor just
+ * entered, is a read-only directory or inside one (#5867). The anchor and the
+ * directories above it are stat'd through "." and "..", so what is compared
+ * is the directory the process is in and its real parents, not whatever the
+ * validated path names now. Called inside inDirectory, so synchronous.
+ */
+function refuseReadOnlyAnchor(
+  target: string,
+  readOnly: ReadOnlyIdentities,
+): void {
+  if (readOnly.size === 0) return;
+  let relative = ".";
+  let below: string | undefined;
+  for (;;) {
+    const stats = fs.statSync(relative, { bigint: true });
+    const identity = `${stats.dev}:${stats.ino}`;
+    // The root is its own parent, so the walk stops there.
+    if (identity === below) return;
+    // A volume that reports no inode has no identity to compare; none is
+    // recorded for it either (identityOf in read-only-directories.ts).
+    const directory = stats.ino === 0n ? undefined : readOnly.get(identity);
+    if (directory !== undefined) {
+      throw readOnlyRefusal(target, "is in", directory);
+    }
+    below = identity;
+    relative = path.join(relative, "..");
+  }
+}
+
+/**
  * Run `action` with the working directory anchored at `directory`, and
  * restore the previous working directory afterwards.
  *
@@ -266,10 +315,12 @@ function openInDirectory(
   filePath: string,
   flags: number,
   refuseLink: boolean,
+  readOnly: ReadOnlyIdentities,
   mode: number = 0o666,
 ): { fd: number; opened: fs.BigIntStats } {
   const name = path.basename(filePath);
   return inDirectory(path.dirname(filePath), () => {
+    refuseReadOnlyAnchor(filePath, readOnly);
     if (refuseLink && fs.lstatSync(name).isSymbolicLink()) {
       throw new Error(`Refusing to write: not a regular file: ${filePath}`);
     }
@@ -296,6 +347,7 @@ export async function createFileInDirectory(
   filePath: string,
   content: string,
   append: boolean = false,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): Promise<void> {
   // O_EXCL: an existing file or symlink fails with EEXIST, never followed.
   const { fd } = openInDirectory(
@@ -306,6 +358,7 @@ export async function createFileInDirectory(
       (append ? fs.constants.O_APPEND : 0) |
       noFollow(),
     false,
+    readOnly,
   );
   try {
     await writeAll(fd, content);
@@ -322,6 +375,7 @@ export async function overwriteFileInDirectory(
   filePath: string,
   content: string,
   expected: EntryIdentity,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): Promise<void> {
   // O_RDWR rather than O_WRONLY: opening a FIFO swapped in for writing only
   // would block until a reader arrives. O_NOFOLLOW fails the open with ELOOP
@@ -330,6 +384,7 @@ export async function overwriteFileInDirectory(
     filePath,
     fs.constants.O_RDWR | noFollow(),
     onWindows(),
+    readOnly,
   );
   try {
     if (!opened.isFile() || !isSameEntry(expected, opened)) {
@@ -355,6 +410,7 @@ export async function appendFileInDirectory(
   filePath: string,
   content: string,
   expected: EntryIdentity,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): Promise<void> {
   // O_WRONLY, so a write-only file (a 0222 log) can be appended to: append
   // never reads. O_NONBLOCK keeps a FIFO swapped in from blocking the open
@@ -367,6 +423,7 @@ export async function appendFileInDirectory(
       (fs.constants.O_NONBLOCK ?? 0) |
       noFollow(),
     onWindows(),
+    readOnly,
   );
   try {
     if (!opened.isFile() || !isSameEntry(expected, opened)) {
@@ -486,10 +543,14 @@ function isInsideSource(
  * before step 1 (#5555): step 1 moves the source away, and with it the
  * destination's directory, so step 2 would report that directory, which
  * exists, as missing.
+ *
+ * Both anchors are refused when they are, or are inside, a read-only
+ * directory (#5867), before anything is renamed there.
  */
 export function renameIntoDirectory(
   sourcePath: string,
   destinationPath: string,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): void {
   const sourceDirectory = path.dirname(sourcePath);
   const name = path.basename(sourcePath);
@@ -504,6 +565,7 @@ export function renameIntoDirectory(
   }
   const held = stagingName();
   const expected = inDirectory(sourceDirectory, () => {
+    refuseReadOnlyAnchor(sourcePath, readOnly);
     try {
       fs.renameSync(name, held);
     } catch (error) {
@@ -515,6 +577,7 @@ export function renameIntoDirectory(
   let landed = false;
   try {
     inDirectory(destinationDirectory, () => {
+      refuseReadOnlyAnchor(destinationPath, readOnly);
       try {
         fs.renameSync(path.join(sourceDirectory, held), landing);
       } catch (error) {
@@ -770,9 +833,11 @@ function removeFromDirectory(
   filePath: string,
   expected: EntryIdentity,
   snapshot?: Pick<fs.BigIntStats, "size" | "mtimeNs" | "ctimeNs">,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): void {
   const name = path.basename(filePath);
   inDirectory(path.dirname(filePath), () => {
+    refuseReadOnlyAnchor(filePath, readOnly);
     const found = fs.lstatSync(name, { bigint: true });
     if (!isSameEntry(found, expected)) {
       throw new Error(
@@ -812,6 +877,7 @@ async function copyIntoNewFile(
   sourceFd: number,
   source: fs.BigIntStats,
   destinationPath: string,
+  readOnly: ReadOnlyIdentities,
 ): Promise<EntryIdentity> {
   // O_EXCL: an existing file or symlink fails with EEXIST, never followed.
   const { fd, opened } = openInDirectory(
@@ -821,6 +887,7 @@ async function copyIntoNewFile(
       fs.constants.O_EXCL |
       noFollow(),
     false,
+    readOnly,
     // Owner-only until the copy is complete and takes the source's mode, so
     // a private file is never readable at the destination in between.
     0o600,
@@ -864,13 +931,14 @@ async function copyIntoNewFile(
 export async function moveFileAcrossDevices(
   sourcePath: string,
   destinationPath: string,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): Promise<void> {
   const { fd, opened: source } = openSourceInDirectory(sourcePath, "move");
   // Set once the copy is complete; until then copyIntoNewFile cleans up.
   let created: EntryIdentity | undefined;
   try {
     try {
-      created = await copyIntoNewFile(fd, source, destinationPath);
+      created = await copyIntoNewFile(fd, source, destinationPath, readOnly);
     } finally {
       await close(fd);
     }
@@ -880,7 +948,7 @@ export async function moveFileAcrossDevices(
       created,
       `Refusing to remove the source: ${destinationPath} was removed or replaced during the move`,
     );
-    removeFromDirectory(sourcePath, source, source);
+    removeFromDirectory(sourcePath, source, source, readOnly);
   } catch (error) {
     if (created) {
       discardCopy(destinationPath, created);
@@ -900,13 +968,14 @@ export async function moveFileAcrossDevices(
 export async function copyFileInDirectory(
   sourcePath: string,
   destinationPath: string,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): Promise<void> {
   const { fd, opened: source } = openSourceInDirectory(sourcePath, "copy");
   // Set once the copy is complete; until then copyIntoNewFile cleans up.
   let created: EntryIdentity | undefined;
   try {
     try {
-      created = await copyIntoNewFile(fd, source, destinationPath);
+      created = await copyIntoNewFile(fd, source, destinationPath, readOnly);
     } finally {
       await close(fd);
     }
@@ -1016,8 +1085,13 @@ export function statInDirectory(filePath: string): fs.Stats {
  * checking where the process landed: in the anchor's child, and in the very
  * directory an lstat of the name found there, never through a link. Anything
  * other than a directory in the way fails with EEXIST, as mkdir -p reports it.
+ * The anchor, and each directory stepped into, is refused when it is, or is
+ * inside, a read-only directory (#5867), before anything is created in it.
  */
-export function createDirectoryInPlace(directory: string): void {
+export function createDirectoryInPlace(
+  directory: string,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
+): void {
   const root = path.parse(directory).root;
   inDirectory(root, () => {
     const missing: string[] = [];
@@ -1035,6 +1109,7 @@ export function createDirectoryInPlace(directory: string): void {
       missing.unshift(path.basename(current));
       current = path.dirname(current);
     }
+    refuseReadOnlyAnchor(directory, readOnly);
     for (const name of missing) {
       let inTheWay: unknown;
       try {
@@ -1063,6 +1138,7 @@ export function createDirectoryInPlace(directory: string): void {
       if (entered.dev !== expected.dev || entered.ino !== expected.ino) {
         throw directoryChangedError(step);
       }
+      refuseReadOnlyAnchor(directory, readOnly);
       if (!onWindows()) {
         const cwd = process.cwd();
         if (!isChildDirectory(cwd, current)) {
