@@ -19,6 +19,7 @@ import {
   isActionStale,
   main,
   parseActionRefs,
+  aheadOfLatest,
   parseNpmOutdated,
   parseUvDryRun,
   parseUvTree,
@@ -133,6 +134,39 @@ test("parseNpmOutdated splits by dependent and dedupes per manifest", () => {
   );
   assert.equal(byInstall.get("src/memory")[0].current, "(missing)");
   assert.equal(parseNpmOutdated("  ").size, 0);
+});
+
+test("parseNpmOutdated leaves out a prerelease pin ahead of latest (#5657)", () => {
+  const byInstall = parseNpmOutdated(
+    JSON.stringify({
+      "@modelcontextprotocol/conformance": {
+        current: "0.2.0-alpha.12",
+        wanted: "0.2.0-alpha.12",
+        latest: "0.1.16",
+        dependent: "servers",
+      },
+    }),
+  );
+  assert.equal(byInstall.size, 0);
+});
+
+test("aheadOfLatest only excuses an installed version at or past latest", () => {
+  const pin = { current: "0.2.0-alpha.12", wanted: "0.2.0-alpha.12" };
+  assert.equal(aheadOfLatest({ ...pin, latest: "0.1.16" }), true);
+  assert.equal(aheadOfLatest({ ...pin, latest: "0.2.0-alpha.12" }), true);
+  // A release past the pin is behind, prerelease or not.
+  assert.equal(aheadOfLatest({ ...pin, latest: "0.2.0" }), false);
+  // Something newer is wanted, so the row stays.
+  assert.equal(
+    aheadOfLatest({ current: "1.0.0", wanted: "1.1.0", latest: "0.9.0" }),
+    false,
+  );
+  // Missing or unreadable versions are never excused.
+  assert.equal(aheadOfLatest({ wanted: "1.0.0", latest: "1.0.0" }), false);
+  assert.equal(
+    aheadOfLatest({ current: "1.0.0", wanted: "1.0.0", latest: "?" }),
+    false,
+  );
 });
 
 test("parseUvDryRun reads updates, additions and removals", () => {
