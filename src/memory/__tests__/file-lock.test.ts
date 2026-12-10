@@ -845,6 +845,18 @@ describe("withFileLock", () => {
       vi.spyOn(process, "platform", "get").mockReturnValue("win32");
       const restores = stageSuccessorAndFailRestore(Infinity, "EPERM");
       const operation = vi.fn(async () => "ran");
+      // restoreLock starts no attempt once staleMs / 2 (25 ms here) has passed
+      // since the guard was taken, so the test drives the clock rather than
+      // racing it (#5819). With real time, a loaded Windows runner, whose
+      // timers fire on a ~15.6 ms tick, spent the whole window on the first
+      // refused attempt and its pause, and the loop ended after one. Here the
+      // clock stands still until the second attempt has been refused, then
+      // moves well past the window, so the loop ends on its deadline after
+      // exactly two attempts, however long each took.
+      const frozenAt = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() =>
+        restores() < 2 ? frozenAt : frozenAt + 60_000,
+      );
 
       const error: unknown = await withFileLock(lockPath, operation, {
         staleMs: 50,
@@ -860,7 +872,7 @@ describe("withFileLock", () => {
         "EPERM",
       );
       expect(operation).not.toHaveBeenCalled();
-      expect(restores()).toBeGreaterThan(1);
+      expect(restores()).toBe(2);
       expect(heldLockPaths()).toEqual([]);
       expect(await exists(guardPath())).toBe(false);
     });
