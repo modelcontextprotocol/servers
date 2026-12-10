@@ -54,7 +54,7 @@
 // directory (--read-only-dir) renamed into the place of a validated one,
 // between validation and the write, is entered under the validated path. So
 // every write, once anchored, also compares the directory it entered, and
-// each directory above it (reached through "..", so from the directory
+// each directory above it (stepping up through "..", so from the directory
 // entered rather than by path), with the read-only directories' identities,
 // and refuses a match before it writes anything.
 
@@ -242,31 +242,45 @@ const NO_READ_ONLY_IDENTITIES: ReadOnlyIdentities = new Map();
 
 /**
  * Refuse a write to `target` when the working directory, the anchor just
- * entered, is a read-only directory or inside one (#5867). The anchor and the
- * directories above it are stat'd through "." and "..", so what is compared
- * is the directory the process is in and its real parents, not whatever the
- * validated path names now. Called inside inDirectory, so synchronous.
+ * entered, is a read-only directory or inside one (#5867). The walk steps up
+ * through ".." one directory at a time, so what is compared is the directory
+ * the process is in and its real parents, not whatever the validated path
+ * names now, and no path it stats grows with the depth (a "../../.." path
+ * would pass the OS's path-length limit in a deep tree). It then returns to
+ * the anchor by the path getcwd() reported, and must find the same directory
+ * there, or the call is refused as a directory that changed. Called inside
+ * inDirectory, so synchronous.
  */
 function refuseReadOnlyAnchor(
   target: string,
   readOnly: ReadOnlyIdentities,
 ): void {
   if (readOnly.size === 0) return;
-  let relative = ".";
+  const anchor = process.cwd();
+  const anchored = fs.statSync(".", { bigint: true });
+  let stats = anchored;
   let below: string | undefined;
-  for (;;) {
-    const stats = fs.statSync(relative, { bigint: true });
-    const identity = `${stats.dev}:${stats.ino}`;
-    // The root is its own parent, so the walk stops there.
-    if (identity === below) return;
-    // A volume that reports no inode has no identity to compare; none is
-    // recorded for it either (identityOf in read-only-directories.ts).
-    const directory = stats.ino === 0n ? undefined : readOnly.get(identity);
-    if (directory !== undefined) {
-      throw readOnlyRefusal(target, "is in", directory);
+  try {
+    for (;;) {
+      const identity = `${stats.dev}:${stats.ino}`;
+      // The root is its own parent, so the walk stops there.
+      if (identity === below) break;
+      // A volume that reports no inode has no identity to compare; none is
+      // recorded for it either (identityOf in read-only-directories.ts).
+      const directory = stats.ino === 0n ? undefined : readOnly.get(identity);
+      if (directory !== undefined) {
+        throw readOnlyRefusal(target, "is in", directory);
+      }
+      below = identity;
+      process.chdir("..");
+      stats = fs.statSync(".", { bigint: true });
     }
-    below = identity;
-    relative = path.join(relative, "..");
+  } finally {
+    process.chdir(anchor);
+  }
+  const back = fs.statSync(".", { bigint: true });
+  if (back.dev !== anchored.dev || back.ino !== anchored.ino) {
+    throw directoryChangedError(anchor);
   }
 }
 

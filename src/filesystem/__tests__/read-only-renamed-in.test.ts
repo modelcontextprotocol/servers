@@ -231,4 +231,51 @@ describe("a read-only directory renamed into a validated path", () => {
     expect(result.isError).toBeFalsy();
     expect(await fs.readFile(target, "utf-8")).toBe("x");
   });
+
+  it("refuses the write when the way back to its directory leads elsewhere", async () => {
+    // The walk up returns to the anchor by path; a directory swapped onto
+    // that path while it was away must not be the one written into.
+    const target = path.join(work, "new.txt");
+    const realChdir = process.chdir.bind(process);
+    let climbed = false;
+    let swapped = false;
+    vi.spyOn(process, "chdir").mockImplementation((directory) => {
+      if (directory === "..") climbed = true;
+      if (climbed && !swapped && directory === work) {
+        swapped = true;
+        fsSync.renameSync(work, `${work}.away`);
+        fsSync.mkdirSync(work);
+      }
+      realChdir(directory);
+    });
+    const result = await call(client, "write_file", {
+      path: target,
+      content: "x",
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `Access denied - a directory on the path changed during the operation: ${work}`,
+    );
+    expect(fsSync.existsSync(target)).toBe(false);
+    expect(fsSync.existsSync(path.join(`${work}.away`, "new.txt"))).toBe(false);
+  });
+
+  // Deep enough that a "../../.." path to the top would pass the OS's path
+  // limit (1024 on macOS, 4096 on Linux) while the directory's own path does
+  // not, with one-character components (2 characters each, 3 for "../").
+  const depth = { darwin: 400, linux: 1400 }[process.platform as string];
+  it.runIf(depth !== undefined)(
+    "writes in a directory too deep for a relative path to the top",
+    async () => {
+      const deep = path.join(work, ...new Array<string>(depth!).fill("d"));
+      await fs.mkdir(deep, { recursive: true });
+      const target = path.join(deep, "new.txt");
+      const result = await call(client, "write_file", {
+        path: target,
+        content: "x",
+      });
+      expect(result.isError).toBeFalsy();
+      expect(await fs.readFile(target, "utf-8")).toBe("x");
+    },
+  );
 });
