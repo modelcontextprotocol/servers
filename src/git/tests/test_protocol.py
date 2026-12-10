@@ -314,6 +314,34 @@ async def test_git_diff_honors_context_lines(repo: git.Repo):
     )
 
 
+@pytest.mark.parametrize(
+    ("tool", "args", "model"),
+    [
+        ("git_diff_unstaged", {}, "diff_unstagedArguments"),
+        ("git_diff_staged", {}, "diff_stagedArguments"),
+        ("git_diff", {"target": "HEAD"}, "diffArguments"),
+    ],
+)
+async def test_diff_tools_reject_negative_context_lines(
+    repo: git.Repo, tool: str, args: dict[str, str], model: str
+):
+    # #5861: git accepts a negative --unified and prints hunk headers whose
+    # line numbers point past the change. The schema's minimum makes
+    # MCPServer reject it before the tool runs.
+    root = root_of(repo)
+    (root / "test.txt").write_text(
+        "line 1\nline 2\nCHANGED\nline 4\nline 5\n", newline="\n"
+    )
+    result = await call(
+        None, tool, {"repo_path": str(root), "context_lines": -1, **args}
+    )
+    assert result["isError"] is True
+    assert result["content"][0]["text"].startswith(
+        f"Error executing tool {tool}: 1 validation error for {model}\n"
+        "context_lines\n  Input should be greater than or equal to 0"
+    )
+
+
 async def test_git_diff_unknown_target_is_error(repo: git.Repo):
     assert await call(
         None, "git_diff", {"repo_path": str(root_of(repo)), "target": "nope"}
