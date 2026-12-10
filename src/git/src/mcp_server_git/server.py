@@ -419,7 +419,13 @@ def git_add(repo: git.Repo, files: list[str]) -> str:
 
 
 def git_reset(repo: git.Repo) -> str:
-    repo.index.reset()
+    if repo.head.is_valid():
+        repo.index.reset()
+    else:
+        # Unborn branch (#5742): there is no HEAD tree to read back, so
+        # index.reset() fails. Resetting to nothing empties the index, as
+        # `git reset` does here; the working tree is not touched.
+        repo.git.read_tree("--empty")
     return "All staged changes reset"
 
 
@@ -691,6 +697,38 @@ def git_merge(
     )
 
 
+def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
+    """Resolve git_show's revision, taking `<rev>:<path>` paths as git does.
+
+    GitPython's `rev_parse` walks a `<rev>:<path>` path one name at a time, so
+    it refuses forms git accepts (#5863): a trailing slash (`HEAD:sub/`, as
+    git_show's own tree listing prints a directory) and a path relative to
+    the working tree's root (`HEAD:./`, `HEAD:./README.md`). When it refuses
+    a spec with a path, git's own rev-parse resolves it to an object id
+    instead, so git_show accepts exactly the paths git does. A spec git
+    refuses too raises GitPython's original error.
+    """
+    try:
+        return repo.rev_parse(revision)
+    except (ODBError, ValueError, KeyError) as error:
+        # BadName (an ODBError) for an unknown name; KeyError for a path not
+        # in the tree; ValueError for a spec GitPython cannot apply.
+        if ":" not in revision:
+            raise
+        try:
+            # The caller already refused a leading '-', so the spec cannot be
+            # read as an option.
+            sha = repo.git.rev_parse("--verify", "--quiet", revision)
+        except git.GitCommandError:
+            raise error from None
+        obj = repo.rev_parse(sha)
+        if isinstance(obj, git.Tree):
+            # A tree looked up by id carries no path, which GitPython needs
+            # to list its entries; git_show prints only their names.
+            return git.Tree(repo, obj.binsha, path="")
+        return obj
+
+
 def git_show(repo: git.Repo, revision: str) -> str:
     # Defense in depth: reject revisions starting with '-' to prevent flag injection,
     # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
@@ -698,7 +736,7 @@ def git_show(repo: git.Repo, revision: str) -> str:
         raise FlagInjectionError(
             f"Invalid revision: '{revision}' - cannot start with '-'"
         )
-    obj = repo.rev_parse(revision)
+    obj = _resolve_show_revision(repo, revision)
     if isinstance(obj, git.Blob):
         return obj.data_stream.read().decode("utf-8", errors="replace")
     if isinstance(obj, git.Tree):

@@ -165,6 +165,55 @@ export async function listValidatedDirectory(
 }
 
 /**
+ * What validatePath(path.join(validDirectory, entry.name), …, "read") returns,
+ * for an `entry` listed by listValidatedDirectory(validDirectory), computed
+ * without a filesystem call when the entry is not a link (#5825).
+ *
+ * validatePath resolves a path by walking it from its allowed directory with
+ * one lstat per component and a realpath at the end, which is what a link
+ * needs. A directory listing already holds the rest of the answer: the listed
+ * directory is a real path validatePath returned, the listing was anchored to
+ * it (readDirectoryInPlace), and the entry's own type is in the listing. An
+ * entry of a known type that is not a link is therefore the directory's real
+ * path plus its name as stored on disk, the string the walk would end at, so
+ * only the string checks validatePath makes on it run here (the path is valid
+ * UTF-8 and inside the allowed directories; on Windows, no component is a
+ * reserved device name or ends in a dot or a space). A link, or an entry the
+ * file system did not type (every is*() false), still goes through
+ * validatePath. An entry swapped for a link after the listing is no different
+ * from one swapped after validatePath: a directory is then listed anchored,
+ * which refuses it, and a file is only named.
+ */
+export async function validateListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<string> {
+  const entryPath = path.join(validDirectory, entry.name);
+  const typedNonLink =
+    !entry.isSymbolicLink() &&
+    (entry.isFile() ||
+      entry.isDirectory() ||
+      entry.isFIFO() ||
+      entry.isSocket() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice());
+  if (!typedNonLink) {
+    return validatePath(entryPath, allowedDirectories, "read");
+  }
+  assertRepresentableRequestPath(entryPath);
+  if (
+    !isPathWithinAllowedDirectories(
+      normalizePathFormat(entryPath),
+      allowedDirectories,
+    )
+  ) {
+    throw new OutsideAllowedDirectoriesError(entryPath, allowedDirectories);
+  }
+  return entryPath;
+}
+
+/**
  * A counter for a recursive walk: each call records one visited entry and
  * throws WalkLimitError once the walk has visited more than MAX_WALK_ENTRIES.
  */
@@ -1710,10 +1759,10 @@ export async function searchFilesWithValidation(
       // results as if they were complete.
       let validEntryPath: string;
       try {
-        validEntryPath = await validatePath(
-          fullPath,
+        validEntryPath = await validateListedEntry(
+          validPath,
+          entry,
           allowedDirectories,
-          "read",
         );
       } catch (error) {
         if (error instanceof FsTimeoutError) {

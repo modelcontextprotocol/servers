@@ -27,6 +27,7 @@ import {
   moveFile,
   // Search & filtering functions
   searchFilesWithValidation,
+  validateListedEntry,
   // File editing functions
   applyFileEdits,
   tailFile,
@@ -900,6 +901,24 @@ describe("Lib Functions", () => {
 
   describe("Search & Filtering Functions", () => {
     describe("searchFilesWithValidation", () => {
+      // An entry as the anchored listing types it. A plain file or directory
+      // is validated from the listing alone; a link, or an entry the file
+      // system did not type, goes through validatePath (#5825).
+      const listed = (
+        name: string,
+        kind: "file" | "directory" | "link" | "untyped",
+      ): Dirent =>
+        ({
+          name,
+          isFile: () => kind === "file",
+          isDirectory: () => kind === "directory",
+          isSymbolicLink: () => kind === "link",
+          isFIFO: () => false,
+          isSocket: () => false,
+          isBlockDevice: () => false,
+          isCharacterDevice: () => false,
+        }) as Dirent;
+
       beforeEach(() => {
         mockFs.realpath.mockImplementation(async (path: PathLike) =>
           path.toString(),
@@ -913,9 +932,9 @@ describe("Lib Functions", () => {
 
       it("excludes files matching exclude patterns", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "test.log", isDirectory: () => false },
-          { name: "node_modules", isDirectory: () => true },
+          listed("test.txt", "file"),
+          listed("test.log", "file"),
+          listed("node_modules", "directory"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -953,8 +972,9 @@ describe("Lib Functions", () => {
 
       it("handles validation errors during search", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "invalid_file.txt", isDirectory: () => false },
+          listed("test.txt", "file"),
+          // A link, so it is validated through realpath, which refuses it.
+          listed("invalid_file.txt", "link"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -994,9 +1014,9 @@ describe("Lib Functions", () => {
 
       it("handles complex exclude patterns with wildcards", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "test.backup", isDirectory: () => false },
-          { name: "important_test.js", isDirectory: () => false },
+          listed("test.txt", "file"),
+          listed("test.backup", "file"),
+          listed("important_test.js", "file"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -1026,6 +1046,70 @@ describe("Lib Functions", () => {
               ]
             : ["/allowed/dir/test.txt", "/allowed/dir/important_test.js"];
         expect(result).toEqual(expectedResults);
+      });
+
+      describe("validateListedEntry", () => {
+        const directory =
+          process.platform === "win32" ? "C:\\allowed\\dir" : "/allowed/dir";
+        const allowedDirs =
+          process.platform === "win32" ? ["C:\\allowed"] : ["/allowed"];
+
+        it.each(["file", "directory"] as const)(
+          "validates a listed %s from the listing, with no filesystem call",
+          async (kind) => {
+            mockFs.realpath.mockClear();
+            mockFs.lstat.mockClear();
+            await expect(
+              validateListedEntry(
+                directory,
+                listed("entry", kind),
+                allowedDirs,
+              ),
+            ).resolves.toBe(path.join(directory, "entry"));
+            expect(mockFs.realpath).not.toHaveBeenCalled();
+            expect(mockFs.lstat).not.toHaveBeenCalled();
+          },
+        );
+
+        it.each(["link", "untyped"] as const)(
+          "resolves a listed %s through validatePath",
+          async (kind) => {
+            mockFs.realpath.mockClear();
+            const entryPath = path.join(directory, "entry");
+            await expect(
+              validateListedEntry(
+                directory,
+                listed("entry", kind),
+                allowedDirs,
+              ),
+            ).resolves.toBe(entryPath);
+            expect(mockFs.realpath).toHaveBeenCalledWith(entryPath);
+          },
+        );
+
+        it("refuses a listed name that is not valid UTF-8", async () => {
+          await expect(
+            validateListedEntry(
+              directory,
+              listed("bad\uFFFD.txt", "file"),
+              allowedDirs,
+            ),
+          ).rejects.toThrow(/not valid UTF-8/);
+        });
+
+        it("refuses an entry of a directory outside the allowed directories", async () => {
+          const elsewhere =
+            process.platform === "win32" ? "C:\\elsewhere" : "/elsewhere";
+          await expect(
+            validateListedEntry(
+              elsewhere,
+              listed("a.txt", "file"),
+              allowedDirs,
+            ),
+          ).rejects.toThrow(
+            /^Access denied - path outside allowed directories/,
+          );
+        });
       });
     });
   });
