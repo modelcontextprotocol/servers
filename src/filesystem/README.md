@@ -317,7 +317,8 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - A subdirectory that cannot be read (no permission, say) is skipped, and the
     result says so: after the matches, a note that the search is incomplete
     lists each unreadable directory with its error code. Paths outside the
-    allowed directories are still skipped silently.
+    allowed directories are still skipped silently, including a subdirectory
+    replaced by a link to one while the search runs.
 
 - **directory_tree**
   - Get recursive JSON tree structure of directory contents

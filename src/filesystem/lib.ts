@@ -1774,21 +1774,38 @@ export async function searchFilesWithValidation(
 
   // `currentPath` is the path reported, built from the requested root;
   // `validPath` is what validatePath resolved it to, which the listing is
-  // anchored to.
+  // anchored to. Returns false when a subdirectory is skipped as validation
+  // would skip it (see below), so its caller drops it from the results too.
   async function search(currentPath: string, validPath: string) {
     let entries: Dirent[];
     try {
       entries = await listValidatedDirectory(validPath, true);
     } catch (error) {
       // The starting path failing is the request failing, and a timeout ends
-      // the whole search (see FsTimeoutError). A subdirectory that cannot be
-      // read is skipped, but reported to the caller, so the result never reads
-      // as complete when it is not (#5189).
+      // the whole search (see FsTimeoutError).
       if (currentPath === rootPath || error instanceof FsTimeoutError) {
         throw error;
       }
+      // A subdirectory was validated from its parent's listing
+      // (validateListedEntry), with no filesystem call, and the walk of its
+      // earlier siblings ran between that listing and this one. If it was
+      // replaced by a link in that time, the error of this listing describes
+      // the link's target (missing, a file, a directory), which may be
+      // outside the allowed directories (#5908). So it is validated in full
+      // now, only on this failure path: one validatePath refuses is skipped
+      // silently, as it would have been before the listing fast path (#5825).
+      try {
+        await validatePath(validPath, allowedDirectories, "read");
+      } catch (validationError) {
+        if (validationError instanceof FsTimeoutError) {
+          throw validationError;
+        }
+        return false;
+      }
+      // A subdirectory that cannot be read is skipped, but reported to the
+      // caller, so the result never reads as complete when it is not (#5189).
       onUnreadable?.(currentPath, error);
-      return;
+      return true;
     }
 
     for (const entry of entries) {
@@ -1822,14 +1839,23 @@ export async function searchFilesWithValidation(
       }
 
       // Use glob matching for the search pattern
-      if (minimatch(relativePath, pattern, { dot: true })) {
+      const matched = minimatch(relativePath, pattern, { dot: true });
+      if (matched) {
         results.push(fullPath);
       }
 
-      if (entry.isDirectory()) {
-        await search(fullPath, validEntryPath);
+      // A subdirectory refused when it is listed is skipped like any refused
+      // entry. Its listing added nothing, so its own match is still the last
+      // result.
+      if (
+        entry.isDirectory() &&
+        !(await search(fullPath, validEntryPath)) &&
+        matched
+      ) {
+        results.pop();
       }
     }
+    return true;
   }
 
   await search(rootPath, rootPath);
