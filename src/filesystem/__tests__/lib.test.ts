@@ -852,6 +852,7 @@ describe("Lib Functions", () => {
           "/test/source.txt",
           "/test/dest.txt",
           new Map(),
+          new Map(),
         );
       });
 

@@ -1043,6 +1043,7 @@ export async function moveFile(
           sourcePath,
           destinationPath,
           readOnlyDirectories.identities,
+          readOnlyDirectories.ancestors,
         );
       } catch (renameError) {
         // rename cannot cross a device boundary: copy, then remove (#5188).

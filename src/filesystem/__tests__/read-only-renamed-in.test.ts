@@ -279,3 +279,80 @@ describe("a read-only directory renamed into a validated path", () => {
     },
   );
 });
+
+describe("a read-only directory renamed onto move_file's source", () => {
+  it("refuses to move the read-only directory itself", async () => {
+    swapInReadOnlyWhenEntering(allowed);
+    const result = await call(client, "move_file", {
+      source: work,
+      destination: path.join(allowed, "moved"),
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `Access denied - read-only directory: ${work} is in ${readOnlyDir}`,
+    );
+    // Put back under the name it was found at, with nothing moved.
+    expect(fsSync.existsSync(path.join(allowed, "moved"))).toBe(false);
+    expect(await readOnlyContents()).toEqual(untouched);
+  });
+
+  it("refuses to move a directory that contains a read-only directory", async () => {
+    // A second server whose read-only directory is one level down, in box.
+    const box = path.join(allowed, "box");
+    const nested = path.join(box, "reference");
+    await fs.mkdir(nested, { recursive: true });
+    const record = await resolveReadOnlyDirectories([nested]);
+    const server = createServer([allowed], { readOnlyDirectories: record });
+    const other = new Client({ name: "fs-ro-box", version: "0.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      other.connect(clientTransport),
+    ]);
+    try {
+      const realChdir = process.chdir.bind(process);
+      let swapped = false;
+      vi.spyOn(process, "chdir").mockImplementation((directory) => {
+        if (!swapped && directory === allowed) {
+          swapped = true;
+          fsSync.renameSync(work, `${work}.away`);
+          fsSync.renameSync(box, work);
+        }
+        realChdir(directory);
+      });
+      const result = await call(other, "move_file", {
+        source: work,
+        destination: path.join(allowed, "moved"),
+      });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(
+        `Access denied - read-only directory: ${work} contains ${nested}`,
+      );
+      expect(fsSync.existsSync(path.join(work, "reference"))).toBe(true);
+    } finally {
+      await other.close();
+      await server.close();
+      await record.close();
+    }
+  });
+
+  it("says where the source was left when it cannot be put back", async () => {
+    swapInReadOnlyWhenEntering(allowed);
+    const realRename = fsSync.renameSync;
+    vi.spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+      if (String(from).startsWith(".mcp-") && to === "work") {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      }
+      realRename(from, to);
+    });
+    const result = await call(client, "move_file", {
+      source: work,
+      destination: path.join(allowed, "moved"),
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(
+      /is in .*; the source could not be put back and was left at \.mcp-[0-9a-f]+\.moving in /,
+    );
+  });
+});

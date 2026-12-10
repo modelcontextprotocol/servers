@@ -285,6 +285,40 @@ function refuseReadOnlyAnchor(
 }
 
 /**
+ * Refuse a move whose source, staged at `held` in the anchored source
+ * directory, is a read-only directory (`readOnly`) or contains one
+ * (`readOnlyAncestors`), as a directory renamed onto the validated source
+ * path would be (#5867). The source goes back under `name` first; if it
+ * cannot, the error says where it was left.
+ */
+function refuseReadOnlySource(
+  sourcePath: string,
+  staged: fs.BigIntStats,
+  held: string,
+  name: string,
+  readOnly: ReadOnlyIdentities,
+  readOnlyAncestors: ReadOnlyIdentities,
+): void {
+  if (staged.ino === 0n) return;
+  const identity = `${staged.dev}:${staged.ino}`;
+  const inside = readOnly.get(identity);
+  const above = readOnlyAncestors.get(identity);
+  if (inside === undefined && above === undefined) return;
+  const refusal =
+    inside !== undefined
+      ? readOnlyRefusal(sourcePath, "is in", inside)
+      : readOnlyRefusal(sourcePath, "contains", above as string);
+  try {
+    fs.renameSync(held, name);
+  } catch {
+    throw new Error(
+      `${refusal.message}; the source could not be put back and was left at ${held} in ${path.dirname(sourcePath)}`,
+    );
+  }
+  throw refusal;
+}
+
+/**
  * Run `action` with the working directory anchored at `directory`, and
  * restore the previous working directory afterwards.
  *
@@ -559,12 +593,15 @@ function isInsideSource(
  * exists, as missing.
  *
  * Both anchors are refused when they are, or are inside, a read-only
- * directory (#5867), before anything is renamed there.
+ * directory (#5867), before anything is renamed there, and so is a source
+ * that turns out, once staged, to be a read-only directory or to contain one
+ * (`readOnlyAncestors`): it is put back under its name first.
  */
 export function renameIntoDirectory(
   sourcePath: string,
   destinationPath: string,
   readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
+  readOnlyAncestors: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): void {
   const sourceDirectory = path.dirname(sourcePath);
   const name = path.basename(sourcePath);
@@ -585,7 +622,16 @@ export function renameIntoDirectory(
     } catch (error) {
       throw namingPath(error, name, sourcePath);
     }
-    return fs.lstatSync(held, { bigint: true });
+    const staged = fs.lstatSync(held, { bigint: true });
+    refuseReadOnlySource(
+      sourcePath,
+      staged,
+      held,
+      name,
+      readOnly,
+      readOnlyAncestors,
+    );
+    return staged;
   });
   const landing = stagingName();
   let landed = false;
@@ -1152,7 +1198,15 @@ export function createDirectoryInPlace(
       if (entered.dev !== expected.dev || entered.ino !== expected.ino) {
         throw directoryChangedError(step);
       }
-      refuseReadOnlyAnchor(directory, readOnly);
+      // Its parent's ancestry was checked at the anchor and at each step
+      // before it, so only the directory entered needs checking here.
+      const inside =
+        entered.ino === 0n
+          ? undefined
+          : readOnly.get(`${entered.dev}:${entered.ino}`);
+      if (inside !== undefined) {
+        throw readOnlyRefusal(directory, "is in", inside);
+      }
       if (!onWindows()) {
         const cwd = process.cwd();
         if (!isChildDirectory(cwd, current)) {
