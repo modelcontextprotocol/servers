@@ -14,6 +14,9 @@
 //   - an answer that is neither 200 nor 404 fails that entry without
 //     publishing it, and without stopping the others;
 //   - one refused entry does not stop the rest, and fails the job;
+//   - a package version npm or PyPI does not serve yet is waited for, and a
+//     refusal saying the registry cannot see it is retried, within one
+//     bounded budget; any other refusal is never retried (#5828);
 //   - an empty or malformed job output registers nothing;
 //   - the job's shape: the credential, the environment, its place after the
 //     package publish legs, no action and no checkout, and a publisher binary
@@ -88,24 +91,56 @@ function threeEntries() {
   };
 }
 
+const NPM_A = "https://registry.npmjs.org/@scope%2Fserver-a/1.0.0";
+const PYPI_B = "https://pypi.org/pypi/server-b/2026.1.2/json";
+
+/** The same three entries, `a` on npm and `b` on PyPI, as real ones are. */
+function entriesWithPackages() {
+  const entries = threeEntries();
+  entries.a.packages = [
+    { registryType: "npm", identifier: "@scope/server-a", version: "1.0.0" },
+  ];
+  entries.b.packages = [
+    { registryType: "pypi", identifier: "server-b", version: "2026.1.2" },
+  ];
+  return entries;
+}
+
+/** The refusal the MCP Registry gives while npm or PyPI lags (#5828). */
+const lagRefusal = (dir) =>
+  dir === "b"
+    ? "Error: publish failed: registry validation failed for package 0 (server-b): PyPI package 'server-b' exists, but version '2026.1.2' was not found (status: 404). A newly published release can take a moment to appear on PyPI. Wait and retry, or publish version '2026.1.2' before registering it"
+    : "Error: publish failed: registry validation failed for package 0 (@scope/server-a): NPM package '@scope/server-a' exists, but version '1.0.0' was not found (status: 404). A newly published release can take a moment to appear on the registry. Wait and retry, or publish version '1.0.0' before registering it";
+
 /**
- * Run the write step and then the publish step in a scratch directory.
+ * Run the write step and then the publish step in a scratch directory, under
+ * the shell GitHub Actions gives a `run` step (`bash -e -o pipefail`).
  *
  * `curl` is a stub that answers each registry lookup from `answers`, keyed by
  * the server's name: an HTTP status to print, or `"fail"` to exit non-zero the
- * way curl does when it cannot connect. `mcp-publisher` is a stub that logs
- * each call and fails a `publish` of any directory in `refuse`.
+ * way curl does when it cannot connect. A package URL on npm or PyPI answers
+ * 404 for its first `unserved[url]` lookups and 200 after. `mcp-publisher` is
+ * a stub that logs each call, fails a `publish` of any directory in `refuse`,
+ * and refuses the first `lag[dir]` publishes of a directory with the
+ * registry's "version not found" refusal. `sleep` is a stub that only logs, so
+ * `sleeps` is the waiting the step would have done.
  *
  * @param {object} options
  * @param {string} [options.entries] the `mcp_registry` output, as text
  * @param {Record<string, string>} [options.answers]
  * @param {string[]} [options.refuse]
- * @returns {{ write: number | null, publish: number | null, calls: string[], lookups: string[], stdout: string, stderr: string, dir: (file: string) => string | undefined }}
+ * @param {Record<string, number>} [options.unserved]
+ * @param {Record<string, number>} [options.lag]
+ * @param {number} [options.budget] REGISTRY_WAIT_SECONDS, if set
+ * @returns {{ write: number | null, publish: number | null, calls: string[], lookups: string[], sleeps: number[], stdout: string, stderr: string, dir: (file: string) => string | undefined }}
  */
 function run({
   entries = JSON.stringify(threeEntries()),
   answers = {},
   refuse = [],
+  unserved = {},
+  lag = {},
+  budget,
 } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "mcp-registry-job-"));
   try {
@@ -114,6 +149,10 @@ function run({
     const lookups = path.join(dir, "lookups.log");
     const calls = path.join(dir, "calls.log");
     // The URL is curl's last argument. The name in it is `%2F`-encoded.
+    const sleeps = path.join(dir, "sleeps.log");
+    // A counter per key, so a stub can answer differently on later calls.
+    const nth = (key) =>
+      `n=$(cat "${dir}/count-${key}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${dir}/count-${key}"`;
     const cases = Object.entries(answers)
       .map(([name, answer]) => {
         const pattern = `*/v0/servers/${name.replace("/", "%2F")}/versions/*`;
@@ -121,14 +160,32 @@ function run({
           ? `  ${pattern}) printf '000'; exit 7 ;;`
           : `  ${pattern}) printf '${answer}' ;;`;
       })
+      .concat(
+        Object.entries(unserved).map(
+          ([url, times], i) =>
+            `  "${url}") ${nth(`url${i}`)}; if [ "$n" -le ${times} ]; then printf '404'; else printf '200'; fi ;;`,
+        ),
+        [`  https://registry.npmjs.org/*|https://pypi.org/*) printf '200' ;;`],
+      )
       .join("\n");
     writeFileSync(
       path.join(bin, "curl"),
       `#!/bin/sh\nfor url; do :; done\necho "$url" >> "${lookups}"\ncase "$url" in\n${cases}\n  *) printf '404' ;;\nesac\n`,
     );
     chmodSync(path.join(bin, "curl"), 0o755);
+    writeFileSync(
+      path.join(bin, "sleep"),
+      `#!/bin/sh\necho "$1" >> "${sleeps}"\n`,
+    );
+    chmodSync(path.join(bin, "sleep"), 0o755);
     const refused = refuse
       .map((d) => `  "publish entries/${d}/server.json") exit 1 ;;`)
+      .concat(
+        Object.entries(lag).map(
+          ([d, times]) =>
+            `  "publish entries/${d}/server.json") ${nth(`lag-${d}`)}; if [ "$n" -le ${times} ]; then echo "${lagRefusal(d)}" >&2; exit 1; fi ;;`,
+        ),
+      )
       .join("\n");
     writeFileSync(
       path.join(dir, "mcp-publisher"),
@@ -141,22 +198,21 @@ function run({
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
       ENTRIES: entries,
     };
+    if (budget === undefined) delete env.REGISTRY_WAIT_SECONDS;
+    else env.REGISTRY_WAIT_SECONDS = String(budget);
     const options = { cwd: dir, encoding: "utf8", env };
-    const write = spawnSync(
-      "bash",
-      ["-e", "-c", step(WRITE_STEP).run],
-      options,
-    );
+    const shell = ["-e", "-o", "pipefail", "-c"];
+    const write = spawnSync("bash", [...shell, step(WRITE_STEP).run], options);
     const publish =
       write.status === 0
-        ? spawnSync("bash", ["-e", "-c", step(PUBLISH_STEP).run], options)
+        ? spawnSync("bash", [...shell, step(PUBLISH_STEP).run], options)
         : { status: null, stdout: "", stderr: "" };
     const lines = (file) =>
       existsSync(file)
         ? readFileSync(file, "utf8").split("\n").filter(Boolean)
         : [];
     const files = new Map(
-      ["plan.tsv", "entries/a/server.json"].map((f) => [
+      ["plan.tsv", "packages.tsv", "entries/a/server.json"].map((f) => [
         f,
         existsSync(path.join(dir, f))
           ? readFileSync(path.join(dir, f), "utf8")
@@ -168,6 +224,7 @@ function run({
       publish: publish.status,
       calls: lines(calls),
       lookups: lines(lookups),
+      sleeps: lines(sleeps).map(Number),
       stdout: write.stdout + publish.stdout,
       stderr: write.stderr + publish.stderr,
       dir: (file) => files.get(file),
@@ -190,6 +247,13 @@ bashTest("write: one server.json per entry, and a plan naming each", () => {
     JSON.parse(result.dir("entries/a/server.json")),
     threeEntries().a,
   );
+});
+
+bashTest("write: each package's version URL on npm or PyPI, per server", () => {
+  const result = run({ entries: JSON.stringify(entriesWithPackages()) });
+  assert.equal(result.write, 0, result.stderr);
+  assert.equal(result.dir("packages.tsv"), `a\t${NPM_A}\nb\t${PYPI_B}\n`);
+  assert.equal(run().dir("packages.tsv"), "");
 });
 
 bashTest("write: the entries the repository records pass its checks", () => {
@@ -217,6 +281,26 @@ for (const [name, entries] of [
   ],
   ["an entry with no name", JSON.stringify({ a: { version: "1.0.0" } })],
   ["an entry with no version", JSON.stringify({ a: { name: A } })],
+  [
+    "a package on a registry the job cannot wait for",
+    JSON.stringify({
+      a: {
+        name: A,
+        version: "1.0.0",
+        packages: [{ registryType: "oci", identifier: "x" }],
+      },
+    }),
+  ],
+  [
+    "a package identifier that would change its URL",
+    JSON.stringify({
+      a: {
+        name: A,
+        version: "1.0.0",
+        packages: [{ registryType: "npm", identifier: "a/../../b" }],
+      },
+    }),
+  ],
   [
     "a version that would change the lookup URL",
     JSON.stringify({ a: { name: A, version: "1.0.0/../../x" } }),
@@ -314,11 +398,132 @@ bashTest(
   },
 );
 
+bashTest(
+  "publish: a refused entry is not retried, and nothing waits on it",
+  () => {
+    const result = run({ refuse: ["b"], budget: 600 });
+    assert.equal(result.publish, 1);
+    assert.equal(
+      result.calls.filter((c) => c === "publish entries/b/server.json").length,
+      1,
+    );
+    assert.deepEqual(result.sleeps, []);
+  },
+);
+
+bashTest(
+  "publish: package versions npm and PyPI do not serve yet are waited for first (#5828)",
+  () => {
+    const result = run({
+      entries: JSON.stringify(entriesWithPackages()),
+      unserved: { [NPM_A]: 2, [PYPI_B]: 1 },
+    });
+    assert.equal(result.publish, 0, result.stderr);
+    // 10s, then 20s: b is served on the second look, a on the third.
+    assert.deepEqual(result.sleeps, [10, 20]);
+    assert.deepEqual(
+      result.lookups.filter((u) => u === NPM_A || u === PYPI_B),
+      [NPM_A, PYPI_B, NPM_A, PYPI_B, NPM_A],
+    );
+    assert.deepEqual(result.calls, [
+      "login github-oidc",
+      "publish entries/a/server.json",
+      "publish entries/b/server.json",
+      "publish entries/c/server.json",
+    ]);
+  },
+);
+
+for (const [registry, dir] of [
+  ["npm", "a"],
+  ["PyPI", "b"],
+])
+  bashTest(
+    `publish: the registry's "version not found on ${registry}" refusal is retried (#5828)`,
+    () => {
+      const result = run({
+        entries: JSON.stringify(entriesWithPackages()),
+        lag: { [dir]: 2 },
+      });
+      assert.equal(result.publish, 0, result.stderr);
+      assert.deepEqual(result.sleeps, [15, 30]);
+      // Each retry logs in again first: the registry's token lasts five
+      // minutes and the publisher does not refresh it.
+      const publish = `publish entries/${dir}/server.json`;
+      const others = ["a", "b", "c"]
+        .filter((d) => d !== dir)
+        .map((d) => `publish entries/${d}/server.json`);
+      assert.deepEqual(result.calls, [
+        "login github-oidc",
+        ...(dir === "b" ? [others[0]] : []),
+        publish,
+        "login github-oidc",
+        publish,
+        "login github-oidc",
+        publish,
+        ...(dir === "b" ? [others[1]] : others),
+      ]);
+      assert.match(result.stdout, new RegExp(`Registered src/${dir}\\.`));
+    },
+  );
+
+bashTest(
+  "publish: a lag that outlasts the budget fails that entry alone",
+  () => {
+    const result = run({
+      entries: JSON.stringify(entriesWithPackages()),
+      lag: { a: 100 },
+      budget: 100,
+    });
+    assert.equal(result.publish, 1);
+    // 15 + 30 + 60 would pass 100, so the third retry is never slept.
+    assert.deepEqual(result.sleeps, [15, 30]);
+    assert.ok(result.sleeps.reduce((x, y) => x + y, 0) <= 100);
+    assert.match(
+      result.stdout,
+      /::error::The MCP Registry still could not see src\/a's package at 1\.0\.0 after waiting 45s/,
+    );
+    assert.match(result.stdout, /Registered src\/b\./);
+    assert.match(result.stdout, /Registered src\/c\./);
+  },
+);
+
+bashTest(
+  "publish: an unserved version does not wait past the budget, and its refusal fails",
+  () => {
+    const result = run({
+      entries: JSON.stringify(entriesWithPackages()),
+      unserved: { [NPM_A]: 1000 },
+      lag: { a: 1000 },
+      budget: 100,
+    });
+    assert.equal(result.publish, 1);
+    // 10 + 20 + 40 = 70 waiting to be served, where the next 60 would pass
+    // 100; then one 15s retry of the refusal, where the next 30 would pass it.
+    assert.deepEqual(result.sleeps, [10, 20, 40, 15]);
+    assert.match(
+      result.stdout,
+      /::error::The MCP Registry still could not see src\/a's package at 1\.0\.0 after waiting 85s/,
+    );
+    assert.match(result.stdout, /Registered src\/b\./);
+  },
+);
+
 test("shape: the job holds the credential and waits for the release environment", () => {
   const job = registryJob();
   assert.deepEqual(job.permissions, { "id-token": "write" });
   assert.equal(job.environment, "release");
   assert.equal(typeof job["timeout-minutes"], "number");
+});
+
+test("shape: the publish step's wait budget sits well inside the job's timeout (#5828)", () => {
+  const budget = Number(step(PUBLISH_STEP).env.REGISTRY_WAIT_SECONDS);
+  assert.ok(Number.isInteger(budget) && budget > 0, "no wait budget is set");
+  // Five minutes to spare for the lookups, the downloads and the publishes.
+  assert.ok(
+    budget + 300 <= registryJob()["timeout-minutes"] * 60,
+    `a ${budget}s budget leaves too little of the job's timeout`,
+  );
 });
 
 test("shape: it runs after both sets of package publish legs, whatever their result", () => {
@@ -372,6 +577,19 @@ test("shape: the publisher is pinned by release and checksum, verified before it
     "the archive must be checked before it is unpacked",
   );
   assert.match(script, /\$MCP_PUBLISHER_SHA256 {2}\$ARCHIVE/);
+});
+
+test("shape: each npm or PyPI lookup is bounded in time (#5828)", () => {
+  const probes = step(PUBLISH_STEP).run.match(/curl [^\n]*"\$url"\)" = 200/g);
+  assert.ok(probes?.length, "the publish step no longer probes npm or PyPI");
+  for (const probe of probes) {
+    assert.match(probe, /--connect-timeout \d+/);
+    assert.match(probe, /--max-time \d+/);
+  }
+  assert.match(
+    step(PUBLISH_STEP).run,
+    /\$\(\(SECONDS \+ \$1\)\) -le "\$budget"/,
+  );
 });
 
 test("shape: the download comes first, and the only login is github-oidc", () => {
