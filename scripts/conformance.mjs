@@ -208,47 +208,68 @@ const FAILING = new Set(["FAILURE", "WARNING"]);
 
 /**
  * Read the checks the suite wrote, one `server-<scenario>-<timestamp>`
- * directory per scenario, each holding `checks.json`.
+ * directory per scenario, each holding `checks.json`. A scenario directory
+ * with no readable `checks.json` (a scenario that threw) is recorded as
+ * `null`, which the audit fails: the suite never judges an unscored
+ * scenario's exception, so skipping it here would let one pass silently.
  *
  * @param {string} dir the run's `--output-dir`
- * @returns {Map<string, { id: string, status: string }[]>} by scenario
+ * @returns {Map<string, { id: string, status: string }[] | null>} by scenario
  */
 export function readResults(dir) {
   const results = new Map();
   if (!existsSync(dir)) return results;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const match = /^server-(.+)-\d{4}-\d{2}-\d{2}T[\d-]+Z$/.exec(entry.name);
-    const file = path.join(dir, entry.name, "checks.json");
-    if (!entry.isDirectory() || !match || !existsSync(file)) continue;
-    results.set(match[1], JSON.parse(readFileSync(file, "utf8")));
+    if (!entry.isDirectory() || !match) continue;
+    let checks = null;
+    try {
+      const parsed = JSON.parse(
+        readFileSync(path.join(dir, entry.name, "checks.json"), "utf8"),
+      );
+      if (Array.isArray(parsed)) checks = parsed;
+    } catch {
+      // Missing or unreadable: recorded as null, and failed by the audit.
+    }
+    results.set(match[1], checks);
   }
   return results;
 }
 
 /**
  * Judge every scenario a run reported against the baseline, scored or not.
+ * A scenario that wrote no checks is a failure no baseline can excuse.
  *
- * @param {Map<string, { id: string, status: string }[]>} results by scenario
+ * @param {Map<string, { id: string, status: string }[] | null>} results by scenario
  * @param {string[]} entries `<scenario>:<check-id>`
  * @returns {{ unexpected: string[], stale: string[] }}
  */
 export function auditResults(results, entries) {
   const listed = new Set(entries);
   const unexpected = [];
-  for (const [scenario, checks] of results)
+  for (const [scenario, checks] of results) {
+    if (checks === null) {
+      unexpected.push(
+        `${scenario} (it wrote no checks.json; the scenario threw)`,
+      );
+      continue;
+    }
     for (const check of checks) {
       const key = `${scenario}:${check.id}`;
       if (FAILING.has(check.status) && !listed.has(key))
         unexpected.push(`${key} (${check.status})`);
     }
+  }
   const stale = [];
   for (const entry of entries) {
     const [scenario, id] = entry.split(":");
-    const checks = results.get(scenario);
-    if (!checks) {
+    if (!results.has(scenario)) {
       stale.push(`${entry} (the scenario did not run)`);
       continue;
     }
+    const checks = results.get(scenario);
+    // Already failed above as a scenario that wrote no checks.
+    if (checks === null) continue;
     const statuses = checks.filter((c) => c.id === id).map((c) => c.status);
     // Absent or skipped: not reached, which the suite tolerates too.
     const reached = statuses.filter((st) => st !== "SKIPPED");
@@ -346,7 +367,12 @@ async function startServer(server, transport, dir) {
         child.once("spawn", resolve);
       });
       await waitForListen(port, child, tail);
-      return { child, url: `http://127.0.0.1:${port}${MCP_PATH}`, tail };
+      return {
+        child,
+        url: `http://127.0.0.1:${port}${MCP_PATH}`,
+        tail,
+        output: () => output,
+      };
     } catch (err) {
       // Give a child that is on its way down a moment to say why.
       if (child.exitCode === null && child.signalCode === null)
@@ -382,6 +408,25 @@ export async function runOne(target, revision, suiteBin) {
     };
 
   const server = SERVERS.find((s) => s.name === target.name);
+  for (let attempt = 1; ; attempt += 1) {
+    const verdict = await runAttempt(server, target, revision, suiteBin);
+    if (!verdict.portLost) return verdict;
+    if (attempt >= PORT_ATTEMPTS)
+      return {
+        ok: false,
+        report: `the server lost its port to another process ${PORT_ATTEMPTS} times:\n${verdict.report}`,
+      };
+  }
+}
+
+/**
+ * One launch and suite run. `portLost` means the server exited during the
+ * run because another process held its port: `waitForListen` can reach that
+ * other listener before our child fails to bind, and then the suite judged
+ * the wrong server, so the attempt is discarded and retried on a fresh port.
+ */
+async function runAttempt(server, target, revision, suiteBin) {
+  const baseline = path.join(repoRoot, baselinePath(target.name, revision));
   const scratch = mkdtempSync(path.join(tmpdir(), "mcp-conformance-"));
   let started;
   try {
@@ -399,6 +444,14 @@ export async function runOne(target, revision, suiteBin) {
       ],
       { cwd: scratch },
     );
+    // A server that is gone was not what the suite talked to, or not all of
+    // the time: its verdict is no verdict.
+    if (started.child.exitCode !== null || started.child.signalCode !== null)
+      return {
+        ok: false,
+        portLost: isPortTaken(started.output()),
+        report: `the server exited during the run (${started.child.exitCode ?? started.child.signalCode})\n--- server output ---\n${started.tail()}`,
+      };
     const { unexpected, stale } = auditResults(
       readResults(path.join(scratch, "results")),
       baselineEntries(readFileSync(baseline, "utf8")),

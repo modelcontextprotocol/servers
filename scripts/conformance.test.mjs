@@ -127,6 +127,16 @@ describe("auditResults", () => {
     ]);
   });
 
+  it("fails a scenario that wrote no checks, listed or not (#5899 review)", () => {
+    const threw = new Map([["tasks-lifecycle", null]]);
+    assert.deepEqual(auditResults(threw, ["tasks-lifecycle:x"]), {
+      unexpected: [
+        "tasks-lifecycle (it wrote no checks.json; the scenario threw)",
+      ],
+      stale: [],
+    });
+  });
+
   it("fails an entry that passes, or whose scenario did not run", () => {
     assert.deepEqual(
       auditResults(results, [
@@ -161,13 +171,29 @@ describe("readResults", () => {
         "server-input-required-result-multi-round-2026-12-10T05-23-12-095Z",
         [{ id: "r1", status: "FAILURE" }],
       );
-      // Neither is a scenario's result directory.
+      // Not a scenario's result directory.
       write("unrelated", [{ id: "x", status: "FAILURE" }]);
+      // A scenario that threw before writing its checks, and one whose
+      // checks are unreadable: both recorded, as null.
       mkdirSync(path.join(dir, "server-ping-2026-12-10T05-23-06-081Z"));
-      assert.deepEqual([...readResults(dir).keys()].sort(), [
+      mkdirSync(path.join(dir, "server-caching-2026-12-10T05-23-06-081Z"));
+      writeFileSync(
+        path.join(
+          dir,
+          "server-caching-2026-12-10T05-23-06-081Z",
+          "checks.json",
+        ),
+        "{",
+      );
+      const results = readResults(dir);
+      assert.deepEqual([...results.keys()].sort(), [
+        "caching",
         "input-required-result-multi-round",
+        "ping",
         "tools-list",
       ]);
+      assert.equal(results.get("ping"), null);
+      assert.equal(results.get("caching"), null);
       assert.equal(readResults(path.join(dir, "missing")).size, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
