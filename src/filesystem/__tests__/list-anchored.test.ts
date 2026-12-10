@@ -2,8 +2,10 @@
 // directory validation resolved, as every read and write is
 // (pinned-directory.ts). The swap an attacker would race is staged
 // deterministically, as read-anchored.test.ts stages it: right after
-// validation realpath's a directory the tool is about to list, that directory
-// is swapped for a symlink to a directory outside the allowed one. Each
+// validation realpath's a directory the tool is about to list (or, for a
+// subdirectory validated from its parent's listing, right after that
+// listing), that directory is swapped for a symlink to a directory outside
+// the allowed one. Each
 // listing must then refuse rather than return the outside directory's entry
 // names. Before listings were anchored, each of these returned them.
 //
@@ -74,6 +76,36 @@ function swapAfterRealpath(): void {
   });
 }
 
+/**
+ * Swap `flip` for a link to `outside`, once, right after the anchored listing
+ * of `dir` that names it. search_files validates a listed plain directory
+ * from that listing, with no realpath to stage the swap after (#5825), so
+ * this is the last moment before it lists the directory in turn.
+ */
+function swapAfterListingParent(): void {
+  const realReaddirSync = fsSync.readdirSync.bind(fsSync) as (
+    target: fsSync.PathLike,
+    ...rest: unknown[]
+  ) => unknown;
+  let swapped = false;
+  vi.spyOn(fsSync, "readdirSync").mockImplementation(((
+    target: fsSync.PathLike,
+    ...rest: unknown[]
+  ) => {
+    const listed = realReaddirSync(target, ...rest);
+    if (
+      !swapped &&
+      String(target) === "." &&
+      process.cwd().toLowerCase() === dir.toLowerCase()
+    ) {
+      swapped = true;
+      fsSync.renameSync(flip, flipReal);
+      fsSync.symlinkSync(outside, flip, "junction");
+    }
+    return listed;
+  }) as typeof fsSync.readdirSync);
+}
+
 const DIRECTORY_CHANGED =
   /Access denied - a directory on the path changed during the operation/;
 
@@ -100,7 +132,7 @@ describe("a listed directory swapped for a link after validation", () => {
   });
 
   it("search_files does not search a subdirectory through it, and says so", async () => {
-    swapAfterRealpath();
+    swapAfterListingParent();
     const result = await call(client, "search_files", {
       path: dir,
       pattern: "**",
