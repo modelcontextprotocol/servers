@@ -337,14 +337,19 @@ describe("a read-only directory renamed onto move_file's source", () => {
     }
   });
 
-  it("says where the source was left when it cannot be put back", async () => {
+  it("leaves the source staged, never over what took its name", async () => {
+    // Another (empty) directory takes the source's name once it is staged.
+    const other = path.join(allowed, "other");
+    await fs.mkdir(other);
     swapInReadOnlyWhenEntering(allowed);
     const realRename = fsSync.renameSync;
+    let taken = false;
     vi.spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
-      if (String(from).startsWith(".mcp-") && to === "work") {
-        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-      }
       realRename(from, to);
+      if (!taken && from === "work" && String(to).startsWith(".mcp-")) {
+        taken = true;
+        realRename(other, work);
+      }
     });
     const result = await call(client, "move_file", {
       source: work,
@@ -354,6 +359,8 @@ describe("a read-only directory renamed onto move_file's source", () => {
     expect(textOf(result)).toMatch(
       /is in .*; the source could not be put back and was left at \.mcp-[0-9a-f]+\.moving in /,
     );
+    // What took the name is still there, untouched.
+    expect(fsSync.readdirSync(work)).toEqual([]);
   });
 
   it("refuses to move onto an empty read-only directory put at the destination", async () => {

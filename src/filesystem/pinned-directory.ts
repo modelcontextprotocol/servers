@@ -288,8 +288,8 @@ function refuseReadOnlyAnchor(
  * Refuse a move whose source, staged at `held` in the anchored source
  * directory, is a read-only directory (`readOnly`) or contains one
  * (`readOnlyAncestors`), as a directory renamed onto the validated source
- * path would be (#5867). The source goes back under `name` first; if it
- * cannot, the error says where it was left.
+ * path would be (#5867). The source goes back under `name` first, unless
+ * something took that name meanwhile; then the error says where it was left.
  */
 function refuseReadOnlySource(
   sourcePath: string,
@@ -308,9 +308,8 @@ function refuseReadOnlySource(
     inside !== undefined
       ? readOnlyRefusal(sourcePath, "is in", inside)
       : readOnlyRefusal(sourcePath, "contains", above as string);
-  try {
-    fs.renameSync(held, name);
-  } catch {
+  // Never over something that took the name meanwhile (returnStaged).
+  if (!returnStaged(held, name)) {
     throw new Error(
       `${refusal.message}; the source could not be put back and was left at ${held} in ${path.dirname(sourcePath)}`,
     );
