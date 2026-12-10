@@ -341,9 +341,16 @@ export function resolveBase(base, env = process.env) {
   if (base) return git("rev-parse", "--verify", `${base}^{commit}`);
   try {
     git("rev-parse", "--verify", DEFAULT_BASE_BRANCH);
-  } catch {
+  } catch (err) {
+    // Lead with what git said (#5636): a ref that was never fetched, a
+    // directory that is not a repository, dubious ownership and a missing git
+    // binary all fail here, and only the first is fixed by a fetch. Every
+    // caller prints `message` alone, so the diagnostic goes in it, not only in
+    // `cause`.
+    const said = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `${DEFAULT_BASE_BRANCH} is not available to compare against. Run \`git fetch origin v2/main\`, or name a base with --base <ref>.`,
+      `${said.trim()}\n${DEFAULT_BASE_BRANCH} is not available to compare against. If the ref is only missing, run \`git fetch origin v2/main\`; otherwise fix the git error above, or name a base with --base <ref>.`,
+      { cause: err },
     );
   }
   return git("merge-base", "HEAD", DEFAULT_BASE_BRANCH);
