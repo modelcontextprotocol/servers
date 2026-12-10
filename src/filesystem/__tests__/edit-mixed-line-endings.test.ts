@@ -147,4 +147,29 @@ describe("edit_file on a file with mixed line endings", () => {
     await edit("one\ntwo\n", "ONE");
     expect(await bytes()).toBe("head\r\n  ONEtail\r\nend\n");
   });
+
+  it("leaves the file byte for byte unchanged on a multi-line no-op edit", async () => {
+    await fs.writeFile(file, "x\r\ny\nz\n");
+    await edit("x\ny", "x\ny");
+    expect(await bytes()).toBe("x\r\ny\nz\n");
+  });
+
+  it("leaves a whitespace-tolerant multi-line no-op byte for byte unchanged", async () => {
+    await fs.writeFile(file, "  x\r\n  y\nz\n");
+    await edit("x\ny", "x\ny");
+    expect(await bytes()).toBe("  x\r\n  y\nz\n");
+  });
+
+  it("keeps the breaks of a line-for-line replacement", async () => {
+    await fs.writeFile(file, "a\nb\r\nc\nd\n");
+    await edit("b\nc", "B\nC");
+    expect(await bytes()).toBe("a\nB\r\nC\nd\n");
+  });
+
+  it("applies an edit that adds a very large number of lines", async () => {
+    await fs.writeFile(file, "a\r\nmarker\nb\r\n");
+    const added = "x\n".repeat(200000);
+    await edit("marker\n", added);
+    expect(await bytes()).toBe(`a\r\n${"x\r\n".repeat(200000)}b\r\n`);
+  });
 });

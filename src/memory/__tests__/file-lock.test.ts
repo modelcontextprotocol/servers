@@ -439,35 +439,25 @@ describe("withFileLock", () => {
   }, 30_000);
 
   it("stops refreshing a lock that was broken and re-taken while it ran (#5418)", async () => {
-    // Heartbeat every 100 ms, wide enough that the replacement below finishes
-    // before the next beat; the operation outlives several beats.
+    // The heartbeat's interval is fake and fires only when the test advances
+    // it, so each beat runs alone and is waited for (#5848). With a real
+    // 100 ms interval, a loaded Windows runner could start the second beat
+    // while the first was still refreshing: that beat's read of the token
+    // was counted before the retake, the count was then reset, and the beat
+    // read the new owner's token and stopped the heartbeat, leaving no later
+    // read for the wait to see. Timeouts stay real, so the lock is acquired
+    // and released as usual. Each wait gives up after 10 s of real time, so a
+    // heartbeat that does not do its part fails the test by name.
     const opts = { staleMs: 200, timeoutMs: 5_000, retryMs: 5 };
     const old = new Date(Date.now() - 60_000);
-    let replaced!: () => void;
-    const replacement = new Promise<void>((resolve) => (replaced = resolve));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     // The heartbeat refreshes through one open handle on POSIX (handle.readFile
     // + handle.utimes) and by name on Windows (fs.readFile + fs.utimes by
-    // path), so both are observed. lockReads counts the token read a refresh
-    // makes; refreshes counts the touch it makes. The retake is injected on the
-    // first refresh, whichever path makes it.
+    // path), so both are observed. lockReads counts the token reads of the
+    // lock; refreshes counts the touches a refresh makes.
     let lockReads = 0;
     let refreshes = 0;
-    let retaken = false;
     const realFsUtimes = fs.utimes.bind(fs);
-    // Our first heartbeat refreshes our own lock; right after it, another
-    // process breaks the lock as stale and re-takes it with its own token.
-    // Reads are counted from just after that refresh (reset below), so the
-    // next beat's read of the new token is what the wait sees (#5634).
-    const onRefresh = async () => {
-      refreshes++;
-      if (!retaken) {
-        retaken = true;
-        lockReads = 0;
-        await fs.writeFile(lockPath, "someone else");
-        await realFsUtimes(lockPath, old, old);
-        replaced();
-      }
-    };
     const realOpen = fs.open.bind(fs);
     vi.spyOn(fs, "open").mockImplementation((async (
       ...args: Parameters<typeof fs.open>
@@ -482,7 +472,7 @@ describe("withFileLock", () => {
         const realUtimes = handle.utimes.bind(handle);
         handle.utimes = (async (...a: Parameters<typeof handle.utimes>) => {
           await realUtimes(...a);
-          await onRefresh();
+          refreshes++;
         }) as typeof handle.utimes;
       }
       return handle;
@@ -497,30 +487,45 @@ describe("withFileLock", () => {
       return realFsReadFile(...args);
     }) as typeof fs.readFile);
     vi.spyOn(fs, "utimes").mockImplementation(async (...args) => {
+      await realFsUtimes(...args);
       if (args[0] === lockPath) {
-        await realFsUtimes(...args);
-        await onRefresh();
-        return;
+        refreshes++;
       }
-      return realFsUtimes(...args);
     });
+    const until = async (what: string, done: () => boolean) => {
+      // performance.now is not faked, so this bound is real time.
+      const giveUpAt = performance.now() + 10_000;
+      while (!done()) {
+        if (performance.now() > giveUpAt) {
+          throw new Error(`Gave up waiting for ${what}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+    };
 
     await withFileLock(
       lockPath,
       async () => {
-        await replacement;
-        // Only the first heartbeat, on our own lock, refreshes the file: the
-        // next one reads the new owner's token and stops the interval, so the
-        // beats after it do not even reach the touch. The next beat is waited
-        // for rather than timed, so a slow runner only makes this take longer.
-        await vi.waitFor(() => expect(lockReads).toBeGreaterThan(0), {
-          timeout: 5_000,
-          interval: 10,
+        // The heartbeat is the only interval running.
+        expect(vi.getTimerCount()).toBe(1);
+        // The first beat refreshes our own lock.
+        vi.advanceTimersByTime(opts.staleMs / 2);
+        await until("the first beat to refresh the lock", () => {
+          return refreshes === 1;
         });
-        expect(refreshes).toBe(1);
+        // Then another process breaks the lock as stale and re-takes it with
+        // its own token.
+        await fs.writeFile(lockPath, "someone else");
+        await realFsUtimes(lockPath, old, old);
+        // The next beat reads the new owner's token and stops the heartbeat
+        // for good, without touching the file.
         const reads = lockReads;
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        expect(lockReads).toBe(reads);
+        vi.advanceTimersByTime(opts.staleMs / 2);
+        await until("the heartbeat to stop", () => {
+          return vi.getTimerCount() === 0;
+        });
+        expect(lockReads).toBe(reads + 1);
+        expect(refreshes).toBe(1);
       },
       opts,
     );
@@ -529,7 +534,7 @@ describe("withFileLock", () => {
     expect(await fs.readFile(lockPath, "utf-8")).toBe("someone else");
     const { mtimeMs } = await fs.stat(lockPath);
     expect(mtimeMs).toBeLessThan(Date.now() - 30_000);
-  });
+  }, 30_000);
 
   it("removes the lock it created when writing it fails", async () => {
     const realOpen = fs.open;
@@ -845,6 +850,18 @@ describe("withFileLock", () => {
       vi.spyOn(process, "platform", "get").mockReturnValue("win32");
       const restores = stageSuccessorAndFailRestore(Infinity, "EPERM");
       const operation = vi.fn(async () => "ran");
+      // restoreLock starts no attempt once staleMs / 2 (25 ms here) has passed
+      // since the guard was taken, so the test drives the clock rather than
+      // racing it (#5819). With real time, a loaded Windows runner, whose
+      // timers fire on a ~15.6 ms tick, spent the whole window on the first
+      // refused attempt and its pause, and the loop ended after one. Here the
+      // clock stands still until the second attempt has been refused, then
+      // moves well past the window, so the loop ends on its deadline after
+      // exactly two attempts, however long each took.
+      const frozenAt = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() =>
+        restores() < 2 ? frozenAt : frozenAt + 60_000,
+      );
 
       const error: unknown = await withFileLock(lockPath, operation, {
         staleMs: 50,
@@ -860,7 +877,7 @@ describe("withFileLock", () => {
         "EPERM",
       );
       expect(operation).not.toHaveBeenCalled();
-      expect(restores()).toBeGreaterThan(1);
+      expect(restores()).toBe(2);
       expect(heldLockPaths()).toEqual([]);
       expect(await exists(guardPath())).toBe(false);
     });
