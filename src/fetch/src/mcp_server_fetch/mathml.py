@@ -25,7 +25,9 @@
 # `<mtext>` keeps a space at its edges (`x if y`). An equation gets a space
 # between it and the nearest visible neighbour it would otherwise run into
 # (two display equations `1/2` and `1/4`, or a number before one), however
-# much empty markup lies between them.
+# much empty markup or inline markup lies between them. A fraction drawn
+# with no line (`linethickness="0"`, a binomial coefficient) is `5 atop 2`,
+# not a division.
 
 from __future__ import annotations
 
@@ -79,6 +81,14 @@ def _join(parts: list[_Rendered]) -> _Rendered:
     return _Rendered(out, len(parts) == 1 and parts[0].token)
 
 
+def _no_line(fraction: Tag) -> bool:
+    """Whether ``fraction`` is drawn with no line (``linethickness`` zero)."""
+    thickness = str(fraction.get("linethickness", "")).strip().lower()
+    return re.fullmatch(r"0*\.?0*([a-z]+|%)?", thickness) is not None and any(
+        c == "0" for c in thickness
+    )
+
+
 def _render(node: Tag) -> _Rendered:
     """The MathML element ``node`` as linear text."""
     name = node.name
@@ -95,6 +105,10 @@ def _render(node: Tag) -> _Rendered:
     parts = [_render(child) for child in node.children if isinstance(child, Tag)]
     o = [_operand(p) for p in parts]
     # A layout element with too few children is malformed: read as a row.
+    if name == "mfrac" and len(o) >= 2 and _no_line(node):
+        # A fraction drawn without its line is a stacked pair, not a
+        # division: a binomial coefficient, say. TeX's word for it.
+        return _Rendered(f"{o[0]} atop {o[1]}", False)
     if name == "mfrac" and len(o) >= 2:
         return _Rendered(f"{o[0]}/{o[1]}", False)
     if name in ("msup", "mover") and len(o) >= 2:
@@ -123,23 +137,65 @@ def linearize_math(soup: BeautifulSoup) -> None:
             text = _render(math).text
             # Two equations side by side (`1/2` then `1/4`), or a number and
             # an equation, would run together: keep a space between them.
-            if text and _merges(_edge(math.previous_siblings, -1), text[0]):
+            if text and _merges(_edge(math, -1), text[0]):
                 text = " " + text
-            if text and _merges(text[-1], _edge(math.next_siblings, 0)):
+            if text and _merges(text[-1], _edge(math, 0)):
                 text += " "
             math.replace_with(text)
 
 
-def _edge(siblings: Iterable[PageElement], index: int) -> str:
-    """The first (``index`` 0) or last (-1) character of the nearest sibling
-    with visible text, looking past empty elements and comments; "" when
-    there is none."""
-    for node in siblings:
-        if isinstance(node, Comment):
-            continue
-        text = node.get_text() if isinstance(node, Tag) else str(node)
-        if text:
-            return text[index]
+# Inline HTML elements: the text beside one is the text beside what it holds.
+_INLINE = frozenset(
+    {
+        "a",
+        "abbr",
+        "b",
+        "bdi",
+        "bdo",
+        "cite",
+        "code",
+        "data",
+        "dfn",
+        "em",
+        "font",
+        "i",
+        "kbd",
+        "label",
+        "mark",
+        "q",
+        "s",
+        "samp",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "time",
+        "u",
+        "var",
+    }
+)
+
+
+def _edge(element: Tag, index: int) -> str:
+    """The last (``index`` -1) character of the visible text before
+    ``element``, or the first (0) of the text after it; "" when there is
+    none. Empty elements and comments are looked past, and so are the edges
+    of inline elements that enclose ``element``; a block element ends the
+    search."""
+    node: Tag | None = element
+    while node is not None:
+        siblings: Iterable[PageElement] = (
+            node.previous_siblings if index == -1 else node.next_siblings
+        )
+        for sibling in siblings:
+            if isinstance(sibling, Comment):
+                continue
+            text = sibling.get_text() if isinstance(sibling, Tag) else str(sibling)
+            if text:
+                return text[index]
+        parent = node.parent
+        node = parent if parent is not None and parent.name in _INLINE else None
     return ""
 
 

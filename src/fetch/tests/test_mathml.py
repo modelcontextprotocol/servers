@@ -119,6 +119,26 @@ def linear(mathml: str) -> str:
             "∑_i^n",
         ),
         ("<math><msqrt><mn>2</mn></msqrt></math>", "sqrt(2)"),
+        # A fraction with no line is a stacked pair, not a division.
+        (
+            (
+                '<math><mrow><mo>(</mo><mfrac linethickness="0"><mn>5</mn><mn>2</mn>'
+                "</mfrac><mo>)</mo></mrow></math>"
+            ),
+            "( 5 atop 2 )",
+        ),
+        (
+            '<math><mfrac linethickness="0.0em"><mn>5</mn><mn>2</mn></mfrac></math>',
+            "5 atop 2",
+        ),
+        (
+            '<math><mfrac linethickness="0.1em"><mn>5</mn><mn>2</mn></mfrac></math>',
+            "5/2",
+        ),
+        (
+            '<math><mfrac linethickness="thin"><mn>5</mn><mn>2</mn></mfrac></math>',
+            "5/2",
+        ),
         # A denominator with the MathML minus or times sign is grouped.
         (
             (
@@ -262,6 +282,23 @@ def test_page_without_mathml_is_returned_unchanged() -> None:
         # Punctuation and spaces around an equation are left as they are.
         ("<p>So <math><mn>1</mn></math>, then</p>", "So 1, then"),
         ("<p><math><mn>1</mn></math><!-- c --></p>", "1"),
+        # Nor does an inline element around the equation or its neighbour,
+        (
+            "<p>2<span><math><mfrac><mn>1</mn><mn>3</mn></mfrac></math></span></p>",
+            "2 1/3",
+        ),
+        (
+            (
+                "<p><em><math><mfrac><mn>1</mn><mn>2</mn></mfrac></math></em>"
+                "<em><math><mfrac><mn>1</mn><mn>4</mn></mfrac></math></em></p>"
+            ),
+            "1/2 1/4",
+        ),
+        # while a block element ends the search.
+        (
+            "<div>2<p><math><mfrac><mn>1</mn><mn>3</mn></mfrac></math></p></div>",
+            "21/3",
+        ),
         # Empty markup or a comment between them does not hide a neighbour.
         (
             (
