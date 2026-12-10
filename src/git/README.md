@@ -101,7 +101,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Shows the contents of a commit, or of a file or directory at a revision
    - Inputs:
      - `repo_path` (string): Path to Git repository
-     - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show
+     - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show. A path is read as `git show` reads it: a directory may end in `/`, as the tool's own directory listing prints it (`HEAD:src/`), and a path starting with `./` is taken from the repository root (`HEAD:./`, `HEAD:./README.md`)
    - Returns: Contents of the specified commit, file content, or directory listing
 
 13. `git_branch`
