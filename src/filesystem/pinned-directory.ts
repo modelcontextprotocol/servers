@@ -656,6 +656,15 @@ export function renameIntoDirectory(
         throw directoryChangedError(sourceDirectory);
       }
       landed = true;
+      // rename() replaces an empty directory at the destination, so one put
+      // there since moveFile checked it was free (a read-only directory, say,
+      // #5867) would be removed: refuse instead, and the source goes back.
+      if (lstatIfPresent(path.basename(destinationPath)) !== undefined) {
+        throw Object.assign(
+          new Error(`Destination already exists: ${destinationPath}`),
+          { code: "EEXIST" },
+        );
+      }
       fs.renameSync(landing, path.basename(destinationPath));
     });
   } catch (error) {

@@ -355,4 +355,51 @@ describe("a read-only directory renamed onto move_file's source", () => {
       /is in .*; the source could not be put back and was left at \.mcp-[0-9a-f]+\.moving in /,
     );
   });
+
+  it("refuses to move onto an empty read-only directory put at the destination", async () => {
+    const emptyReadOnly = path.join(allowed, "empty-reference");
+    await fs.mkdir(emptyReadOnly);
+    const record = await resolveReadOnlyDirectories([emptyReadOnly]);
+    const server = createServer([allowed], { readOnlyDirectories: record });
+    const other = new Client({ name: "fs-ro-dest", version: "0.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      other.connect(clientTransport),
+    ]);
+    const destination = path.join(work, "landed");
+    try {
+      const realChdir = process.chdir.bind(process);
+      let swapped = false;
+      vi.spyOn(process, "chdir").mockImplementation((directory) => {
+        if (!swapped && directory === work) {
+          swapped = true;
+          fsSync.renameSync(emptyReadOnly, destination);
+        }
+        realChdir(directory);
+      });
+      const result = await call(other, "move_file", {
+        source: path.join(readOnlyDir, "sub"),
+        destination,
+      });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(
+        `Destination already exists: ${destination}`,
+      );
+      // The read-only directory is still there, and the source is back.
+      expect(fsSync.statSync(destination).isDirectory()).toBe(true);
+      expect(fsSync.readdirSync(destination)).toEqual([]);
+      expect(
+        fsSync.readFileSync(
+          path.join(readOnlyDir, "sub", "notes.txt"),
+          "utf-8",
+        ),
+      ).toBe("old\n");
+    } finally {
+      await other.close();
+      await server.close();
+      await record.close();
+    }
+  });
 });
