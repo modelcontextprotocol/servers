@@ -139,10 +139,8 @@ a machine with cores to spare can grant more than one slot.
 the verdict. It runs the fresh-install check, the DCO check, the root guards,
 each TypeScript workspace's format, lint, typecheck, build and tests, each
 Python server's locked sync, ruff, pyright, pytest and build, both languages'
-per-file coverage gates, the pinned skills validator, a boot smoke of
-each server over each transport it implements, and the pinned MCP
-conformance suite against the servers it covers, judged against their
-expected-failure baselines. The per-server stages run for
+per-file coverage gates, the pinned skills validator, and a boot smoke of
+each server over each transport it implements. The per-server stages run for
 the servers a change touches, and for every server when it touches anything
 outside a server directory; each suite runs once, under coverage. Among its
 rules:

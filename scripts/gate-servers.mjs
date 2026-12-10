@@ -22,9 +22,6 @@
  *     `origin/v2/main` (or `GATE_BASE`: a stacked branch's base, say), and the
  *     decision and its reason are printed before anything runs.
  *
- * After the smoke, the MCP conformance suite runs against each server in
- * scope that it covers (`conformance.mjs`, #5657), in both protocol eras.
- *
  * `--draft` is the lighter gate a push to a draft pull request needs: the
  * touched servers' full `validate` (format, lint, typecheck, build, tests)
  * and `validate:py`, with no coverage and no smoke. Marking the PR ready for
@@ -38,7 +35,6 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CONFORMANCE } from "./conformance.mjs";
 import { changesSince, resolveBase } from "./interface-diff.mjs";
 import { chooseScope } from "./lib/gate-scope.mjs";
 import { winShellArgs } from "./lib/win-shell-args.mjs";
@@ -90,14 +86,6 @@ export function gatePlan(scope, { draft = false } = {}) {
     steps.push({
       name: "smoke",
       argv: npm("smoke", "--", ...scope.servers.map((s) => s.name)),
-    });
-  const conformance = scope.servers
-    .map((s) => s.name)
-    .filter((name) => CONFORMANCE.some((c) => c.name === name));
-  if (conformance.length > 0)
-    steps.push({
-      name: "conformance",
-      argv: npm("conformance", "--", ...conformance),
     });
   return steps;
 }

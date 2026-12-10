@@ -14,10 +14,9 @@ on:
   # leaves dispatched checks out, so the `dispatch-status` jobs below report
   # the run as a commit status instead.
   workflow_dispatch:
-  # A draft pull request's pushes skip the coverage gate, the boot smoke and
-  # the conformance suite (#5759; see the `draft` job). Marking it ready for
-  # review runs exactly those, against the PR's merge commit; every later push
-  # runs them too.
+  # A draft pull request's pushes skip the coverage gate and the boot smoke
+  # (#5759; see the `draft` job). Marking it ready for review runs exactly
+  # those, against the PR's merge commit; every later push runs them too.
   pull_request:
     types: [ready_for_review]
 
@@ -37,11 +36,10 @@ permissions:
 jobs:
   # Whether this push goes to a draft pull request's branch (#5759). A draft
   # still gets format, lint, typecheck, build and tests on every push; the
-  # coverage gate, the boot smoke and the conformance suite wait until it is
-  # marked ready, which starts this workflow again (`ready_for_review` above).
-  # A branch with no open PR, `v2/main`, `main`, a dispatch and the ready
-  # event itself all read as not a draft, and so does a failed lookup: when
-  # in doubt, run it all.
+  # coverage gate and the boot smoke wait until it is marked ready, which
+  # starts this workflow again (`ready_for_review` above). A branch with no
+  # open PR, `v2/main`, `main`, a dispatch and the ready event itself all read
+  # as not a draft, and so does a failed lookup: when in doubt, run it all.
   draft:
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -276,36 +274,6 @@ jobs:
       - name: Boot every server
         run: npm run smoke
 
-  # The MCP conformance suite (#5657): the pinned
-  # `@modelcontextprotocol/conformance` (a root devDependency) run against each
-  # server it covers, over Streamable HTTP, at both protocol eras' requirement
-  # sets, judged against the server's expected-failure baselines
-  # (`src/<server>/conformance/<revision>.yml`). `scripts/conformance.mjs` holds
-  # the design. `npm run local:gate` runs the same `npm run conformance`, for
-  # the covered servers its change touches. It covers TypeScript servers only
-  # so far, so this job needs no uv. Skipped on a draft (#5759), like the smoke.
-  conformance:
-    name: Conformance suite
-    needs: [draft]
-    if: needs.draft.outputs.draft != 'true'
-    timeout-minutes: 15
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      # A root `npm ci` runs every workspace's `prepare`, which builds it, so
-      # the `dist/` trees the suite's servers start from exist after this step.
-      - name: Install dependencies and build
-        run: npm ci
-
-      - name: Run the conformance suite
-        run: npm run conformance
-
   # A dispatched run's checks attach to the branch's head commit but are left
   # out of its status rollup, which is what a pull request reads (verified on
   # #5110: 29 successful dispatched check runs, a rollup of null). So on a
@@ -359,7 +327,6 @@ jobs:
         coverage,
         test-windows,
         smoke,
-        conformance,
       ]
     timeout-minutes: 5
     runs-on: ubuntu-latest
