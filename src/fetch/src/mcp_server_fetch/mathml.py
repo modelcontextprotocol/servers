@@ -12,9 +12,10 @@
 # The layout elements whose children are not read side by side are written
 # out with an operator (fractions, scripts, roots, under- and overscripts);
 # every other element, `<mrow>` and the token elements included, is the text
-# of its children in order, so `<mo>=</mo>` stays "=". An operand that is more
-# than a single number, name or symbol is parenthesised, so `(a+b)/2` is not read as
-# `a+b/2`. Annotations (`<annotation>`, `<annotation-xml>`, such as a LaTeX
+# of its children in order, so `<mo>=</mo>` stays "=", with a space only where
+# a layout element would otherwise run into a neighbour (`2 1/3`, not `21/3`).
+# An operand that is more than a single number, name or character is
+# parenthesised, so `(a+b)/2` and `1/(a−b)` are not misread. Annotations (`<annotation>`, `<annotation-xml>`, such as a LaTeX
 # source in `<semantics>`) are dropped: the presentation markup is what the
 # page shows.
 
@@ -24,10 +25,28 @@ import re
 
 from bs4 import BeautifulSoup, Tag
 
-# An operand that needs no parentheses: one character, or a run of characters
-# with no space, operator or bracket among them (a number, a name, a symbol).
-_ATOM = re.compile(r"[^\s+\-*/^_=<>(),|]+|.")
+# An operand that needs no parentheses: a number or a name (letters, digits
+# and dots, in any script), or any single character. Anything else, an
+# operator such as `+` or the MathML minus `−` included, is parenthesised.
+_ATOM = re.compile(r"[\w.]+|.")
 _ANNOTATIONS = frozenset({"annotation", "annotation-xml"})
+# The layout elements written out with an operator: run together with a
+# neighbour, `2` and `1/3` would read as `21/3`.
+_LAYOUT = frozenset(
+    {
+        "mfrac",
+        "msup",
+        "msub",
+        "msubsup",
+        "munder",
+        "mover",
+        "munderover",
+        "msqrt",
+        "mroot",
+    }
+)
+# The characters at a boundary between two pieces that would run together.
+_JOINS = re.compile(r"[\w.()]")
 
 
 def _wrap(text: str) -> str:
@@ -38,6 +57,26 @@ def _children(tag: Tag) -> list[str]:
     """The text of each child element of ``tag``, in order (text between
     elements is ignored, as MathML layout elements ignore it)."""
     return [_text(child) for child in tag.children if isinstance(child, Tag)]
+
+
+def _join(node: Tag, parts: list[str]) -> str:
+    """``parts``, the text of ``node``'s child elements, run together, with a
+    space wherever a layout element's text would merge with a neighbour's
+    (`2 1/3`, `1/2 1/4`), never between plain tokens (`P(A)=17/64`)."""
+    layout = [c.name in _LAYOUT for c in node.children if isinstance(c, Tag)]
+    out = ""
+    for i, part in enumerate(parts):
+        if (
+            i
+            and out
+            and part
+            and (layout[i] or layout[i - 1])
+            and _JOINS.match(out[-1])
+            and _JOINS.match(part[0])
+        ):
+            out += " "
+        out += part
+    return out
 
 
 def _text(node: Tag) -> str:
@@ -68,7 +107,7 @@ def _text(node: Tag) -> str:
     if name == "semantics" and parts:
         return parts[0]
     if any(isinstance(child, Tag) for child in node.children):
-        return "".join(parts)
+        return _join(node, parts)
     # A token element (`<mi>`, `<mn>`, `<mo>`, `<mtext>`) or any other leaf.
     return " ".join(node.get_text().split())
 

@@ -119,6 +119,45 @@ def linear(mathml: str) -> str:
             "∑_i^n",
         ),
         ("<math><msqrt><mn>2</mn></msqrt></math>", "sqrt(2)"),
+        # A denominator with the MathML minus or times sign is grouped.
+        (
+            (
+                "<math><mfrac><mn>1</mn><mrow><mi>a</mi><mo>−</mo><mi>b</mi></mrow>"
+                "</mfrac></math>"
+            ),
+            "1/(a−b)",
+        ),
+        (
+            (
+                "<math><mfrac><mrow><mn>2</mn><mo>×</mo><mn>3</mn></mrow><mn>4</mn>"
+                "</mfrac></math>"
+            ),
+            "(2×3)/4",
+        ),
+        # A layout element never runs into its neighbour's digits.
+        (
+            "<math><mrow><mn>2</mn><mfrac><mn>1</mn><mn>3</mn></mfrac></mrow></math>",
+            "2 1/3",
+        ),
+        (
+            (
+                "<math><mrow><mfrac><mn>1</mn><mn>2</mn></mfrac>"
+                "<mfrac><mn>1</mn><mn>4</mn></mfrac></mrow></math>"
+            ),
+            "1/2 1/4",
+        ),
+        (
+            "<math><mrow><msup><mi>x</mi><mn>2</mn></msup><mi>y</mi></mrow></math>",
+            "x^2 y",
+        ),
+        # but operators sit next to it as before.
+        (
+            (
+                "<math><mrow><mi>y</mi><mo>=</mo><mfrac><mn>1</mn><mn>3</mn></mfrac>"
+                "<mo>+</mo><mn>1</mn></mrow></math>"
+            ),
+            "y=1/3+1",
+        ),
         (
             "<math><msqrt><mi>x</mi><mo>+</mo><mn>1</mn></msqrt></math>",
             "sqrt(x+1)",
