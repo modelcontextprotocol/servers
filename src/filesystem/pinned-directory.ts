@@ -715,6 +715,10 @@ export function renameIntoDirectory(
     let restored = false;
     try {
       restored = inDirectory(sourceDirectory, () => {
+        // The source's directory is reached by path again here: a read-only
+        // directory swapped into its place must not receive the source
+        // (#5867). Refusing leaves it staged, and the error says where.
+        refuseReadOnlyAnchor(sourcePath, readOnly);
         let staged = held;
         if (landed) {
           // The destination's directory is reached by path here, and could

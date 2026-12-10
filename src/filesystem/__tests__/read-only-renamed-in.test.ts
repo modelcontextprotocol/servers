@@ -281,6 +281,50 @@ describe("a read-only directory renamed into a validated path", () => {
 });
 
 describe("a read-only directory renamed onto move_file's source", () => {
+  it("does not put a refused move's source back into a read-only directory", async () => {
+    const sourceDir = path.join(allowed, "src");
+    const outDir = path.join(allowed, "out");
+    await fs.mkdir(sourceDir);
+    await fs.mkdir(outDir);
+    const source = path.join(sourceDir, "file.txt");
+    const destination = path.join(outDir, "file.txt");
+    await fs.writeFile(source, "moving\n");
+    // Once the source has landed in the destination's directory, the
+    // destination name is taken and the read-only directory takes the
+    // source directory's place, so the move fails and rolls back.
+    const realLstat = fsSync.lstatSync;
+    let swapped = false;
+    vi.spyOn(fsSync, "lstatSync").mockImplementation(((
+      p: fsSync.PathLike,
+      options?: fsSync.StatSyncOptions,
+    ) => {
+      if (!swapped && p === "file.txt" && process.cwd() === outDir) {
+        swapped = true;
+        fsSync.writeFileSync(destination, "taken\n");
+        fsSync.renameSync(sourceDir, `${sourceDir}.away`);
+        fsSync.renameSync(readOnlyDir, sourceDir);
+      }
+      return realLstat(p, options);
+    }) as typeof fsSync.lstatSync);
+    const result = await call(client, "move_file", { source, destination });
+    expect(swapped).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `Destination already exists: ${destination}. The entry being moved could not be put back at ${source}`,
+    );
+    // The read-only directory received nothing; the source is still staged
+    // in the destination's directory, and what took the name is untouched.
+    expect(fsSync.readdirSync(sourceDir).sort()).toEqual(["notes.txt", "sub"]);
+    expect(fsSync.readFileSync(destination, "utf-8")).toBe("taken\n");
+    const staged = fsSync
+      .readdirSync(outDir)
+      .filter((entry) => entry.startsWith(".mcp-"));
+    expect(staged).toHaveLength(1);
+    expect(fsSync.readFileSync(path.join(outDir, staged[0]), "utf-8")).toBe(
+      "moving\n",
+    );
+  });
+
   it("refuses the cross-device fallback's source removal, and discards its copy", async () => {
     const source = path.join(work, "notes.txt");
     const destination = path.join(allowed, "moved.txt");
