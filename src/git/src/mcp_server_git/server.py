@@ -275,6 +275,10 @@ def git_diff(
         _NO_SUBMODULE_STATUS,
         _unified(context_lines),
         target,
+        # The target is always a revision or range (validated above), so end
+        # the revisions here: without "--", git refuses a target that also
+        # names a path in the working tree as ambiguous (#5745).
+        "--",
     )
 
 
@@ -415,7 +419,13 @@ def git_add(repo: git.Repo, files: list[str]) -> str:
 
 
 def git_reset(repo: git.Repo) -> str:
-    repo.index.reset()
+    if repo.head.is_valid():
+        repo.index.reset()
+    else:
+        # Unborn branch (#5742): there is no HEAD tree to read back, so
+        # index.reset() fails. Resetting to nothing empties the index, as
+        # `git reset` does here; the working tree is not touched.
+        repo.git.read_tree("--empty")
     return "All staged changes reset"
 
 
