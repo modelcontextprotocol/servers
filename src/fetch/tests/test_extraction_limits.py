@@ -13,6 +13,7 @@ real worker process. No test here burns more than about a second of CPU.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -137,7 +138,12 @@ async def test_simplification_that_runs_too_long_is_stopped(
     assert text == f"Contents of {PAGE}:\n{FAILED}"
     assert elapsed < 1.0 + readability_js.KILL_TIMEOUT_SECONDS + 3
     err = capfd.readouterr().err
-    assert "did not finish within 1 s and was killed" in err
+    # The worker gets what is left of the deadline when it starts, which is
+    # under 1 s by however long the stages before it took (on Windows, in
+    # steps of Python 3.11's 15.6 ms clock), so the message may say 0.9 s
+    # (#5906). It never says more than the deadline.
+    killed = re.search(r"did not finish within (\d+(?:\.\d+)?) s and was killed", err)
+    assert killed is not None and 0 < float(killed.group(1)) <= 1.0
     assert "simplifying the page was stopped" in err
 
 
