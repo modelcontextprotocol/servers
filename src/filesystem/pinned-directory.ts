@@ -317,11 +317,21 @@ export async function createFileInDirectory(
 /**
  * Replace the content of the regular file at `filePath`, which must be the
  * file `expected` (its BigInt lstat) describes, through a single descriptor.
+ *
+ * With `unchangedFrom`, the file must still hold exactly those bytes, read
+ * through the same descriptor just before it is truncated (#5856): edit_file
+ * passes what it read, so an edit made by another process in between is
+ * refused rather than overwritten. Within one process edit_file calls on a
+ * path are queued instead (applyFileEdits in lib.ts), so this check is what
+ * catches a writer in another process. It narrows that race to the moment
+ * between the check and the write; without a lock that every writer honours
+ * it cannot close it.
  */
 export async function overwriteFileInDirectory(
   filePath: string,
   content: string,
   expected: EntryIdentity,
+  unchangedFrom?: Buffer,
 ): Promise<void> {
   // O_RDWR rather than O_WRONLY: opening a FIFO swapped in for writing only
   // would block until a reader arrives. O_NOFOLLOW fails the open with ELOOP
@@ -337,11 +347,41 @@ export async function overwriteFileInDirectory(
         `Refusing to write: ${filePath} was replaced while it was being opened`,
       );
     }
+    if (unchangedFrom && !(await holdsExactly(fd, unchangedFrom))) {
+      throw new Error(
+        `Refusing to write: ${filePath} changed after it was read, so the edit was not applied. Read the file again and retry the edit`,
+      );
+    }
     await ftruncate(fd);
     await writeAll(fd, content);
   } finally {
     await close(fd);
   }
+}
+
+/**
+ * Whether the file open at `fd` holds exactly `expected`. It is read by
+ * position, so the descriptor's offset stays at 0 for the write that follows,
+ * and at most one byte past `expected`'s length, which is enough to tell a
+ * longer file.
+ */
+async function holdsExactly(fd: number, expected: Buffer): Promise<boolean> {
+  const buffer = Buffer.alloc(expected.length + 1);
+  let total = 0;
+  while (total < buffer.length) {
+    const { bytesRead } = await readAt(
+      fd,
+      buffer,
+      total,
+      buffer.length - total,
+      total,
+    );
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  return (
+    total === expected.length && buffer.subarray(0, total).equals(expected)
+  );
 }
 
 /**
