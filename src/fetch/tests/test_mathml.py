@@ -211,6 +211,16 @@ def linear(mathml: str) -> str:
             "3",
         ),
         ("<math><mtext>if  and\n only if</mtext></math>", "if and only if"),
+        # Spacing in <mtext> (no-break spaces included) keeps prose apart.
+        (
+            (
+                "<math><mrow><mi>x</mi><mtext>\u00a0if\u00a0</mtext><mi>y</mi>"
+                "<mo>&gt;</mo><mn>0</mn></mrow></math>"
+            ),
+            "x if y>0",
+        ),
+        # Other tokens lose padding.
+        ("<math><mrow><mi> x </mi><mo> = </mo><mn> 1 </mn></mrow></math>", "x=1"),
         # Text between layout elements is not part of the formula.
         ("<math><mrow>stray<mn>1</mn></mrow></math>", "1"),
         # A malformed fraction (one child) is the text of what it has.
@@ -231,6 +241,31 @@ def test_linear_forms(mathml: str, expected: str) -> None:
 def test_page_without_mathml_is_returned_unchanged() -> None:
     page = "<p>No  maths <b>here</b></p>"
     assert linearize_math_html(page) is page
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        # Adjacent display equations stay apart.
+        (
+            (
+                '<p><math display="block"><mfrac><mn>1</mn><mn>2</mn></mfrac></math>'
+                '<math display="block"><mfrac><mn>1</mn><mn>4</mn></mfrac></math></p>'
+            ),
+            "1/2 1/4",
+        ),
+        # So do a number and an equation, either way round.
+        ("<p>2<math><mfrac><mn>1</mn><mn>3</mn></mfrac></math></p>", "2 1/3"),
+        ("<p><math><mn>1</mn></math><b>5</b></p>", "1 5"),
+        # Punctuation and spaces around an equation are left as they are.
+        ("<p>So <math><mn>1</mn></math>, then</p>", "So 1, then"),
+        ("<p><math><mn>1</mn></math><!-- c --></p>", "1"),
+    ],
+)
+def test_equations_keep_apart_from_their_neighbours(html: str, expected: str) -> None:
+    soup = BeautifulSoup(html, "html.parser")
+    linearize_math(soup)
+    assert soup.get_text() == expected
 
 
 def test_page_with_mathml_has_it_written_out() -> None:

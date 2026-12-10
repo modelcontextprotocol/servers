@@ -21,6 +21,9 @@
 # (`2 1/3`, not `21/3`), however deeply a fraction is wrapped. Annotations
 # (`<annotation>`, `<annotation-xml>`, such as a LaTeX source in
 # `<semantics>`) are dropped: the presentation markup is what the page shows.
+# An `<mtext>` keeps a space at its edges (`x if y`), and an equation gets a
+# space between it and a neighbour it would otherwise run into (two display
+# equations `1/2` and `1/4`, or a number before one).
 
 from __future__ import annotations
 
@@ -96,7 +99,10 @@ def _render(node: Tag) -> _Rendered:
     if parts:
         return _join(parts)
     # A token element (`<mi>`, `<mn>`, `<mo>`, `<mtext>`) or any other leaf.
-    return _Rendered(" ".join(node.get_text().split()), True)
+    # Whitespace runs collapse to one space; `<mtext>` keeps a space at its
+    # edges (`x if y`, often written with no-break spaces), the others none.
+    text = re.sub(r"\s+", " ", node.get_text())
+    return _Rendered(text if name == "mtext" else text.strip(), True)
 
 
 def linearize_math(soup: BeautifulSoup) -> None:
@@ -104,7 +110,35 @@ def linearize_math(soup: BeautifulSoup) -> None:
     for math in soup.find_all("math"):
         # A `<math>` inside another is written out as part of the outer one.
         if math.find_parent("math") is None:
-            math.replace_with(_render(math).text)
+            text = _render(math).text
+            # Two equations side by side (`1/2` then `1/4`), or a number and
+            # an equation, would run together: keep a space between them.
+            before, after = math.previous_sibling, math.next_sibling
+            if text and _merges(_edge(before, -1), text[0]):
+                text = " " + text
+            if text and _merges(text[-1], _edge(after, 0)):
+                text += " "
+            math.replace_with(text)
+
+
+def _edge(node: object, index: int) -> str:
+    """The first (``index`` 0) or last (-1) character of a sibling's text,
+    or "" when there is none."""
+    if isinstance(node, Tag):
+        text = node.get_text()
+    elif isinstance(node, str):
+        text = node
+    else:
+        return ""
+    return text[index] if text else ""
+
+
+def _merges(left: str, right: str) -> bool:
+    """Whether text ending in ``left`` runs into text starting with ``right``
+    (digits, letters, brackets; a full stop after an equation does not)."""
+    return bool(
+        left and right and re.match(r"[\w)]", left) and re.match(r"[\w(]", right)
+    )
 
 
 def linearize_math_html(html: str) -> str:
