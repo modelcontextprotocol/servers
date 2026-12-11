@@ -1,5 +1,19 @@
 # @modelcontextprotocol/server-filesystem
 
+## 2.4.3
+
+### Patch Changes
+
+- [#5902](https://github.com/modelcontextprotocol/servers/pull/5902) [`c6c0bfc`](https://github.com/modelcontextprotocol/servers/commit/c6c0bfca32c2bc22ac3e3d93518cdc97c56c784b) [@cliffhall](https://github.com/cliffhall) - Concurrent `edit_file` calls on one file no longer lose an edit: calls in one server run one after the other, and a call whose file another process wrote between its read and its write now fails instead of overwriting that write ([#5856](https://github.com/modelcontextprotocol/servers/issues/5856)).
+
+- [#5883](https://github.com/modelcontextprotocol/servers/pull/5883) [`3e2cc14`](https://github.com/modelcontextprotocol/servers/commit/3e2cc1437e4a1b7ba8f8ace7d4fdd8254800290d) [@cliffhall](https://github.com/cliffhall) - `edit_file` no longer rewrites the line endings of lines no edit touched in a file with mixed endings ([#5829](https://github.com/modelcontextprotocol/servers/issues/5829)). Line breaks are carried through the same line diff the tool returns, whichever way an edit matched: every line the diff shows as unchanged keeps its own ending, including context lines repeated in `oldText` and `newText`; lines the diff replaces one for one keep theirs; and any other line an edit adds takes the file's predominant ending. So the diff, and a dry run, shows every line whose ending changes ([#5909](https://github.com/modelcontextprotocol/servers/issues/5909)).
+
+- [#5896](https://github.com/modelcontextprotocol/servers/pull/5896) [`236fe7b`](https://github.com/modelcontextprotocol/servers/commit/236fe7b6652f857c819f4e2b3ecd8b535bcd6587) [@cliffhall](https://github.com/cliffhall) - Every write tool now refuses to write when a `--read-only-dir` directory was renamed into the place of the directory it validated, between validation and the write: the directory a write enters, and each directory above it, are compared with the read-only directories by identity ([#5867](https://github.com/modelcontextprotocol/servers/issues/5867)).
+
+- [#5900](https://github.com/modelcontextprotocol/servers/pull/5900) [`37d0974`](https://github.com/modelcontextprotocol/servers/commit/37d0974c05a79a63691a11c8583bc50df956e766) [@cliffhall](https://github.com/cliffhall) - `search_files` and `list_directory_with_sizes` no longer re-resolve each plain file or directory they list on disk: an entry that is not a link is validated from the directory listing itself, so a search over a 50,000-file tree is about as fast as in 2.4.1 again ([#5825](https://github.com/modelcontextprotocol/servers/issues/5825)). Links are still resolved and checked as before.
+
+- [#5911](https://github.com/modelcontextprotocol/servers/pull/5911) [`3d3da77`](https://github.com/modelcontextprotocol/servers/commit/3d3da774d34c3aff15b3841dec81436cfeb2118b) [@cliffhall](https://github.com/cliffhall) - `search_files` skips a subdirectory that was replaced by a link to a path outside the allowed directories while the search ran, as it skips any other outside path, rather than listing it as a match and naming it as unreadable with the error its target produced ([#5908](https://github.com/modelcontextprotocol/servers/issues/5908)).
+
 ## 2.4.2
 
 ### Patch Changes
