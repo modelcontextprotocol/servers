@@ -10,7 +10,9 @@ followed without reading the redirect's body, which httpx would otherwise read
 whole. A gzip or deflate body is decoded by the server itself with each
 step's output bounded by the room left under the cap, since httpx inflates a
 whole network chunk at once (a compression bomb); any other content coding is
-refused. These tests drive the real server through an MCP client
+refused. The raw bytes read are bounded as well, at the cap plus a framing
+allowance, so a compressed body that decodes to nothing cannot keep the read
+going. These tests drive the real server through an MCP client
 (``harness.connect``) with HTTP served by ``harness.FakeWeb``, under a small
 cap so a body over it stays cheap; endless bodies count the chunks they hand
 out, to show the read stopped.
@@ -404,3 +406,114 @@ async def test_only_the_codings_it_decodes_are_asked_for(web: FakeWeb) -> None:
     web.add(PAGE, httpx.Response(200, content=b"ok"))
     await call()
     assert web.requests[0].headers["accept-encoding"] == "gzip, deflate"
+
+
+# --- compressed bytes read ----------------------------------------------------
+
+# A gzip header whose FCOMMENT field never ends, and deflate's empty non-final
+# stored block, with and without zlib's wrapper: each decodes to nothing for as
+# long as it is sent, so a cap on decoded bytes alone never stops the read.
+GZIP_OPEN_COMMENT = b"\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\xff"
+EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"
+SILENT_STREAMS = [
+    pytest.param("gzip", GZIP_OPEN_COMMENT, b"S", id="gzip-comment"),
+    pytest.param("deflate", b"\x78\x01", EMPTY_STORED_BLOCK, id="zlib-empty-blocks"),
+    pytest.param("deflate", b"", EMPTY_STORED_BLOCK, id="raw-empty-blocks"),
+]
+
+
+class Silent:
+    """A compressed body that decodes to nothing, counting its bytes.
+
+    It ends after four times the raw budget rather than never, so a read with
+    no raw bound fails its test (an empty body, too many bytes taken) instead
+    of hanging it.
+    """
+
+    def __init__(self, head: bytes, unit: bytes) -> None:
+        self.head = head
+        self.unit = unit
+        self.bytes_sent = 0
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        if self.head:
+            self.bytes_sent += len(self.head)
+            yield self.head
+        while self.bytes_sent < 4 * raw_budget():
+            chunk = self.unit * (CHUNK // len(self.unit))
+            self.bytes_sent += len(chunk)
+            yield chunk
+
+
+def silent_response(body: Silent, coding: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        content=body.stream(),
+        headers={"content-type": "text/plain", "content-encoding": coding},
+    )
+
+
+def raw_budget() -> int:
+    # The most raw bytes a read may take: the cap, its framing allowance, and
+    # the one chunk that crosses them.
+    return CAP + server_module.MAX_ENCODING_OVERHEAD_BYTES + CHUNK
+
+
+@pytest.mark.parametrize(("coding", "head", "unit"), SILENT_STREAMS)
+async def test_a_body_that_decodes_to_nothing_stops_being_read(
+    web: FakeWeb, coding: str, head: bytes, unit: bytes
+) -> None:
+    body = Silent(head, unit)
+    web.add(PAGE, silent_response(body, coding))
+    result = await call()
+    assert text_of(result) == too_large()
+    assert body.bytes_sent <= raw_budget()
+
+
+@pytest.mark.parametrize(("coding", "head", "unit"), SILENT_STREAMS)
+async def test_a_robots_txt_that_decodes_to_nothing_stops_being_read(
+    web: FakeWeb, coding: str, head: bytes, unit: bytes
+) -> None:
+    # Cut short with nothing decoded, it holds no rules, so the page is fetched.
+    body = Silent(head, unit)
+    web.add(ROBOTS, silent_response(body, coding))
+    web.add(
+        PAGE,
+        httpx.Response(200, content=b"page", headers={"content-type": "text/plain"}),
+    )
+    async with connect() as (session, _):
+        result = await session.call_tool("fetch", {"url": PAGE})
+    assert wire(result)["isError"] is False
+    assert body.bytes_sent <= raw_budget()
+    assert web.urls() == [ROBOTS, PAGE]
+
+
+@pytest.mark.parametrize("coding", ["gzip", "deflate"])
+async def test_an_incompressible_body_of_the_cap_still_fits(
+    web: FakeWeb, coding: str
+) -> None:
+    # Stored without compression, a body of exactly the cap is larger than the
+    # cap on the wire; the framing allowance covers that.
+    data = bytes(range(256)) * (CAP // 256) + b"x" * (CAP % 256)
+    assert len(data) == CAP
+    encoded_body = (
+        gzip.compress(data, compresslevel=0)
+        if coding == "gzip"
+        else zlib.compress(data, level=0)
+    )
+    assert len(encoded_body) > CAP
+    web.add(PAGE, encoded(encoded_body, coding))
+    result = await call()
+    assert wire(result)["isError"] is False
+    assert text_of(result).endswith(data.decode("latin-1")[-10:])
+
+
+def test_the_framing_allowance_covers_a_stored_body_of_the_shipped_cap() -> None:
+    # Deflate's stored blocks add 5 bytes per 65,535; gzip adds a header and an
+    # 8-byte trailer. A 5 MiB body stored without compression fits easily.
+    data = b"\x00" * SHIPPED_CAP
+    for wire_body in (
+        gzip.compress(data, compresslevel=0),
+        zlib.compress(data, level=0),
+    ):
+        assert len(wire_body) <= SHIPPED_CAP + server_module.MAX_ENCODING_OVERHEAD_BYTES
