@@ -423,7 +423,12 @@ SILENT_STREAMS = [
 
 
 class Silent:
-    """An endless compressed body that decodes to nothing, counting its bytes."""
+    """A compressed body that decodes to nothing, counting its bytes.
+
+    It ends after four times the raw budget rather than never, so a read with
+    no raw bound fails its test (an empty body, too many bytes taken) instead
+    of hanging it.
+    """
 
     def __init__(self, head: bytes, unit: bytes) -> None:
         self.head = head
@@ -434,7 +439,7 @@ class Silent:
         if self.head:
             self.bytes_sent += len(self.head)
             yield self.head
-        while True:
+        while self.bytes_sent < 4 * raw_budget():
             chunk = self.unit * (CHUNK // len(self.unit))
             self.bytes_sent += len(chunk)
             yield chunk

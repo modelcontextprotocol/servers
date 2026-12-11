@@ -411,7 +411,7 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 # decoded bytes alone never stops a compressed body that decodes to nothing for
 # as long as it is sent (a gzip header field that never ends, or empty deflate
 # blocks), so `read_capped` also stops once the raw bytes pass the cap plus
-# this. It covers the framing an incompressible body adds when stored without
+# this. It covers, with wide room, the framing an incompressible body adds when stored without
 # compression: 5 bytes per 65,535 in deflate's stored blocks, and gzip's header
 # and trailer, about 400 bytes in all for a body of the full cap.
 MAX_ENCODING_OVERHEAD_BYTES = 64 * 1024
@@ -543,8 +543,8 @@ async def read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool
     async for raw in response.aiter_raw():
         raw_left -= len(raw)
         if raw_left < 0:
-            # More encoded bytes than any body within the cap needs, however
-            # little they decoded to (see `MAX_ENCODING_OVERHEAD_BYTES`).
+            # Far more encoded bytes than a body within the cap is sent in,
+            # however little they decoded to (see `MAX_ENCODING_OVERHEAD_BYTES`).
             return bytes(body[:limit]), True
         pending = raw
         while pending:
