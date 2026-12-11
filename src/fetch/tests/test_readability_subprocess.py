@@ -16,7 +16,6 @@ longer installs readabilipy's JavaScript for them).
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -69,12 +68,12 @@ def bindir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "bin"
     path.mkdir()
     monkeypatch.setenv("PATH", os.pathsep.join([str(path), "/usr/bin", "/bin"]))
-    which = shutil.which  # the real one, before the module's is replaced
+    find = readability_js.find_on_path  # the real one, before it is replaced
 
     def only_bindir(name: str) -> str | None:
-        return which(name, path=str(path))
+        return find(name, path=str(path))
 
-    monkeypatch.setattr(readability_js.shutil, "which", only_bindir)
+    monkeypatch.setattr(readability_js, "find_on_path", only_bindir)
     return path
 
 
@@ -251,13 +250,13 @@ def test_children_do_not_read_the_servers_stdin(
 # --- #5313: node and npm are resolved through PATH (and PATHEXT) ------------
 
 
-def test_npm_is_run_by_the_path_shutil_which_resolves(
+def test_npm_is_run_by_the_path_find_on_path_resolves(
     jsdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # On Windows `shutil.which("npm")` finds `npm.cmd`, which a bare "npm"
+    # On Windows `find_on_path("npm")` finds `npm.cmd`, which a bare "npm"
     # passed to CreateProcess does not; whatever it finds is what runs.
     found = {"node": r"C:\nodejs\node.exe", "npm": r"C:\nodejs\npm.CMD"}
-    monkeypatch.setattr(readability_js.shutil, "which", found.get)
+    monkeypatch.setattr(readability_js, "find_on_path", found.get)
     runs: list[list[str]] = []
 
     def run(argv: list[str], timeout: float, cwd: Path | None = None) -> Any:
@@ -274,6 +273,96 @@ def test_npm_is_run_by_the_path_shutil_which_resolves(
     ]
 
 
+# --- #5752: never from the working directory --------------------------------
+
+
+def executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+@posix_only
+def test_find_on_path_skips_the_working_directory_and_relative_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A `node` in the working directory, reachable through an empty or a
+    # relative PATH entry, is never the one found.
+    planted = executable(tmp_path / "cwd" / "node")
+    on_path = executable(tmp_path / "bin" / "node")
+    monkeypatch.chdir(planted.parent)
+    path = os.pathsep.join(["", ".", "cwd", str(on_path.parent)])
+    monkeypatch.setenv("PATH", path)
+    assert readability_js.find_on_path("node") == str(on_path)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", "."]))
+    assert readability_js.find_on_path("node") is None
+
+
+@posix_only
+def test_find_on_path_skips_files_that_are_not_executable_programs(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a" / "node").mkdir(parents=True)  # a directory
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "node").write_text("")  # not executable (POSIX)
+    found = executable(tmp_path / "c" / "node")
+    path = os.pathsep.join(str(tmp_path / d) for d in "abc")
+    assert readability_js.find_on_path("node", path=path) == str(found)
+
+
+def test_find_on_path_tries_each_pathext_extension_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows would run `node.exe` from the working directory before the
+    # `node.CMD` on PATH; find_on_path takes only the one on PATH.
+    executable(tmp_path / "cwd" / "node.exe")
+    on_path = executable(tmp_path / "bin" / "node.CMD")
+    monkeypatch.chdir(tmp_path / "cwd")
+    monkeypatch.setattr(readability_js.sys, "platform", "win32")
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;;.CMD")
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(on_path.parent)]))
+    assert readability_js.find_on_path("node") == str(on_path)
+    # A name that already carries one of the extensions is looked up as is.
+    assert readability_js.find_on_path("node.CMD") == str(on_path)
+    assert readability_js.find_on_path("node.exe") is None
+
+
+def test_find_on_path_defaults_pathext_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = executable(tmp_path / "npm.BAT")
+    monkeypatch.setattr(readability_js.sys, "platform", "win32")
+    monkeypatch.delenv("PATHEXT", raising=False)
+    assert readability_js.find_on_path("npm", path=str(tmp_path)) == str(found)
+
+
+def test_find_on_path_without_path_uses_the_default_search_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.setattr(readability_js.os, "defpath", "")
+    assert readability_js.find_on_path("sh") is None
+
+
+def test_taskkill_defaults_to_c_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SystemRoot", raising=False)
+    assert readability_js._taskkill() == r"C:\Windows\System32\taskkill.exe"
+
+
+def test_children_on_windows_skip_the_working_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FETCH_TEST_MARKER", "kept")
+    monkeypatch.setattr(readability_js.sys, "platform", "linux")
+    assert readability_js._child_env() is None
+    monkeypatch.setattr(readability_js.sys, "platform", "win32")
+    env = readability_js._child_env()
+    assert env is not None
+    assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
+    assert env["FETCH_TEST_MARKER"] == "kept"
+
+
 # --- #5658: tests run the children under stretched budgets ------------------
 
 
@@ -283,7 +372,7 @@ def test_children_run_under_the_stretched_test_budgets(
     # The autouse `generous_subprocess_timeouts` fixture keeps a loaded
     # machine's slow but healthy child from being killed mid-test (#5658);
     # this pins that the probe, the install and the extraction all get it.
-    monkeypatch.setattr(readability_js.shutil, "which", lambda name: f"/x/{name}")
+    monkeypatch.setattr(readability_js, "find_on_path", lambda name: f"/x/{name}")
     timeouts: list[float] = []
 
     def run(argv: list[str], timeout: float, cwd: Path | None = None) -> Any:
@@ -444,11 +533,14 @@ def test_kill_tree_uses_taskkill_on_windows(monkeypatch: pytest.MonkeyPatch) -> 
             killed.append(True)
 
     monkeypatch.setattr(readability_js.sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", r"D:\Win")
     monkeypatch.setattr(
         readability_js.subprocess, "run", lambda argv, **_: runs.append(argv)
     )
     readability_js._kill_tree(cast("subprocess.Popen[str]", Proc()))
-    assert runs == [["taskkill", "/F", "/T", "/PID", "4242"]]
+    # By its full path in System32 (#5752), never a bare name Windows would
+    # also look up in the working directory.
+    assert runs == [[r"D:\Win\System32\taskkill.exe", "/F", "/T", "/PID", "4242"]]
     assert killed == [True]
 
 
@@ -530,14 +622,14 @@ def test_a_failed_second_run_keeps_the_first_result(
         + "</p></div></body></html>"
     )
     results = iter(["<p>short shell</p>", None])
-    monkeypatch.setattr(server_module, "extract_article", lambda _: next(results))
+    monkeypatch.setattr(server_module, "extract_article", lambda *_: next(results))
     assert server_module.extract_content_from_html(page).strip() == "short shell"
 
 
 def test_unavailable_readability_js_falls_back_to_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(server_module, "extract_article", lambda _: None)
+    monkeypatch.setattr(server_module, "extract_article", lambda *_: None)
     text = server_module.extract_content_from_html(ARTICLE)
     assert "This is a link in a paragraph" in text
     assert "https://example.com/x" not in text

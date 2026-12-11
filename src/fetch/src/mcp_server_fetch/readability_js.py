@@ -16,7 +16,16 @@
 #   for stdout and stderr; whatever a child prints is forwarded to stderr.
 # - npm not found on Windows (#5313). It runs a bare `npm`, which Windows'
 #   `CreateProcess` does not resolve to `npm.cmd`. Here `node` and `npm` are
-#   resolved with `shutil.which`, which honours `PATHEXT`.
+#   resolved to a full path with `find_on_path`, which honours `PATHEXT`.
+#
+# `find_on_path` walks only the absolute entries of `PATH`, never the current
+# directory (#5752). `shutil.which` cannot be used for this: on Windows it
+# searches the working directory before `PATH` (Python 3.11 always, 3.12+
+# unless `NoDefaultCurrentDirectoryInExePath` is set), so a `node.exe` or
+# `npm.cmd` in the directory the server was started from would run instead.
+# For the same reason `taskkill` is started by its full path in System32, and
+# each child on Windows gets `NoDefaultCurrentDirectoryInExePath=1`, so that a
+# `cmd.exe` running `npm.cmd` does not look in its working directory either.
 # - A failed Readability.js run raised out of the tool call. Here any failure
 #   (no Node.js, an old one, no npm, a failed install, a timeout, a crash, bad
 #   output) returns None, and the caller falls back to readabilipy's
@@ -41,17 +50,20 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import IO, Any
 
 import readabilipy
+
+from . import memory
 
 # How long one Readability.js run may take before it is killed.
 EXTRACT_TIMEOUT_SECONDS = 30.0
@@ -100,12 +112,52 @@ def _forward(output: str) -> None:
         sys.stderr.flush()
 
 
+def find_on_path(name: str, path: str | None = None) -> str | None:
+    """The full path of the program ``name`` in an absolute entry of ``path``
+    (default: ``PATH``), or None. Relative entries and the current directory
+    are never searched; on Windows each ``PATHEXT`` extension is tried, as the
+    shell would."""
+    if path is None:
+        path = os.environ.get("PATH", os.defpath)
+    entries = [entry for entry in path.split(os.pathsep) if os.path.isabs(entry)]
+    names = [name]
+    if sys.platform == "win32":
+        extensions = [
+            ext
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            if ext
+        ]
+        if not any(name.lower().endswith(ext.lower()) for ext in extensions):
+            names = [name + ext for ext in extensions]
+    for entry in entries:
+        for candidate in names:
+            path = os.path.join(entry, candidate)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def _taskkill() -> str:
+    """The full path of Windows' ``taskkill.exe``, never a lookup of the bare name."""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return ntpath.join(root, "System32", "taskkill.exe")
+
+
+def _child_env() -> dict[str, str] | None:
+    """The environment for a child: the server's own, plus, on Windows,
+    ``NoDefaultCurrentDirectoryInExePath`` so a ``cmd.exe`` it runs does not
+    search its working directory for programs. None (inherit) elsewhere."""
+    if sys.platform != "win32":
+        return None
+    return {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+
+
 def _kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill ``proc`` and everything it started (npm runs node, `npm.cmd` runs cmd)."""
     if sys.platform == "win32":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                [_taskkill(), "/F", "/T", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -150,23 +202,56 @@ def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
         pass
 
 
+def _wait(
+    proc: subprocess.Popen[Any], timeout: float, memory_limit: int | None
+) -> str | None:
+    """Wait for ``proc`` to exit: None when it did, else why it must be killed.
+
+    Where the parent has to watch a child's memory (`memory.watcher`, macOS),
+    a ``memory_limit`` is enforced by reading it between short waits."""
+    watch = memory.watcher() if memory_limit is not None else None
+    if watch is None or memory_limit is None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"did not finish within {round(timeout, 1):g} s"
+        return None
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            proc.wait(timeout=min(memory.POLL_INTERVAL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            used = watch(proc.pid)
+            if used is not None and used > memory_limit:
+                return f"used more than {memory_limit} bytes of memory"
+        else:
+            return None
+    return f"did not finish within {round(timeout, 1):g} s"
+
+
 def _run(
     argv: list[str],
     timeout: float,
     cwd: Path | None = None,
     input: bytes | None = None,
     output_limit: int | None = None,
+    memory_limit: int | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``argv`` detached from the server's stdio, or None if it could not
-    start or did not finish within ``timeout`` seconds (it is killed then).
+    start, did not finish within ``timeout`` seconds, or went over
+    ``memory_limit`` bytes where the parent enforces it (it is killed then).
 
     Its stdin is ``input``, or the null device. Its stdout and stderr are
     returned decoded as UTF-8; stderr is cut at OUTPUT_LIMIT_BYTES, and
-    stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES)."""
+    stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES). A
+    ``memory_limit`` is set by the kernel on Windows (`memory.limit_child`)
+    and watched by this process on macOS (`memory.watcher`); on Linux the
+    child is expected to lower its own limit."""
     try:
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
+            env=_child_env(),
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -177,6 +262,33 @@ def _run(
     except OSError as e:
         _log(f"could not start {argv[0]}: {e}")
         return None
+    release = _no_limit
+    if memory_limit is not None:
+        try:
+            release = memory.limit_child(proc.pid, memory_limit)
+        except OSError as e:
+            # The time limit still bounds the child.
+            _log(f"could not limit the memory of {Path(argv[0]).name}: {e}")
+    try:
+        return _supervise(proc, argv, timeout, input, output_limit, memory_limit)
+    finally:
+        release()
+
+
+def _no_limit() -> None:
+    return None
+
+
+def _supervise(
+    proc: subprocess.Popen[bytes],
+    argv: list[str],
+    timeout: float,
+    input: bytes | None,
+    output_limit: int | None,
+    memory_limit: int | None,
+) -> subprocess.CompletedProcess[str] | None:
+    """`_run`'s work once ``proc`` has started: feed it, collect its output,
+    and wait for it, killing it on a timeout or over its memory limit."""
     out, err = bytearray(), bytearray()
     limits = (
         OUTPUT_LIMIT_BYTES if output_limit is None else output_limit,
@@ -201,9 +313,8 @@ def _run(
         )
     for reader in readers:
         reader.start()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    stopped = _wait(proc, timeout, memory_limit)
+    if stopped is not None:
         stop_feeding.set()
         _kill_tree(proc)
         # Reap the child, but do not wait for the readers: a descendant that
@@ -213,7 +324,7 @@ def _run(
             proc.wait(timeout=KILL_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             pass
-        _log(f"{Path(argv[0]).name} did not finish within {timeout:g} s and was killed")
+        _log(f"{Path(argv[0]).name} {stopped} and was killed")
         return None
     for reader in readers:
         reader.join(DRAIN_TIMEOUT_SECONDS)
@@ -250,7 +361,7 @@ def _dependencies_installed(jsdir: Path) -> bool:
 
 def _install_dependencies(jsdir: Path) -> bool:
     """`npm install` readabilipy's JavaScript dependencies; whether it worked."""
-    npm = shutil.which("npm")
+    npm = find_on_path("npm")
     if npm is None:
         _log(
             "npm was not found on PATH, so Readability.js's dependencies cannot be "
@@ -281,7 +392,7 @@ def _install_dependencies(jsdir: Path) -> bool:
 def _find_node() -> str | None:
     """A Node.js ready to run `ExtractArticle.js`, installing its dependencies
     if they are missing, or None (the reason is logged)."""
-    node = shutil.which("node")
+    node = find_on_path("node")
     if node is None:
         _log("Node.js was not found on PATH; using the pure-Python extractor")
         return None
@@ -314,9 +425,20 @@ def node_path() -> str | None:
         return _node
 
 
-def extract_article(html: str) -> str | None:
+def extract_article(html: str, timeout: float | None = None) -> str | None:
     """Readability.js's article HTML for ``html`` ("" when it finds none), or
-    None when Readability.js is unavailable or failed, to fall back on."""
+    None when Readability.js is unavailable or failed, to fall back on.
+
+    It runs for at most EXTRACT_TIMEOUT_SECONDS, or ``timeout`` when that is
+    shorter (what is left of the page's deadline)."""
+    limit = (
+        EXTRACT_TIMEOUT_SECONDS
+        if timeout is None
+        else min(timeout, EXTRACT_TIMEOUT_SECONDS)
+    )
+    if limit <= 0:
+        _log("no time is left for Readability.js; using the pure-Python extractor")
+        return None
     node = node_path()
     if node is None:
         return None
@@ -346,7 +468,7 @@ def extract_article(html: str) -> str | None:
                 "-o",
                 str(result),
             ],
-            timeout=EXTRACT_TIMEOUT_SECONDS,
+            timeout=limit,
             cwd=jsdir,
         )
         if done is None:

@@ -1,12 +1,17 @@
+import os
+import sys
 from pathlib import Path
 from unittest import mock
 
 import git
 import pytest
+from conftest import connect, make_repo, wire
 from git.exc import BadName
 from mcp.server import Server
 
 from mcp_server_git.server import (
+    OUTPUT_CONFIG,
+    configure_repo,
     git_add,
     git_branch,
     git_checkout,
@@ -364,6 +369,57 @@ def test_git_diff_tools_print_non_ascii_path_unquoted(test_repository, tool):
     assert NON_ASCII_OCTAL not in result
 
 
+def test_configure_repo_sets_only_the_output_settings(test_repository):
+    # The output settings outrank the repository's own values, for every git
+    # command run for it, without being written to its config (#5842).
+    repo = test_repository
+    for key, _ in OUTPUT_CONFIG:
+        repo.git.config(key, "repository-value")
+    config_path = Path(repo.git_dir) / "config"
+    before = config_path.read_bytes()
+
+    configure_repo(repo)
+
+    for key, value in OUTPUT_CONFIG:
+        assert repo.git.config("--show-scope", "--get", key) == f"command\t{value}"
+    assert config_path.read_bytes() == before
+
+
+def test_configure_repo_leaves_the_repositorys_programs_configured(test_repository):
+    # The repository is trusted the way git trusts it: its hooks path,
+    # filter drivers and signing settings stay as it set them (#5839).
+    repo = test_repository
+    own = {
+        "core.hooksPath": "hooks-of-its-own",
+        "filter.x.clean": "its-own-filter",
+        "commit.gpgSign": "true",
+        "core.fsmonitor": "its-own-monitor",
+    }
+    for key, value in own.items():
+        repo.git.config(key, value)
+
+    configure_repo(repo)
+
+    for key, value in own.items():
+        assert repo.git.config("--show-scope", "--get", key) == f"local\t{value}"
+
+
+def test_configure_repo_keeps_the_users_command_line_configuration(
+    test_repository, monkeypatch
+):
+    # Settings the user passes through GIT_CONFIG_COUNT stay, numbered first.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "From The Environment")
+
+    configure_repo(test_repository)
+
+    git_env = test_repository.git.environment()
+    assert git_env["GIT_CONFIG_COUNT"] == str(1 + len(OUTPUT_CONFIG))
+    assert git_env["GIT_CONFIG_KEY_1"] == OUTPUT_CONFIG[0][0]
+    assert test_repository.git.config("--get", "user.name") == "From The Environment"
+
+
 def test_quotepath_override_is_not_written_to_repo_config(test_repository):
     commit_non_ascii_file(test_repository)
     config_path = Path(test_repository.git_dir) / "config"
@@ -540,36 +596,91 @@ def _start_autostash_merge(repo: git.Repo, dirty: str) -> str:
     return autostash.read_text().strip()
 
 
-def test_git_commit_reapplies_a_merge_autostash(repo):
-    # #5050: concluding a `--autostash` merge restores the pre-merge edits and
-    # removes MERGE_AUTOSTASH, as `git commit` does.
+@pytest.mark.anyio
+async def test_git_commit_refuses_to_conclude_a_merge_with_an_autostash(repo):
+    # #5845: git_commit does not reapply a `--autostash` merge's stash, so
+    # it leaves the merge to `git commit`, which does, and changes nothing.
     dirty = "line 1\nline 2\nline 3\nline 4\nline 5\ndirty\n"
-    _start_autostash_merge(repo, dirty)
+    stash_oid = _start_autostash_merge(repo, dirty)
+    git_dir = Path(repo.git_dir)
+    head = repo.head.commit.hexsha
+    merge_head = (git_dir / "MERGE_HEAD").read_text()
+    staged = repo.git.diff("--cached", "--name-only")
 
-    result = git_commit(repo, "merge side")
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_commit",
+                {"repo_path": str(repo.working_dir), "message": "merge side"},
+            )
+        )
 
-    assert "Applied autostash." in result
-    assert len(repo.head.commit.parents) == 2
-    assert Path(repo.working_dir, "test.txt").read_text() == dirty
-    assert not (Path(repo.git_dir) / "MERGE_AUTOSTASH").exists()
+    assert result == {
+        "content": [
+            {
+                "type": "text",
+                "text": "Error executing tool git_commit: The merge in progress "
+                "has an autostash (.git/MERGE_AUTOSTASH) holding local changes "
+                "that git_commit does not reapply. Nothing was changed. "
+                "Conclude the merge with `git commit`, which reapplies the "
+                "autostash.",
+            }
+        ],
+        "isError": True,
+    }
+    assert repo.head.commit.hexsha == head
+    assert (git_dir / "MERGE_HEAD").read_text() == merge_head
+    assert (git_dir / "MERGE_AUTOSTASH").read_text().strip() == stash_oid
+    assert repo.git.diff("--cached", "--name-only") == staged == "side.txt"
     assert repo.git.stash("list") == ""
 
-
-def test_git_commit_stores_a_conflicting_merge_autostash(repo):
-    # #5050: when reapplying the autostash conflicts, `git commit` keeps it in
-    # the stash list instead, so the edits are never lost.
-    stash_oid = _start_autostash_merge(repo, "dirty\n")
-    # Stage a different edit to the same line into the merge commit, so the
-    # stash no longer applies cleanly on top of it.
-    Path(repo.working_dir, "test.txt").write_text("merged\n", newline="\n")
-    repo.git.add("test.txt")
-
-    result = git_commit(repo, "merge side")
-
-    assert "Applying autostash resulted in conflicts" in result
+    # `git commit` concludes it and brings the stashed edit back.
+    repo.git.commit("--no-edit")
     assert len(repo.head.commit.parents) == 2
-    assert not (Path(repo.git_dir) / "MERGE_AUTOSTASH").exists()
-    assert repo.git.rev_parse("stash@{0}") == stash_oid
+    assert Path(repo.working_dir, "test.txt").read_text() == dirty
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="creating a symbolic link needs a privilege"
+)
+@pytest.mark.anyio
+async def test_a_repository_whose_configuration_is_tracked_is_served(
+    tmp_path: Path,
+):
+    # The repository is trusted the way git trusts it (#5843): a `.git/config`
+    # that is a link to a tracked file, and an include of a tracked file, are
+    # read as git reads them, before and after a checkout rewrites them.
+    repo = make_repo(tmp_path / "repo")
+    root = Path(repo.working_dir)
+    config = Path(repo.git_dir) / "config"
+    included = (root / "inc.cfg").as_posix()
+    (root / "repo.cfg").write_text(
+        config.read_text() + f"[include]\n\tpath = {included}\n", newline="\n"
+    )
+    (root / "inc.cfg").write_text("[user]\n\tname = Included\n", newline="\n")
+    repo.index.add(["repo.cfg", "inc.cfg"])
+    repo.index.commit("track the configuration")
+    repo.git.checkout("-b", "feature")
+    (root / "inc.cfg").write_text("[user]\n\tname = Changed\n", newline="\n")
+    repo.index.add(["inc.cfg"])
+    repo.index.commit("change the included configuration")
+    repo.git.checkout("main")
+    config.unlink()
+    os.symlink(root / "repo.cfg", config)
+
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_checkout", {"repo_path": str(root), "branch_name": "feature"}
+            )
+        )
+
+    assert result == {
+        "content": [{"type": "text", "text": "Switched to branch 'feature'"}],
+        "isError": False,
+    }
+    assert repo.git.config("--get", "user.name") == "Changed"
+    repo.close()
 
 
 def test_git_reset(test_repository):
@@ -975,6 +1086,24 @@ def test_git_log_rejects_non_positive_max_count(test_repository):
         git_log(test_repository, max_count=-1)
 
 
+@pytest.mark.parametrize(
+    "diff",
+    [
+        lambda repo: git_diff_unstaged(repo, context_lines=-1),
+        lambda repo: git_diff_staged(repo, context_lines=-1),
+        lambda repo: git_diff(repo, "HEAD", context_lines=-1),
+    ],
+    ids=["unstaged", "staged", "target"],
+)
+def test_diff_tools_reject_negative_context_lines(test_repository, diff):
+    """The diff helpers refuse a negative context_lines (#5861): git accepts a
+    negative --unified and returns hunk headers with wrong line numbers."""
+    with pytest.raises(
+        ValueError, match="Invalid context_lines: -1 - must be at least 0"
+    ):
+        diff(test_repository)
+
+
 def test_git_branch_rejects_contains_flag_injection(test_repository):
     """git_branch should reject contains/not_contains values starting with '-'."""
     with pytest.raises(BadName):
@@ -1065,3 +1194,31 @@ async def test_serve_does_not_raise_exceptions(tmp_path: Path):
             mock_run.assert_awaited_once()
             _, kwargs = mock_run.call_args
             assert kwargs.get("raise_exceptions") is not True
+
+
+def test_a_tool_call_closes_the_repositories_it_opened(test_repository, monkeypatch):
+    # GitPython's persistent `git cat-file` processes run inside the
+    # repository until it is closed; a tool call closes what it opened, so
+    # nothing outlives it (on Windows, an open one keeps the directory from
+    # being renamed).
+    from mcp_server_git import server as module
+
+    closed: list[str] = []
+    real_close = git.Repo.close
+
+    def spy(self: git.Repo) -> None:
+        closed.append(str(self.working_dir))
+        real_close(self)
+
+    monkeypatch.setattr(git.Repo, "close", spy)
+
+    @module.reports_failures
+    def tool() -> str:
+        token_list = module._OPENED.get()
+        assert token_list is not None
+        token_list.append(test_repository)
+        return "done"
+
+    assert tool() == "done"
+    assert closed == [str(test_repository.working_dir)]
+    assert module._OPENED.get() is None

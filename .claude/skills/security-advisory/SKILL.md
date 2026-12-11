@@ -160,6 +160,75 @@ this order:
    server _does_ claim (allowed directories, Roots, `robots.txt`) is one. The
    caveat bears on severity and scope; it is never a reason to skip reading
    a report.
+4. **For `git`: does the model reach it, or the repository?** `git` trusts
+   the repository it operates on, as Git does (`SECURITY.md`, and the git
+   README's "Security model"). A report whose trigger is the repository's own
+   configuration, hooks, attributes, filter or merge drivers, Git LFS or
+   submodule settings, or contents that point outside it (alternates,
+   includes, `gitdir` links, linked worktrees, submodule Git directories) is
+   **out of scope**, however it was planted, including through a file a
+   checkout or merge wrote. It stays in scope when **a tool call's
+   arguments** reach outside `--repository`, inject an option, or make a
+   tool's output expose a credential, or when the flaw is in a transport.
+   Out of scope here means **close** (step 3) with one of the replies below,
+   never a fix that adds hardening against repository content.
+
+   **Which reply.** Until the release that ships #5844, the git README
+   published to users still claims some of the hardening this model retires,
+   so a report of a bypass is a fair finding against what was documented
+   when it was filed. Such a report gets the **transition** reply, which says
+   so. A report filed after that release gets the **standing** reply. Until
+   the milestone merge to `main`, the new `SECURITY.md` and README wording
+   exist only on `v2/main`: link those copies
+   (`https://github.com/modelcontextprotocol/servers/blob/v2/main/SECURITY.md`
+   and `…/blob/v2/main/src/git/README.md#security-model`) rather than the
+   bare file names.
+
+   Transition reply. Fill in what the report bypassed, and pick the release
+   wording by the date you **reply**, not the date it was filed: "the next
+   release of mcp-server-git removes … will no longer claim" before the
+   release that ships #5844 is published, "mcp-server-git <version> removed
+   … no longer claims" (naming that version) after.
+
+   ```text
+   Thank you for this report. When you filed it, mcp-server-git's README did
+   claim <the boundary the report bypassed>, so this was a fair finding
+   against what we documented.
+
+   Since then we have changed the server's threat model, and reports like
+   this one were part of the reason: each fix for this class exposed another
+   bypass. Git itself makes no such promise: it treats the repository as
+   trusted, runs the programs its configuration and hooks name, and does not
+   consider a repository from an untrusted source safe to work in
+   (https://git-scm.com/docs/git#_security). mcp-server-git now follows the
+   same model. The repository is trusted; the model's tool-call arguments
+   are not.
+
+   In line with that, <the next release of mcp-server-git removes |
+   mcp-server-git <version> removed> the hardening this report bypasses,
+   along with the README's claim. The new boundary is documented in
+   SECURITY.md and in the server's README ("Security model"). Since the
+   server <will no longer claim | no longer claims> this boundary,
+   we are closing the report rather than fixing it, and no advisory will be
+   published for it. A tool call whose arguments reach outside
+   --repository, inject an option into a Git command or expose a credential
+   is still in scope, and we would welcome a report of any of those.
+   ```
+
+   Standing reply:
+
+   ```text
+   Thank you for the report. mcp-server-git follows Git's own security model:
+   the repository it operates on is trusted, the way Git trusts it, and Git
+   runs the programs a repository's configuration and hooks name
+   (https://git-scm.com/docs/git#_security). This report depends on the
+   repository's own <configuration | hooks | attributes | contents>, not on
+   the arguments of a tool call, so it is outside the server's security
+   boundary as documented in SECURITY.md and the server's README ("Security
+   model"). We are closing it on that basis. If you can reach the same effect
+   through a tool call's arguments alone, against a repository with no
+   hostile content, please send that reproduction as a new report.
+   ```
 
 ⚠️ **"The SDK's problem" is not a reason to say it in public.** A genuine,
 unfixed vulnerability handed to a public SDK issue is disclosed, by us, on
@@ -177,7 +246,7 @@ names the symptom rather than the class:
 | Server | What it can reach | Classes to check |
 | --- | --- | --- |
 | `filesystem` | Reads and writes the local disk, limited to the allowed directories and the client's Roots | **Path traversal** (`..`, absolute paths, Windows drive and UNC forms, a prefix match that lets `/data` admit `/data-other`); **symlink escape** (a link inside an allowed directory pointing out of it, a link swapped in between check and use); **Roots bypass** (the allowed set not narrowed or refreshed as the client's Roots say) |
-| `git` | Runs git against repository paths it is given | **Path traversal** and **symlink escape** out of the configured repository; **Roots bypass**; **argument injection** (a value that starts with `-` read by git as an option) |
+| `git` | Runs git against repository paths it is given, in repositories it trusts | **Path traversal** and **symlink escape** through a tool call's arguments, out of the configured repository; **argument injection** (a value that starts with `-` read by git as an option); **credential exposure** in tool output (`git_remote` URLs). Not a class: a hostile repository's own content (item 4 above) |
 | `fetch` | Makes outbound HTTP requests to URLs it is given | **SSRF** (loopback, private and link-local addresses, cloud metadata endpoints, a redirect or a DNS answer that lands on one); **robots bypass** (`robots.txt` not honored, or not re-checked after a redirect, when the server claims to honor it) |
 
 `everything`, `memory`, `sequentialthinking` and `time` reach much less:

@@ -1180,6 +1180,9 @@ test("the model is granted no shell, no writes and no network", () => {
   const args = step.with.claude_args;
   assert.match(args, /--tools "Read,Grep,Glob"/);
   assert.match(args, /--allowedTools "Read,Grep,Glob"/);
+  // The action defaults to auto mode, where a safety review rather than the
+  // allow list decides an uncovered call; the job opts back out.
+  assert.match(args, /--permission-mode default/);
   const denied = /--disallowedTools "([^"]+)"/.exec(args)[1].split(",");
   for (const tool of [
     "Bash",

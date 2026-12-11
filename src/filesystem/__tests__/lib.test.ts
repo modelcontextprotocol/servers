@@ -27,6 +27,7 @@ import {
   moveFile,
   // Search & filtering functions
   searchFilesWithValidation,
+  validateListedEntry,
   // File editing functions
   applyFileEdits,
   tailFile,
@@ -769,6 +770,8 @@ describe("Lib Functions", () => {
         expect(mockPinned.createFileInDirectory).toHaveBeenCalledWith(
           "/test/file.txt",
           "new content",
+          false,
+          new Map(),
         );
         expect(mockPinned.overwriteFileInDirectory).not.toHaveBeenCalled();
       });
@@ -788,6 +791,8 @@ describe("Lib Functions", () => {
           "/test/script.sh",
           "new content",
           REGULAR_FILE,
+          new Map(),
+          undefined,
         );
         // No temp file, no rename over the target (#3199), no chmod to repair
         // the permission bits of a replaced inode.
@@ -831,6 +836,7 @@ describe("Lib Functions", () => {
 
         expect(mockPinned.createDirectoryInPlace).toHaveBeenCalledWith(
           "/test/a/b",
+          new Map(),
         );
       });
     });
@@ -847,6 +853,8 @@ describe("Lib Functions", () => {
         expect(mockPinned.renameIntoDirectory).toHaveBeenCalledWith(
           "/test/source.txt",
           "/test/dest.txt",
+          new Map(),
+          new Map(),
         );
       });
 
@@ -876,6 +884,7 @@ describe("Lib Functions", () => {
         expect(mockPinned.moveFileAcrossDevices).toHaveBeenCalledWith(
           "/test/source.txt",
           "/mnt/other/dest.txt",
+          new Map(),
         );
       });
 
@@ -899,6 +908,24 @@ describe("Lib Functions", () => {
 
   describe("Search & Filtering Functions", () => {
     describe("searchFilesWithValidation", () => {
+      // An entry as the anchored listing types it. A plain file or directory
+      // is validated from the listing alone; a link, or an entry the file
+      // system did not type, goes through validatePath (#5825).
+      const listed = (
+        name: string,
+        kind: "file" | "directory" | "link" | "untyped",
+      ): Dirent =>
+        ({
+          name,
+          isFile: () => kind === "file",
+          isDirectory: () => kind === "directory",
+          isSymbolicLink: () => kind === "link",
+          isFIFO: () => false,
+          isSocket: () => false,
+          isBlockDevice: () => false,
+          isCharacterDevice: () => false,
+        }) as Dirent;
+
       beforeEach(() => {
         mockFs.realpath.mockImplementation(async (path: PathLike) =>
           path.toString(),
@@ -912,9 +939,9 @@ describe("Lib Functions", () => {
 
       it("excludes files matching exclude patterns", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "test.log", isDirectory: () => false },
-          { name: "node_modules", isDirectory: () => true },
+          listed("test.txt", "file"),
+          listed("test.log", "file"),
+          listed("node_modules", "directory"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -952,8 +979,9 @@ describe("Lib Functions", () => {
 
       it("handles validation errors during search", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "invalid_file.txt", isDirectory: () => false },
+          listed("test.txt", "file"),
+          // A link, so it is validated through realpath, which refuses it.
+          listed("invalid_file.txt", "link"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -993,9 +1021,9 @@ describe("Lib Functions", () => {
 
       it("handles complex exclude patterns with wildcards", async () => {
         const mockEntries = [
-          { name: "test.txt", isDirectory: () => false },
-          { name: "test.backup", isDirectory: () => false },
-          { name: "important_test.js", isDirectory: () => false },
+          listed("test.txt", "file"),
+          listed("test.backup", "file"),
+          listed("important_test.js", "file"),
         ];
 
         mockReaddir.mockResolvedValueOnce(mockEntries as Dirent[]);
@@ -1026,6 +1054,70 @@ describe("Lib Functions", () => {
             : ["/allowed/dir/test.txt", "/allowed/dir/important_test.js"];
         expect(result).toEqual(expectedResults);
       });
+
+      describe("validateListedEntry", () => {
+        const directory =
+          process.platform === "win32" ? "C:\\allowed\\dir" : "/allowed/dir";
+        const allowedDirs =
+          process.platform === "win32" ? ["C:\\allowed"] : ["/allowed"];
+
+        it.each(["file", "directory"] as const)(
+          "validates a listed %s from the listing, with no filesystem call",
+          async (kind) => {
+            mockFs.realpath.mockClear();
+            mockFs.lstat.mockClear();
+            await expect(
+              validateListedEntry(
+                directory,
+                listed("entry", kind),
+                allowedDirs,
+              ),
+            ).resolves.toBe(path.join(directory, "entry"));
+            expect(mockFs.realpath).not.toHaveBeenCalled();
+            expect(mockFs.lstat).not.toHaveBeenCalled();
+          },
+        );
+
+        it.each(["link", "untyped"] as const)(
+          "resolves a listed %s through validatePath",
+          async (kind) => {
+            mockFs.realpath.mockClear();
+            const entryPath = path.join(directory, "entry");
+            await expect(
+              validateListedEntry(
+                directory,
+                listed("entry", kind),
+                allowedDirs,
+              ),
+            ).resolves.toBe(entryPath);
+            expect(mockFs.realpath).toHaveBeenCalledWith(entryPath);
+          },
+        );
+
+        it("refuses a listed name that is not valid UTF-8", async () => {
+          await expect(
+            validateListedEntry(
+              directory,
+              listed("bad\uFFFD.txt", "file"),
+              allowedDirs,
+            ),
+          ).rejects.toThrow(/not valid UTF-8/);
+        });
+
+        it("refuses an entry of a directory outside the allowed directories", async () => {
+          const elsewhere =
+            process.platform === "win32" ? "C:\\elsewhere" : "/elsewhere";
+          await expect(
+            validateListedEntry(
+              elsewhere,
+              listed("a.txt", "file"),
+              allowedDirs,
+            ),
+          ).rejects.toThrow(
+            /^Access denied - path outside allowed directories/,
+          );
+        });
+      });
     });
   });
 
@@ -1051,6 +1143,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\nmodified line2\nline3\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1068,6 +1162,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\nprice=$$; match=$&; before=$`; after=$'\nline3\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1092,6 +1188,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "first line\nline2\nthird line\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1106,6 +1204,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "  line1\n    modified line2\n  line3\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1118,6 +1218,8 @@ describe("Lib Functions", () => {
           "/test/script.sh",
           "line1\nmodified line2\nline3\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
         expect(mockFs.writeFile).not.toHaveBeenCalled();
         expect(mockFs.rename).not.toHaveBeenCalled();
@@ -1159,6 +1261,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           'function test() {\n  console.log("world");\n  console.log("test");\n  return false;\n}',
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1178,6 +1282,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "    if (condition) {\n        doSomethingElse();\n        doAnotherThing();\n    }",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
 
@@ -1192,6 +1298,8 @@ describe("Lib Functions", () => {
           expect.any(String),
           "line1\r\nmodified line2\r\nline3\r\n",
           REGULAR_FILE,
+          new Map(),
+          expect.any(Buffer),
         );
       });
     });

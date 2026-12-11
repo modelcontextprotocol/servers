@@ -23,6 +23,9 @@
 # initialize handshake, and a 2026-07-28 client sessionlessly. No handler reads
 # the session or calls back to the client (roots, sampling, elicitation,
 # logging), so nothing differs between them.
+# Simplifying a page runs under one deadline shared by every stage, and at
+# most `--max-concurrent-extractions` pages are simplified at once (#5866; see
+# `simplify.py` and `concurrency.py`).
 
 import asyncio
 import codecs
@@ -30,6 +33,7 @@ import ipaddress
 import os
 import re
 import socket
+import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -46,8 +50,9 @@ from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
 from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
-from . import simplify
+from . import readability_js, simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
+from .concurrency import max_concurrent_extractions_from_env
 from .pinning import pin_direct_connections
 from .readability_js import extract_article
 from .timeout import (
@@ -226,7 +231,9 @@ def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
             )
 
 
-def extract_content_from_html(html: str, use_readability_js: bool = True) -> str:
+def extract_content_from_html(
+    html: str, use_readability_js: bool = True, deadline: float | None = None
+) -> str:
     """The page ``html`` as Markdown, with its title on top, for the model.
 
     Args:
@@ -236,8 +243,12 @@ def extract_content_from_html(html: str, use_readability_js: bool = True) -> str
             pure-Python extractor when it is unavailable, fails or times out.
             False always uses the pure-Python extractor, so no Node.js (or
             npm) process is started (#4199).
+        deadline: The `time.monotonic()` by which every stage must be done
+            (#5866); default `simplify.DEADLINE_SECONDS` from now. Each
+            Readability.js run gets at most half of what is left, so the
+            worker always has time to fall back on the pure-Python extractor.
 
-    Readability.js runs here, under its own timeout; everything else runs in
+    Readability.js runs here, under that deadline; everything else runs in
     the worker process in `simplify`, under a time limit and a memory limit,
     and its Markdown is capped (see there). The page goes to the worker on a
     pipe, so the pure-Python path needs no writable filesystem. Synchronous
@@ -247,19 +258,69 @@ def extract_content_from_html(html: str, use_readability_js: bool = True) -> str
     Returns:
         The Markdown, or `simplify.FAILED` when the page could not be simplified
     """
-    article = extract_article(html) if use_readability_js else None
-    first = simplify.run_worker(html, article)
+    if deadline is None:
+        deadline = time.monotonic() + simplify.DEADLINE_SECONDS
+    if use_readability_js:
+        # Finding Node.js, and the one-time npm install on first use (or the
+        # wait for another call's), has its own timeouts and is not part of
+        # the page's deadline: the time it takes is added back.
+        started = time.monotonic()
+        readability_js.node_path()
+        deadline += time.monotonic() - started
+
+    def left() -> float:
+        return deadline - time.monotonic()
+
+    article = extract_article(html, left() / 2) if use_readability_js else None
+    first = simplify.run_worker(html, article, timeout=left())
     if first is None:
         return simplify.FAILED
     # The page hides more text than Readability.js extracted (#3878): run it
     # again with that content shown, and keep whichever result has more text.
-    # If either second run fails, the first result stands.
-    recovered = extract_article(first.unhidden) if first.unhidden is not None else None
-    if recovered is not None:
-        second = simplify.run_worker(html, article, recovered)
+    # If either second run fails, or no time is left for it, the first result
+    # stands.
+    recovered = (
+        extract_article(first.unhidden, left() / 2)
+        if first.unhidden is not None and left() > 0
+        else None
+    )
+    if recovered is not None and left() > 0:
+        second = simplify.run_worker(html, article, recovered, timeout=left())
         if second is not None:
             return second.markdown
     return first.markdown
+
+
+async def _simplify(
+    url: str,
+    page_raw: str,
+    use_readability_js: bool,
+    slots: asyncio.Semaphore | None,
+) -> str:
+    """`extract_content_from_html` in a worker thread, off the event loop,
+    holding one of ``slots`` (the cap on pages simplified at once) for as long
+    as it runs. Waiting for a slot counts against the page's deadline."""
+    deadline = time.monotonic() + simplify.DEADLINE_SECONDS
+    if slots is not None:
+        try:
+            async with asyncio.timeout(simplify.DEADLINE_SECONDS):
+                await slots.acquire()
+        except TimeoutError:
+            raise ToolError(
+                f"Failed to fetch {url}: the server is busy simplifying other "
+                f"pages and none finished within {simplify.DEADLINE_SECONDS:g} s; "
+                "try again later"
+            ) from None
+    work = asyncio.ensure_future(
+        asyncio.to_thread(
+            extract_content_from_html, page_raw, use_readability_js, deadline
+        )
+    )
+    if slots is not None:
+        # Released when the work ends, not when this call does: a cancelled
+        # call leaves its thread running until the deadline stops it.
+        work.add_done_callback(lambda _: slots.release())
+    return await asyncio.shield(work)
 
 
 def get_robots_txt_url(url: str) -> str:
@@ -345,6 +406,15 @@ def make_client(
 # enormously is stopped too, and decoding itself is bounded by it (see
 # `read_capped`).
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+# How far past `MAX_RESPONSE_BYTES` the encoded bytes read may go. A cap on
+# decoded bytes alone never stops a compressed body that decodes to nothing for
+# as long as it is sent (a gzip header field that never ends, or empty deflate
+# blocks), so `read_capped` also stops once the raw bytes pass the cap plus
+# this. It covers, with wide room, the framing an incompressible body adds when stored without
+# compression: 5 bytes per 65,535 in deflate's stored blocks, and gzip's header
+# and trailer, about 400 bytes in all for a body of the full cap.
+MAX_ENCODING_OVERHEAD_BYTES = 64 * 1024
 
 # The content codings the server asks for, and the only ones it decodes. They
 # are named explicitly because httpx would also offer br and zstd whenever
@@ -462,11 +532,20 @@ async def read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool
     short. Whatever the server has not sent yet is never read: closing the
     response (leaving `stream_get`) closes the connection. The raw bytes are
     decoded here rather than by httpx, so no single step produces more than
-    one byte past the room left under ``limit`` (see `BoundedInflater`).
+    one byte past the room left under ``limit`` (see `BoundedInflater`). The
+    raw bytes read are bounded too, at ``limit`` plus
+    `MAX_ENCODING_OVERHEAD_BYTES`, so a body that decodes to little or nothing
+    cannot keep the read going.
     """
     inflater = inflater_for(response)
     body = bytearray()
+    raw_left = limit + MAX_ENCODING_OVERHEAD_BYTES
     async for raw in response.aiter_raw():
+        raw_left -= len(raw)
+        if raw_left < 0:
+            # Far more encoded bytes than a body within the cap is sent in,
+            # however little they decoded to (see `MAX_ENCODING_OVERHEAD_BYTES`).
+            return bytes(body[:limit]), True
         pending = raw
         while pending:
             room = limit - len(body)
@@ -854,6 +933,7 @@ async def fetch_url(
     allowed_hosts: tuple[str, ...] = (),
     check_robots_txt: bool = False,
     use_readability_js: bool = True,
+    slots: asyncio.Semaphore | None = None,
 ) -> tuple[str, str]:
     """
     Fetch the URL and return the content in a form ready for the LLM, as well as a prefix string with status information.
@@ -861,6 +941,8 @@ async def fetch_url(
     With ``check_robots_txt``, every redirect hop is checked against the
     robots.txt of its own origin before it is requested. The caller has
     already checked the requested URL itself.
+
+    An HTML page is simplified holding one of ``slots``, when given (#5866).
     """
     from httpx import HTTPError
 
@@ -932,9 +1014,7 @@ async def fetch_url(
     )
 
     if is_page_html and not force_raw:
-        content = await asyncio.to_thread(
-            extract_content_from_html, page_raw, use_readability_js
-        )
+        content = await _simplify(url, page_raw, use_readability_js, slots)
         return content, ""
 
     # A response with no Content-Type would otherwise leave an empty slot here.
@@ -1010,6 +1090,9 @@ def create_server(
     user_agent_autonomous = custom_user_agent or DEFAULT_USER_AGENT_AUTONOMOUS
     user_agent_manual = custom_user_agent or DEFAULT_USER_AGENT_MANUAL
     default_timeout_ms = timeout_ms_from_env()
+    # The pages this server instance simplifies at once, across every client
+    # and request it serves.
+    slots = asyncio.Semaphore(max_concurrent_extractions_from_env())
 
     # subscriptions=False: the tool and prompt lists never change and there are
     # no resources to watch, so `subscriptions/listen` is not served and the
@@ -1090,6 +1173,7 @@ def create_server(
             allowed_hosts=allowed,
             check_robots_txt=not ignore_robots_txt,
             use_readability_js=use_readability_js,
+            slots=slots,
         )
         original_length = len(content)
         if start_index >= original_length:
@@ -1134,6 +1218,7 @@ def create_server(
                 allow_private_ips=allow_private_ips,
                 allowed_hosts=allowed,
                 use_readability_js=use_readability_js,
+                slots=slots,
             )
         except ToolError as e:
             return str(e)

@@ -417,7 +417,14 @@ holds for a maintainer's own one-line fix as much as for a feature.
   is merged with a merge commit, never squashed. Both are enforced on `main`:
   its ruleset allows only merge commits, and requires the **Source is
   v2/main** check (`main-source.yml`), which fails a PR whose head carries
-  any commit not already on `v2/main`. That ruleset has no bypass actors; a
+  any commit not already on `v2/main`. That check runs on
+  `pull_request_target`, which GitHub blocks in public repositories by
+  default since 2026-12-02, so it starts only because a **repository Actions
+  policy** (`main-source: allow pull_request_target`, under Settings →
+  Actions) allows that event for `.github/workflows/main-source.yml` alone
+  (#5827). **Keep that policy**, and widen it to no other workflow; a
+  `startup_failure` with no jobs on **Source is v2/main** means it is gone or
+  no longer matches the path. The `main` ruleset has no bypass actors; a
   release that cannot be a pure merge (a release branch, a hotfix) goes
   through only by a repo admin disabling it for that one merge and
   re-enabling it at once, which is never automated. The flow is the
@@ -450,6 +457,24 @@ client**, with the scenarios tested named under the body's "How Has This Been
 Tested?" heading. The body's sections and the full checklist are in the
 `pr-flow` skill. [`.github/pull_request_template.md`](./.github/pull_request_template.md)
 is only the "issues, not PRs" banner; it does not carry them.
+
+### The git server trusts its repository
+
+**`git` follows Git's own threat model: the repository it operates on is
+trusted, and the model is not.** `SECURITY.md` and the git README's
+"Security model" section state the boundary; the triage of a report against
+it is the `security-advisory` skill.
+
+- **In scope**: a tool call's arguments reaching outside `--repository`,
+  injecting an option into a Git command, or exposing a credential in a
+  tool's output; a transport flaw.
+- **Out of scope**: the repository's own configuration, hooks, attributes,
+  drivers or contents making Git run a program or reach outside the
+  repository, however they got there. Git behaves the same way.
+- **Add no code that defends against hostile repository content.** The
+  hardening that once did so was removed when this model was adopted
+  (#5839); a report that it is missing is answered under the out-of-scope
+  class, not by putting it back.
 
 ## Maintenance rules
 

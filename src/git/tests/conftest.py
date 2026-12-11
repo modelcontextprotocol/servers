@@ -9,6 +9,7 @@ assertion is then made on what a client receives over the wire.
 import os
 import shutil
 import stat
+import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -149,3 +150,19 @@ def tool_error(tool: str, message: str) -> dict[str, Any]:
     MCPServer prefixes the tool's own message with the tool's name.
     """
     return text_result(f"Error executing tool {tool}: {message}", is_error=True)
+
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="the payloads are POSIX shell scripts"
+)
+
+
+def root_of(repo: git.Repo) -> Path:
+    assert repo.working_dir is not None
+    return Path(repo.working_dir)
+
+
+def commit_file(repo: git.Repo, name: str, content: str) -> None:
+    (root_of(repo) / name).write_text(content, newline="\n")
+    repo.git.add(name)
+    repo.git.commit("-m", f"write {name}")

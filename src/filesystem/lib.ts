@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
 import { StringDecoder } from "string_decoder";
-import { createTwoFilesPatch } from "diff";
+import { createTwoFilesPatch, diffLines } from "diff";
 import { minimatch } from "minimatch";
 import {
   assertRepresentableRequestPath,
@@ -162,6 +162,55 @@ export async function listValidatedDirectory(
     ? readdirWithTimeout(validPath)
     : fs.readdir(validPath, { withFileTypes: true }));
   return readDirectoryInPlace(validPath);
+}
+
+/**
+ * What validatePath(path.join(validDirectory, entry.name), …, "read") returns,
+ * for an `entry` listed by listValidatedDirectory(validDirectory), computed
+ * without a filesystem call when the entry is not a link (#5825).
+ *
+ * validatePath resolves a path by walking it from its allowed directory with
+ * one lstat per component and a realpath at the end, which is what a link
+ * needs. A directory listing already holds the rest of the answer: the listed
+ * directory is a real path validatePath returned, the listing was anchored to
+ * it (readDirectoryInPlace), and the entry's own type is in the listing. An
+ * entry of a known type that is not a link is therefore the directory's real
+ * path plus its name as stored on disk, the string the walk would end at, so
+ * only the string checks validatePath makes on it run here (the path is valid
+ * UTF-8 and inside the allowed directories; on Windows, no component is a
+ * reserved device name or ends in a dot or a space). A link, or an entry the
+ * file system did not type (every is*() false), still goes through
+ * validatePath. An entry swapped for a link after the listing is no different
+ * from one swapped after validatePath: a directory is then listed anchored,
+ * which refuses it, and a file is only named.
+ */
+export async function validateListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<string> {
+  const entryPath = path.join(validDirectory, entry.name);
+  const typedNonLink =
+    !entry.isSymbolicLink() &&
+    (entry.isFile() ||
+      entry.isDirectory() ||
+      entry.isFIFO() ||
+      entry.isSocket() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice());
+  if (!typedNonLink) {
+    return validatePath(entryPath, allowedDirectories, "read");
+  }
+  assertRepresentableRequestPath(entryPath);
+  if (
+    !isPathWithinAllowedDirectories(
+      normalizePathFormat(entryPath),
+      allowedDirectories,
+    )
+  ) {
+    throw new OutsideAllowedDirectoriesError(entryPath, allowedDirectories);
+  }
+  return entryPath;
 }
 
 /**
@@ -908,15 +957,21 @@ export async function readFileContent(
 export async function writeFileContent(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     // Security: exclusive creation fails if a file or symlink exists, so a
     // pre-existing symlink is never written through; the directory is pinned
     // (see pinned-directory.ts), so a swapped one is never written through.
-    await createFileInDirectory(filePath, content);
+    await createFileInDirectory(
+      filePath,
+      content,
+      false,
+      readOnlyDirectories.identities,
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      await overwriteInPlace(filePath, content);
+      await overwriteInPlace(filePath, content, readOnlyDirectories);
     } else {
       throw error;
     }
@@ -952,12 +1007,20 @@ export async function writeFileContent(
 async function overwriteInPlace(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories,
+  unchangedFrom?: Buffer,
 ): Promise<void> {
   const expected = await fs.lstat(filePath, { bigint: true });
   if (!expected.isFile()) {
     throw new Error(`Refusing to write: not a regular file: ${filePath}`);
   }
-  await overwriteFileInDirectory(filePath, content, expected);
+  await overwriteFileInDirectory(
+    filePath,
+    content,
+    expected,
+    readOnlyDirectories.identities,
+    unchangedFrom,
+  );
 }
 
 /**
@@ -974,11 +1037,17 @@ async function overwriteInPlace(
 export async function appendFileContent(
   filePath: string,
   content: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     // O_APPEND here too: another append can reach the file between its
     // creation and this write, and must not be overwritten.
-    await createFileInDirectory(filePath, content, true);
+    await createFileInDirectory(
+      filePath,
+      content,
+      true,
+      readOnlyDirectories.identities,
+    );
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
@@ -989,17 +1058,26 @@ export async function appendFileContent(
   if (!expected.isFile()) {
     throw new Error(`Refusing to append: not a regular file: ${filePath}`);
   }
-  await appendFileInDirectory(filePath, content, expected);
+  await appendFileInDirectory(
+    filePath,
+    content,
+    expected,
+    readOnlyDirectories.identities,
+  );
 }
 
 /** Create a directory and any missing parents (see pinned-directory.ts). */
-export async function createDirectory(directoryPath: string): Promise<void> {
-  createDirectoryInPlace(directoryPath);
+export async function createDirectory(
+  directoryPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<void> {
+  createDirectoryInPlace(directoryPath, readOnlyDirectories.identities);
 }
 
 export async function moveFile(
   sourcePath: string,
   destinationPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   // The move_file tool contract (and README) state the operation fails if the
   // destination already exists. fs.rename would silently overwrite it, which is
@@ -1012,13 +1090,22 @@ export async function moveFile(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       // The destination's directory is pinned (see pinned-directory.ts).
       try {
-        renameIntoDirectory(sourcePath, destinationPath);
+        renameIntoDirectory(
+          sourcePath,
+          destinationPath,
+          readOnlyDirectories.identities,
+          readOnlyDirectories.ancestors,
+        );
       } catch (renameError) {
         // rename cannot cross a device boundary: copy, then remove (#5188).
         if ((renameError as NodeJS.ErrnoException).code !== "EXDEV") {
           throw renameError;
         }
-        await moveFileAcrossDevices(sourcePath, destinationPath);
+        await moveFileAcrossDevices(
+          sourcePath,
+          destinationPath,
+          readOnlyDirectories.identities,
+        );
       }
       return;
     }
@@ -1037,12 +1124,17 @@ export async function moveFile(
 export async function copyFile(
   sourcePath: string,
   destinationPath: string,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<void> {
   try {
     await fs.lstat(destinationPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      await copyFileInDirectory(sourcePath, destinationPath);
+      await copyFileInDirectory(
+        sourcePath,
+        destinationPath,
+        readOnlyDirectories.identities,
+      );
       return;
     }
     throw error;
@@ -1058,13 +1150,88 @@ interface FileEdit {
 
 /**
  * The line ending a file predominantly uses: CRLF when more of its line breaks
- * are CRLF than bare LF, otherwise LF. A file with mixed endings is written
- * back with its predominant one.
+ * are CRLF than bare LF, otherwise LF. The line breaks an edit adds take it
+ * (see LineBreaks).
  */
 export function detectLineEnding(text: string): "\r\n" | "\n" {
   const crlf = text.match(/\r\n/g)?.length ?? 0;
   const lf = (text.match(/\n/g)?.length ?? 0) - crlf;
   return crlf > lf ? "\r\n" : "\n";
+}
+
+/**
+ * The line breaks of a file, one per break of its LF-normalized text, in
+ * order (#5829): the break as it is on disk ("\r\n" or "\n"), or undefined
+ * for a break an edit put there, which takes the file's predominant ending
+ * when the file is written.
+ */
+type LineBreaks = Array<"\r\n" | "\n" | undefined>;
+
+function lineBreaksOf(rawText: string): LineBreaks {
+  return (rawText.match(/\r\n|\n/g) ?? []) as LineBreaks;
+}
+
+/**
+ * The line breaks of `edited`, carried over from `breaks`, the breaks of
+ * `original` (both LF-normalized), through the same line diff that
+ * createUnifiedDiff shows (#5909). So every change to a line ending is a
+ * change the returned diff shows, whichever way the edits matched:
+ *
+ * - a line the diff keeps keeps its own ending, even when oldText and newText
+ *   both repeat it as context;
+ * - where the diff replaces lines one for one, each keeps the ending of the
+ *   line it replaces (an edit within lines changes no ending);
+ * - where it replaces some number of lines with a different number, every
+ *   line it adds is new, and takes the predominant ending.
+ *
+ * No spread: an edit can add more lines than a call takes arguments.
+ */
+function carryLineBreaks(
+  original: string,
+  edited: string,
+  breaks: LineBreaks,
+): LineBreaks {
+  const carried: LineBreaks = [];
+  let from = 0;
+  let removed = 0;
+  let added = 0;
+  // A run of removed and added lines between two kept ones.
+  const endRun = () => {
+    for (let k = 0; k < added; k++) {
+      carried.push(removed === added ? breaks[from + k] : undefined);
+    }
+    from += removed;
+    removed = 0;
+    added = 0;
+  };
+  for (const change of diffLines(original, edited)) {
+    if (change.removed) {
+      removed += change.count;
+    } else if (change.added) {
+      added += change.count;
+    } else {
+      endRun();
+      for (let k = 0; k < change.count; k++) carried.push(breaks[from++]);
+    }
+  }
+  endRun();
+  // The last line of `edited` has a break only when it ends with one.
+  carried.length = countBreaks(edited);
+  return carried;
+}
+
+function countBreaks(text: string): number {
+  return text.split("\n").length - 1;
+}
+
+/** `text` (LF-normalized) with each break written as `breaks` records it. */
+function withLineBreaks(
+  text: string,
+  breaks: LineBreaks,
+  eol: "\r\n" | "\n",
+): string {
+  let index = 0;
+  return text.replace(/\n/g, () => breaks[index++] ?? eol);
 }
 
 function leadingWhitespace(line: string): string {
@@ -1303,15 +1470,56 @@ export function describeEditMismatch(
   return parts.join("\n\n");
 }
 
+// The edit_file call in progress on each path, which the next call on that
+// path waits for (#5856). Without it two concurrent calls both read the
+// original file, and the write that landed last discarded the other's edit
+// while both reported success.
+const editsInProgress = new Map<string, Promise<unknown>>();
+
+/**
+ * Apply `edits` to the file at `filePath` and return the diff. Calls on one
+ * path in this process run one after the other, each on the file as the one
+ * before left it; a write by another process between this call's read and
+ * its write makes it fail rather than overwrite that write (see
+ * overwriteFileInDirectory).
+ */
 export async function applyFileEdits(
   filePath: string,
   edits: FileEdit[],
   dryRun: boolean = false,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
-  // Read file content and normalize line endings, remembering which ending
-  // the file uses so the edited file is written back with it (#4991).
-  const rawContent = await readFileContent(filePath);
+  const previous = editsInProgress.get(filePath) ?? Promise.resolve();
+  const run = () =>
+    applyFileEditsInTurn(filePath, edits, dryRun, readOnlyDirectories);
+  // Whether the previous call succeeded or failed, this one runs next.
+  const result = previous.then(run, run);
+  const settled = result.catch(() => undefined);
+  editsInProgress.set(filePath, settled);
+  try {
+    return await result;
+  } finally {
+    if (editsInProgress.get(filePath) === settled) {
+      editsInProgress.delete(filePath);
+    }
+  }
+}
+
+async function applyFileEditsInTurn(
+  filePath: string,
+  edits: FileEdit[],
+  dryRun: boolean,
+  readOnlyDirectories: ReadOnlyDirectories,
+): Promise<string> {
+  // Read file content and normalize line endings, remembering each line
+  // break so the edited file is written back with the endings it was read
+  // with (#4991): each line the returned diff keeps keeps its own, even in a
+  // file with mixed endings (#5829, #5909), and new ones take the predominant
+  // ending (see carryLineBreaks).
+  const rawBytes = await readFileInDirectory(filePath);
+  const rawContent = rawBytes.toString("utf-8");
   const eol = detectLineEnding(rawContent);
+  const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
 
   // Apply edits sequentially
@@ -1321,7 +1529,8 @@ export async function applyFileEdits(
     const normalizedNew = normalizeLineEndings(edit.newText);
 
     // If exact match exists, use it
-    if (modifiedContent.includes(normalizedOld)) {
+    const at = modifiedContent.indexOf(normalizedOld);
+    if (at !== -1) {
       modifiedContent = modifiedContent.replace(
         normalizedOld,
         () => normalizedNew,
@@ -1409,10 +1618,13 @@ export async function applyFileEdits(
   // Create unified diff
   const diff = createUnifiedDiff(content, modifiedContent, filePath);
 
-  // Write the file back with the line ending it was read with (#4991).
-  if (eol === "\r\n") {
-    modifiedContent = modifiedContent.replace(/\n/g, "\r\n");
-  }
+  // Write the file back with the line endings it was read with (#4991,
+  // #5829), carried through the diff above (#5909).
+  modifiedContent = withLineBreaks(
+    modifiedContent,
+    carryLineBreaks(content, modifiedContent, breaks),
+    eol,
+  );
 
   // Format diff with appropriate number of backticks
   let numBackticks = 3;
@@ -1422,7 +1634,12 @@ export async function applyFileEdits(
   const formattedDiff = `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n\n`;
 
   if (!dryRun) {
-    await overwriteInPlace(filePath, modifiedContent);
+    await overwriteInPlace(
+      filePath,
+      modifiedContent,
+      readOnlyDirectories,
+      rawBytes,
+    );
   }
 
   return formattedDiff;
@@ -1582,21 +1799,38 @@ export async function searchFilesWithValidation(
 
   // `currentPath` is the path reported, built from the requested root;
   // `validPath` is what validatePath resolved it to, which the listing is
-  // anchored to.
+  // anchored to. Returns false when a subdirectory is skipped as validation
+  // would skip it (see below), so its caller drops it from the results too.
   async function search(currentPath: string, validPath: string) {
     let entries: Dirent[];
     try {
       entries = await listValidatedDirectory(validPath, true);
     } catch (error) {
       // The starting path failing is the request failing, and a timeout ends
-      // the whole search (see FsTimeoutError). A subdirectory that cannot be
-      // read is skipped, but reported to the caller, so the result never reads
-      // as complete when it is not (#5189).
+      // the whole search (see FsTimeoutError).
       if (currentPath === rootPath || error instanceof FsTimeoutError) {
         throw error;
       }
+      // A subdirectory was validated from its parent's listing
+      // (validateListedEntry), with no filesystem call, and the walk of its
+      // earlier siblings ran between that listing and this one. If it was
+      // replaced by a link in that time, the error of this listing describes
+      // the link's target (missing, a file, a directory), which may be
+      // outside the allowed directories (#5908). So it is validated in full
+      // now, only on this failure path: one validatePath refuses is skipped
+      // silently, as it would have been before the listing fast path (#5825).
+      try {
+        await validatePath(validPath, allowedDirectories, "read");
+      } catch (validationError) {
+        if (validationError instanceof FsTimeoutError) {
+          throw validationError;
+        }
+        return false;
+      }
+      // A subdirectory that cannot be read is skipped, but reported to the
+      // caller, so the result never reads as complete when it is not (#5189).
       onUnreadable?.(currentPath, error);
-      return;
+      return true;
     }
 
     for (const entry of entries) {
@@ -1617,10 +1851,10 @@ export async function searchFilesWithValidation(
       // results as if they were complete.
       let validEntryPath: string;
       try {
-        validEntryPath = await validatePath(
-          fullPath,
+        validEntryPath = await validateListedEntry(
+          validPath,
+          entry,
           allowedDirectories,
-          "read",
         );
       } catch (error) {
         if (error instanceof FsTimeoutError) {
@@ -1630,14 +1864,23 @@ export async function searchFilesWithValidation(
       }
 
       // Use glob matching for the search pattern
-      if (minimatch(relativePath, pattern, { dot: true })) {
+      const matched = minimatch(relativePath, pattern, { dot: true });
+      if (matched) {
         results.push(fullPath);
       }
 
-      if (entry.isDirectory()) {
-        await search(fullPath, validEntryPath);
+      // A subdirectory refused when it is listed is skipped like any refused
+      // entry. Its listing added nothing, so its own match is still the last
+      // result.
+      if (
+        entry.isDirectory() &&
+        !(await search(fullPath, validEntryPath)) &&
+        matched
+      ) {
+        results.pop();
       }
     }
+    return true;
   }
 
   await search(rootPath, rootPath);

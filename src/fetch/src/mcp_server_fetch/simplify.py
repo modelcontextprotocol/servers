@@ -4,8 +4,8 @@
 # Simplification is CPU-bound Python: readabilipy's pure-Python extractor,
 # the check for content Readability.js dropped as hidden (#3878), markdownify,
 # and the page title (`title.py`). A thread cannot be stopped, so it runs in a
-# child process that is killed, with anything it started, after
-# WORKER_TIMEOUT_SECONDS. The child is started with `readability_js._run`, so
+# child process that is killed, with anything it started, when the page's
+# deadline passes. The child is started with `readability_js._run`, so
 # it gets the same handling as the Node.js child: its own process group, and
 # bounded stdout and stderr that never reach the server's stdout.
 #
@@ -21,16 +21,26 @@
 #
 # Limits, each passed from the server to the worker on its command line:
 #
-# - Time: the worker is killed after WORKER_TIMEOUT_SECONDS, and the page is
-#   reported as failing to simplify.
+# - Time: one deadline per page, DEADLINE_SECONDS from when the page has been
+#   read, that every stage draws from (#5866): waiting for an extraction slot
+#   (`server.py`), each Readability.js run, and each worker run. Before, each
+#   stage had a budget of its own, and they added up to two minutes. The
+#   worker is killed when the deadline passes, and the page is reported as
+#   failing to simplify. A Readability.js run takes at most half of what is
+#   left (and never more than its own 30 s), so that the worker always has
+#   time to fall back on the pure-Python extractor.
 # - Output: the Markdown is cut at OUTPUT_LIMIT_BYTES (twice the HTML the
 #   server reads), with a note saying so, and the server reads no more than
 #   the worker may write.
-# - Memory: on POSIX the worker lowers its own address-space limit
-#   (RLIMIT_AS) to MEMORY_LIMIT_BYTES before it reads the page; an allocation
-#   past it fails, and the page is reported as failing to simplify. Linux
-#   enforces this limit; macOS refuses it, and Windows has no such limit, so
-#   there the time limit is what bounds the worker.
+# - Memory: MEMORY_LIMIT_BYTES on every platform (#5866). On Linux the worker
+#   lowers its own address-space limit (RLIMIT_AS) before it reads the page,
+#   and an allocation past it fails. macOS refuses that limit, so the server
+#   watches the worker's footprint and kills it once it is over; on Windows
+#   the server puts the worker in a job object with that memory limit
+#   (`memory.py`). Either way the page is reported as failing to simplify.
+#
+# MathML is written out as linear text (`17/64`) before conversion, and before
+# the pure-Python extractor reads the page (`mathml.py`, #5859).
 #
 # `limit_colspans` clamps table cells' colspans before conversion, so that a
 # table's Markdown stays proportional to its HTML: a page's cells may add, in
@@ -52,13 +62,15 @@ import readabilipy.simple_json
 from bs4 import BeautifulSoup, Tag
 
 from . import readability_js
+from .mathml import linearize_math, linearize_math_html
 from .title import with_page_title
 
 if sys.platform != "win32":  # pragma: no branch  # Windows has no resource module
     import resource
 
-# How long one worker run may take before it is killed.
-WORKER_TIMEOUT_SECONDS = 30.0
+# The page's deadline: how long simplifying it may take, from when it has been
+# read, across every stage (see above).
+DEADLINE_SECONDS = 60.0
 # The most Markdown kept, in UTF-8 bytes: twice the 5 MiB of HTML the server
 # reads of a page (`server.MAX_RESPONSE_BYTES`), which no ordinary page's
 # Markdown approaches.
@@ -211,6 +223,8 @@ def to_markdown(content_html: str) -> str:
         return FAILED
     # What `markdownify.markdownify` does, with the colspans clamped first.
     soup = BeautifulSoup(content_html, "html.parser")
+    # MathML as linear text (`17/64`), not its digits run together (#5859).
+    linearize_math(soup)
     limit_colspans(soup)
     content = markdownify.MarkdownConverter(heading_style=markdownify.ATX).convert_soup(
         soup
@@ -264,7 +278,8 @@ def convert(
     unhidden: str | None = None
     too_large = False
     if article is None:
-        content = _readability_content(html)
+        # The pure-Python extractor drops MathML; its linear text is kept.
+        content = _readability_content(linearize_math_html(html))
     elif recovered is None:
         content = article
         unhidden = _unhidden_page(html, article)
@@ -351,10 +366,19 @@ def main(argv: list[str]) -> int:
 
 
 def run_worker(
-    html: str, article: str | None, recovered: str | None = None
+    html: str,
+    article: str | None,
+    recovered: str | None = None,
+    timeout: float | None = None,
 ) -> Simplified | None:
-    """Run the worker on the page under WORKER_TIMEOUT_SECONDS, or None when
-    it failed or was stopped (the reason is logged to stderr)."""
+    """Run the worker on the page for at most ``timeout`` seconds (default
+    DEADLINE_SECONDS), or None when it failed or was stopped (the reason is
+    logged to stderr)."""
+    if timeout is None:
+        timeout = DEADLINE_SECONDS
+    if timeout <= 0:
+        readability_js._log("no time is left to simplify the page")
+        return None
     done = readability_js._run(
         [
             sys.executable,
@@ -366,7 +390,9 @@ def run_worker(
             str(OUTPUT_LIMIT_BYTES),
             str(MEMORY_LIMIT_BYTES),
         ],
-        timeout=WORKER_TIMEOUT_SECONDS,
+        timeout=timeout,
+        # Enforced by the server where the worker cannot lower its own.
+        memory_limit=MEMORY_LIMIT_BYTES,
         input=_frame([html, article, recovered]).encode("utf-8"),
         # The Markdown with its truncation note, and the unhidden page, each
         # within the limit, in UTF-8; a frame cut short is rejected below.

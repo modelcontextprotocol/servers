@@ -164,8 +164,13 @@ describe("search_files", () => {
     );
   });
 
-  it("fails closed when an entry's realpath never settles: the entry is not admitted and the search errors", async () => {
-    const stalled = path.join(dir, "cloud", "deep", "b.txt");
+  // A plain file or directory is validated from its listing, with no
+  // realpath (#5825), so the entry these stall or refuse is a link: a
+  // junction (a symlink elsewhere) whose validation ends at a realpath of its
+  // target.
+  it("fails closed when a link entry's realpath never settles: the entry is not admitted and the search errors", async () => {
+    const stalled = path.join(dir, "cloud", "deep");
+    await fs.symlink(stalled, path.join(dir, "local", "to-deep"), "junction");
     const called = stall("realpath", stalled);
     const result = await callPastTimeout(called, "search_files", {
       path: dir,
@@ -179,11 +184,10 @@ describe("search_files", () => {
     `stops with an error after visiting ${MAX_WALK_ENTRIES} entries`,
     WALK_CAP,
     async () => {
+      // The listed names are not on disk, and cost no lookup: a plain file
+      // is validated from its listing (#5825), so the walk measures the cap
+      // (#5824) rather than 100,001 filesystem misses.
       listManyFiles();
-      // The listed names do not exist on disk; resolve them as themselves so
-      // each entry costs a string check rather than a real lookup.
-      vi.spyOn(fs, "realpath").mockImplementation(((target: PathLike) =>
-        Promise.resolve(target.toString())) as typeof fs.realpath);
       const result = await call(client, "search_files", {
         path: dir,
         pattern: "nothing-matches",
@@ -195,8 +199,9 @@ describe("search_files", () => {
     },
   );
 
-  it("still skips an entry that fails for any other reason", async () => {
-    const refused = path.join(dir, "local", "a.txt");
+  it("still skips a link entry that fails for any other reason", async () => {
+    const refused = path.join(dir, "cloud", "deep");
+    await fs.symlink(refused, path.join(dir, "local", "to-deep"), "junction");
     vi.spyOn(fs, "realpath").mockImplementation(((target: PathLike) =>
       target.toString() === refused
         ? Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
@@ -205,7 +210,13 @@ describe("search_files", () => {
       path: dir,
       pattern: "**/*.txt",
     });
-    expect(textOf(result)).toBe(path.join(dir, "cloud", "deep", "b.txt"));
+    // Not local/to-deep/b.txt: the link was skipped, and the walk went on.
+    expect(textOf(result).split("\n").sort()).toEqual(
+      [
+        path.join(dir, "cloud", "deep", "b.txt"),
+        path.join(dir, "local", "a.txt"),
+      ].sort(),
+    );
   });
 });
 
