@@ -407,6 +407,15 @@ def make_client(
 # `read_capped`).
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
+# How far past `MAX_RESPONSE_BYTES` the encoded bytes read may go. A cap on
+# decoded bytes alone never stops a compressed body that decodes to nothing for
+# as long as it is sent (a gzip header field that never ends, or empty deflate
+# blocks), so `read_capped` also stops once the raw bytes pass the cap plus
+# this. It covers the framing an incompressible body adds when stored without
+# compression: 5 bytes per 65,535 in deflate's stored blocks, and gzip's header
+# and trailer, about 400 bytes in all for a body of the full cap.
+MAX_ENCODING_OVERHEAD_BYTES = 64 * 1024
+
 # The content codings the server asks for, and the only ones it decodes. They
 # are named explicitly because httpx would also offer br and zstd whenever
 # their packages happen to be installed, and decode them with no output limit.
@@ -523,11 +532,20 @@ async def read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool
     short. Whatever the server has not sent yet is never read: closing the
     response (leaving `stream_get`) closes the connection. The raw bytes are
     decoded here rather than by httpx, so no single step produces more than
-    one byte past the room left under ``limit`` (see `BoundedInflater`).
+    one byte past the room left under ``limit`` (see `BoundedInflater`). The
+    raw bytes read are bounded too, at ``limit`` plus
+    `MAX_ENCODING_OVERHEAD_BYTES`, so a body that decodes to little or nothing
+    cannot keep the read going.
     """
     inflater = inflater_for(response)
     body = bytearray()
+    raw_left = limit + MAX_ENCODING_OVERHEAD_BYTES
     async for raw in response.aiter_raw():
+        raw_left -= len(raw)
+        if raw_left < 0:
+            # More encoded bytes than any body within the cap needs, however
+            # little they decoded to (see `MAX_ENCODING_OVERHEAD_BYTES`).
+            return bytes(body[:limit]), True
         pending = raw
         while pending:
             room = limit - len(body)
