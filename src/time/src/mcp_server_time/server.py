@@ -14,8 +14,9 @@
 # handshake, and a 2026-07-28 client sessionlessly. No tool reads the session
 # or calls back to the client, so nothing differs between them.
 
+import re
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from functools import cache
 from importlib.metadata import version
@@ -251,6 +252,23 @@ def get_zoneinfo(timezone_name: str) -> ZoneInfo:
         ) from e
 
 
+def parse_date(date_str: str) -> date:
+    """The calendar date `date_str` names, accepting only `YYYY-MM-DD`.
+
+    The shape is checked first so every supported Python accepts the same
+    input: from 3.11 `date.fromisoformat` also takes `20270315` and
+    `2027-W11-1`.
+    """
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_str):
+        try:
+            return date.fromisoformat(date_str)
+        except ValueError:
+            pass  # the right shape, but not a day on the calendar
+    raise ToolError(
+        f"Invalid date: {date_str!r} is not a calendar date. Expected YYYY-MM-DD"
+    )
+
+
 class TimeServer:
     def get_current_time(self, timezone_name: str) -> TimeResult:
         """Get current time in specified timezone"""
@@ -296,16 +314,36 @@ class TimeServer:
         )
 
     def convert_time(
-        self, source_tz: str, time_str: str, target_tz: str
+        self, source_tz: str, time_str: str, target_tz: str, date_str: str | None = None
     ) -> TimeConversionResult:
-        """Convert time between timezones"""
+        """Convert time between timezones
+
+        `date_str` is the calendar date of `time_str` in `source_tz`, and
+        today there when omitted. It decides which UTC offsets apply (#5914).
+        """
         source_timezone = get_zoneinfo(source_tz)
         target_timezone = get_zoneinfo(target_tz)
 
         parsed_time = parse_time(time_str).time()
 
-        source_date = datetime.now(source_timezone).date()
+        source_date = (
+            datetime.now(source_timezone).date()
+            if date_str is None
+            else parse_date(date_str)
+        )
         source_time = datetime.combine(source_date, parsed_time, tzinfo=source_timezone)
+
+        # On the first and last days `datetime` can hold, the same instant may
+        # fall outside its range in UTC or in the target zone. Everything below
+        # converts between these three, so checking here covers all of it.
+        try:
+            source_time.astimezone(ZoneInfo("UTC")).astimezone(target_timezone)
+        except (OverflowError, ValueError):
+            raise ToolError(
+                f"Invalid date: {time_str} on {source_date.isoformat()} in "
+                f"{source_tz} cannot be converted to {target_tz} (years 1 to "
+                "9999 are supported)"
+            )
 
         # A wall-clock time skipped by a clock change (e.g. 02:30 on a DST
         # spring-forward day) does not survive a round trip through UTC.
@@ -466,10 +504,16 @@ def create_server(local_tz: str) -> MCPServer:
                 description=f"Target IANA timezone name (e.g., 'Asia/Tokyo', 'America/San_Francisco'). Optional: defaults to the server's local timezone, '{local_tz}', when omitted."
             ),
         ] = local_tz,
+        date: Annotated[
+            str | None,
+            Field(
+                description="Calendar date of the time in the source timezone, as YYYY-MM-DD (e.g., '2027-03-15'). Optional: defaults to the current date in the source timezone when omitted. Set it when the time is on another day, since UTC offsets change with daylight saving."
+            ),
+        ] = None,
     ) -> TimeConversionResult:
         require("source_timezone", source_timezone)
         require("target_timezone", target_timezone)
-        return time_server.convert_time(source_timezone, time, target_timezone)
+        return time_server.convert_time(source_timezone, time, target_timezone, date)
 
     @server.tool(
         name=TimeTools.GET_TIME_AGO.value,
