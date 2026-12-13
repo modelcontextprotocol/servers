@@ -555,9 +555,10 @@ async function anchorInAllowedDirectory(
  *
  * With `refuseLink`, a path whose own last component is a symlink is refused
  * instead of followed, wherever the link leads (#5723); links above it are
- * still resolved. The last realpath then covers only the directory above that
- * component, so a link put there after the walk saw a file or a directory is
- * not followed either.
+ * still resolved. The last realpath then only supplies the on-disk spelling of
+ * that component, and only where it names the same entry of the same directory,
+ * so a link put there after the walk saw a file or a directory is not followed
+ * either.
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
@@ -650,11 +651,20 @@ async function resolveUnicodeEquivalentPath(
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
     if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
-      const realPath = path.join(
-        await realpathWithTimeout(path.dirname(currentPath)),
-        path.basename(currentPath),
-      );
-      return isInside(realPath) ? realPath : refuse();
+      const directory = await realpathWithTimeout(path.dirname(currentPath));
+      const name = path.basename(currentPath);
+      const asWalked = path.join(directory, name);
+      if (!isInside(asWalked)) refuse();
+      // Differs from asWalked for another spelling of the entry (its letter
+      // case, or its normalization), or for a link that took its place.
+      const real = await realpathWithTimeout(asWalked).catch(() => asWalked);
+      const onDisk = path.basename(real);
+      return real !== asWalked &&
+        path.dirname(real) === directory &&
+        caseMatchKey(onDisk) === caseMatchKey(name) &&
+        (await namesOneEntry(directory, name, onDisk))
+        ? real
+        : asWalked;
     }
     const realPath = await realpathWithTimeout(currentPath);
     if (!isInside(realPath)) refuse();

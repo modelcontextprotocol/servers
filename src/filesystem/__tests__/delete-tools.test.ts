@@ -816,6 +816,34 @@ describe("between the check and the delete", () => {
   });
 });
 
+describe("a name spelled differently from the one on disk", () => {
+  it.each([
+    ["letter case", "Docs", "docs"],
+    ["normalization", "caf\u00e9", "cafe\u0301"],
+  ])("is deleted under its own, for %s", async (_what, onDisk, requested) => {
+    const directory = path.join(dir, onDisk);
+    const note = path.join(dir, `${onDisk}.txt`);
+    await fs.mkdir(directory);
+    await fs.writeFile(note, "");
+    const { client, asked } = await session("auto");
+    for (const [name, p, real] of [
+      ["delete_directory", path.join(dir, requested), directory],
+      ["delete_file", path.join(dir, `${requested}.txt`), note],
+    ]) {
+      // A volume that tells the two spellings apart has no such entry. A
+      // missing normalization is respelled by the server on any volume.
+      const result = await call(client, name, { path: p });
+      if (onDisk === "Docs" && !exists(p) && exists(real)) {
+        expectError(result, /ENOENT/);
+        continue;
+      }
+      expect(result.isError).toBeFalsy();
+      expect(asked.at(-1)).toContain(shown(real));
+      expect(exists(real)).toBeUndefined();
+    }
+  });
+});
+
 describe("recognizing an allowed directory", () => {
   it.skipIf(onWindows)("goes by identity as well as spelling", async () => {
     // Allowed only through a link, as a Root whose resolved form was dropped.
