@@ -258,7 +258,7 @@ src/everything
 - `bearer-auth.ts`
   - `parseAuthTokens()`: reads `MCP_AUTH_TOKENS` (unset: no authentication). `requireBearerToken(tokens)`: Express middleware that answers `401` without a valid token and puts the token's principal on the request.
 - `idle-sessions.ts`
-  - `watchIdleSessions(timeoutMillis, evict)`: decides when a 2025-era Streamable HTTP session has been idle too long. A request counts as activity until its response closes, so an open stream or a running call keeps its session; `evict` is called once for a session with no open response for the timeout.
+  - `watchIdleSessions(timeoutMillis, evict)`: decides when a 2025-era Streamable HTTP session has been idle too long. An HTTP request counts as activity until its response closes, and a JSON-RPC request until it is answered or cancelled, so an open stream keeps its session, and so does a running call even after its client's connection drops; `evict` is called once for a session with neither for the timeout.
   - `sessionIdleTimeoutMillis()`: reads `SESSION_IDLE_TIMEOUT_MILLIS` (default 30 minutes; `0` disables eviction).
 - `in-memory-event-store.ts`
   - `InMemoryEventStore`: the Streamable HTTP transport's event store for resumability. Replays only the events of the stream a `Last-Event-ID` belongs to, and reports an unknown event ID as having no stream, so the SDK refuses the resume.

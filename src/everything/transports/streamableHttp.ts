@@ -317,6 +317,23 @@ export function createApp(
           }
         };
 
+        // A request keeps its session from being evicted until it is answered
+        // or cancelled, even once its HTTP response has closed (#5913). The
+        // server chains to this onmessage when it connects; a response that
+        // fails to send ends its request too, since it is not sent again.
+        // (Only an initialized session's messages get this far, so the id is set.)
+        transport.onmessage = (message) => {
+          idle.received(transport.sessionId!, message);
+        };
+        const send = transport.send.bind(transport);
+        transport.send = async (message, options) => {
+          try {
+            await send(message, options);
+          } finally {
+            idle.sent(transport.sessionId!, message);
+          }
+        };
+
         // Connect the transport to the MCP server BEFORE handling the request
         // so responses can flow back through the same transport
         await server.connect(transport);
@@ -330,7 +347,7 @@ export function createApp(
 
       // Handle the request with existing transport - no need to reconnect
       // The existing transport is already connected to the server
-      // (a request in flight keeps its session from being evicted as idle)
+      // (the session is in use for as long as this response stays open)
       idle.hold(sessionId, res);
       await transport.handleRequest(req, res);
     } catch (error) {

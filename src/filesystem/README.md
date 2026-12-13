@@ -164,18 +164,29 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string)
     - `head` (non-negative integer, optional): First N lines; `0` returns no lines
     - `tail` (non-negative integer, optional): Last N lines; `0` returns no lines
-  - Always treats the file as UTF-8 text regardless of extension
+  - Always decodes the file as UTF-8, whatever its extension or actual encoding.
+    Bytes that are not valid UTF-8 come back as the replacement character U+FFFD,
+    not as an error. To get the exact bytes of a binary file or a file in another
+    encoding, use `read_media_file`, which returns them as base64
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
 
 - **read_media_file**
-  - Read a file and return it as a base64-encoded content block with its MIME type
+  - Read a file and return its bytes as a base64-encoded content block with a MIME type
   - Inputs:
     - `path` (string)
-  - Reads the file and returns base64 data with the corresponding MIME type. Image and
-    audio files are returned as `image`/`audio` content; any other file type is returned as
-    an embedded `resource` (a valid MCP content block for arbitrary binary data)
+  - The MIME type comes from the file extension alone (in any letter case); the contents
+    are not inspected. The extension also decides the kind of content block:
+
+    | Extensions | Returned as |
+    |---|---|
+    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp` | `image` content |
+    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav` | `audio` content |
+    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
+    | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
+
+  - To read a UTF-8 text file as text, use `read_text_file`
 
 - **read_multiple_files**
   - Read multiple files simultaneously
@@ -248,6 +259,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
 - **list_directory**
   - List the entries directly inside a directory, one per line, with [FILE] or [DIR] prefixes
   - Input: `path` (string)
+  - A symlink is marked [DIR] when it leads to a directory within the allowed directories; any other symlink, including a dangling one or one leaving the allowed directories, is marked [FILE]
   - For sizes or a size-sorted listing, use `list_directory_with_sizes`; for a recursive view, use `directory_tree`
 
 - **list_directory_with_sizes**
@@ -258,6 +270,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `sortBy` (string, optional): Sort entries by "name" or "size" (default: "name"; "size" lists the largest first)
   - Returns detailed listing with file sizes and summary statistics
   - Shows total files, directories, and combined size
+  - A symlink is marked [DIR], and counted as a directory, when it leads to a directory within the allowed directories; any other symlink is marked [FILE]
   - An entry that cannot be stat'd (unreadable, a dangling symlink, or a symlink leaving the allowed directories) is listed with size `unknown` and left out of the combined size
 
 - **move_file**
