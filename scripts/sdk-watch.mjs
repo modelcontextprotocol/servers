@@ -424,10 +424,18 @@ export function needsManifestEdit({ group, rows, target }) {
     });
 }
 
-/** The upgrade checklist, by ecosystem and by whether a manifest moves. */
+/**
+ * The upgrade checklist, by ecosystem and by whether a manifest moves.
+ *
+ * On npm the two cases need different commands. `npm install` keeps a locked
+ * version its range still admits, so it moves the lockfile only after a range
+ * bump; a lock-only refresh takes `npm update` naming the packages (#5918).
+ *
+ * @param {NonNullable<ReturnType<typeof groupState>>} state
+ */
 export function checklist(state) {
   const edit = needsManifestEdit(state);
-  const { group, target } = state;
+  const { group, rows, target } = state;
   if (group.ecosystem === "pypi") {
     return [
       edit
@@ -437,11 +445,16 @@ export function checklist(state) {
       "- [ ] `uv run --frozen ruff format .` in each server you changed, then `npm run local:gate` at the root.",
     ];
   }
+  const behind = [
+    ...new Set(rows.filter((r) => r.behind).map((r) => r.name)),
+  ].sort();
   return [
     edit
       ? `- [ ] Bump the declared range in every manifest that declares the package(s), all to the same range. A server whose published range changes needs a changeset (\`npm run changeset\`).`
       : `- [ ] **No manifest edit needed**: every declared range already admits ${target}, so this is a lockfile refresh.`,
-    "- [ ] `npm install` at the root, and commit the refreshed `package-lock.json`.",
+    edit
+      ? "- [ ] `npm install` at the root, and commit the refreshed `package-lock.json`. The locked version no longer satisfies the new range, so this moves it."
+      : `- [ ] \`npm update ${behind.join(" ")}\` at the root, and commit the refreshed \`package-lock.json\`. \`npm install\` would change nothing: the locked version already satisfies the range.`,
     "- [ ] `npm run format`, then `npm run local:gate`.",
   ];
 }
