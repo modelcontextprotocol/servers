@@ -166,6 +166,41 @@ def is_dst(at: datetime) -> bool:
     )
 
 
+# The forms `convert_time` accepts for a time, tried in order. `%f` takes 1 to 6
+# digits, so a fraction finer than `datetime` can hold is an error, never
+# silently cut to microseconds.
+TIME_FORMATS = ("%H:%M", "%H:%M:%S", "%H:%M:%S.%f")
+
+
+def parse_time(time_str: str) -> datetime:
+    """Parse `time_str` by `TIME_FORMATS`, or raise a `ToolError` naming them.
+
+    Only the result's `time()` means anything: `strptime` fills in a 1900 date.
+    """
+    for time_format in TIME_FORMATS:
+        try:
+            return datetime.strptime(time_str, time_format)
+        except ValueError:
+            continue
+    raise ToolError(
+        "Invalid time format. Expected HH:MM, HH:MM:SS or HH:MM:SS.ffffff "
+        "(1 to 6 fractional digits) [24-hour format]"
+    )
+
+
+def iso_timestamp(at: datetime) -> str:
+    """`at` in ISO 8601, to the coarsest precision that loses nothing (#5929).
+
+    Whole seconds print without a fraction, then milliseconds, then
+    microseconds, so `42.125` seconds stays `42.125` and not `42.125000`.
+    """
+    if at.microsecond == 0:
+        return at.isoformat(timespec="seconds")
+    if at.microsecond % 1000 == 0:
+        return at.isoformat(timespec="milliseconds")
+    return at.isoformat(timespec="microseconds")
+
+
 def get_local_tz(local_tz_override: str | None = None) -> ZoneInfo:
     if local_tz_override:
         return ZoneInfo(local_tz_override)
@@ -289,10 +324,7 @@ class TimeServer:
         source_timezone = get_zoneinfo(source_tz)
         target_timezone = get_zoneinfo(target_tz)
 
-        try:
-            parsed_time = datetime.strptime(time_str, "%H:%M").time()
-        except ValueError:
-            raise ToolError("Invalid time format. Expected HH:MM [24-hour format]")
+        parsed_time = parse_time(time_str).time()
 
         source_date = (
             datetime.now(source_timezone).date()
@@ -338,13 +370,13 @@ class TimeServer:
             return (
                 TimeResult(
                     timezone=source_tz,
-                    datetime=at.isoformat(timespec="seconds"),
+                    datetime=iso_timestamp(at),
                     day_of_week=at.strftime("%A"),
                     is_dst=is_dst(at),
                 ),
                 TimeResult(
                     timezone=target_tz,
-                    datetime=target_time.isoformat(timespec="seconds"),
+                    datetime=iso_timestamp(target_time),
                     day_of_week=target_time.strftime("%A"),
                     is_dst=is_dst(target_time),
                 ),
@@ -461,7 +493,10 @@ def create_server(local_tz: str) -> MCPServer:
             ),
         ] = local_tz,
         time: Annotated[
-            str, Field(description="Time to convert in 24-hour format (HH:MM)")
+            str,
+            Field(
+                description="Time to convert in 24-hour format: HH:MM, HH:MM:SS or HH:MM:SS.ffffff (1 to 6 fractional digits)"
+            ),
         ],
         target_timezone: Annotated[
             str,
