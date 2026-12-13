@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout v2/main
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: v2/main
 
@@ -55,7 +55,7 @@ jobs:
 
       # Each Python server's `.python-version` is fetched by uv as needed.
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       # `npm outdated` reads the installed tree, so the workspaces install too.
       # No lifecycle scripts: nothing here builds.

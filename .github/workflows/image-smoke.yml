@@ -62,7 +62,7 @@ jobs:
       images: ${{ steps.list.outputs.images }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # The base is found in history, so all of it is needed.
           fetch-depth: 0
@@ -128,7 +128,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.images) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
