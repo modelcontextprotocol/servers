@@ -908,19 +908,22 @@ describe("edit_file", () => {
   });
 
   it("applies an exact edit and returns a fenced unified diff", async () => {
-    // A Windows path holds backslashes, so its ---/+++ names are C-quoted
-    // (#5877); for an ASCII path that is what JSON.stringify writes.
-    const name = file.includes("\\") ? JSON.stringify(file) : file;
     const result = await call(client, "edit_file", {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
     });
-    expect(textOf(result)).toBe(
+    // Whether the ---/+++ names are quoted depends on the temporary directory's
+    // path (#5877), so they are masked here; lib.test.ts pins the quoting.
+    const text = textOf(result).replace(
+      /^(---|\+\+\+) .*code\.ts"?\t/gm,
+      "$1 NAME\t",
+    );
+    expect(text).toBe(
       "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
-        `--- ${name}\toriginal\n` +
-        `+++ ${name}\tmodified\n` +
+        "--- NAME\toriginal\n" +
+        "+++ NAME\tmodified\n" +
         "@@ -1,4 +1,4 @@\n" +
         " function greet() {\n" +
         "   console.log('hi');\n" +
