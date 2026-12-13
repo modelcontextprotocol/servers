@@ -25,7 +25,8 @@
 # logging), so nothing differs between them.
 # Simplifying a page runs under one deadline shared by every stage, and at
 # most `--max-concurrent-extractions` pages are simplified at once (#5866; see
-# `simplify.py` and `concurrency.py`).
+# `simplify.py` and `concurrency.py`). When the client cancels the request, the
+# process doing that work is killed and no further one starts (#5838).
 
 import asyncio
 import codecs
@@ -33,6 +34,7 @@ import ipaddress
 import os
 import re
 import socket
+import threading
 import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -232,7 +234,10 @@ def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
 
 
 def extract_content_from_html(
-    html: str, use_readability_js: bool = True, deadline: float | None = None
+    html: str,
+    use_readability_js: bool = True,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> str:
     """The page ``html`` as Markdown, with its title on top, for the model.
 
@@ -247,6 +252,9 @@ def extract_content_from_html(
             (#5866); default `simplify.DEADLINE_SECONDS` from now. Each
             Readability.js run gets at most half of what is left, so the
             worker always has time to fall back on the pure-Python extractor.
+        cancel: Set, from any thread, to stop: the running process is killed,
+            no later stage starts, and `readability_js.ExtractionCancelled`
+            is raised (#5838).
 
     Readability.js runs here, under that deadline; everything else runs in
     the worker process in `simplify`, under a time limit and a memory limit,
@@ -265,14 +273,14 @@ def extract_content_from_html(
         # wait for another call's), has its own timeouts and is not part of
         # the page's deadline: the time it takes is added back.
         started = time.monotonic()
-        readability_js.node_path()
+        readability_js.node_path(cancel)
         deadline += time.monotonic() - started
 
     def left() -> float:
         return deadline - time.monotonic()
 
-    article = extract_article(html, left() / 2) if use_readability_js else None
-    first = simplify.run_worker(html, article, timeout=left())
+    article = extract_article(html, left() / 2, cancel) if use_readability_js else None
+    first = simplify.run_worker(html, article, timeout=left(), cancel=cancel)
     if first is None:
         return simplify.FAILED
     # The page hides more text than Readability.js extracted (#3878): run it
@@ -280,12 +288,14 @@ def extract_content_from_html(
     # If either second run fails, or no time is left for it, the first result
     # stands.
     recovered = (
-        extract_article(first.unhidden, left() / 2)
+        extract_article(first.unhidden, left() / 2, cancel)
         if first.unhidden is not None and left() > 0
         else None
     )
     if recovered is not None and left() > 0:
-        second = simplify.run_worker(html, article, recovered, timeout=left())
+        second = simplify.run_worker(
+            html, article, recovered, timeout=left(), cancel=cancel
+        )
         if second is not None:
             return second.markdown
     return first.markdown
@@ -299,7 +309,10 @@ async def _simplify(
 ) -> str:
     """`extract_content_from_html` in a worker thread, off the event loop,
     holding one of ``slots`` (the cap on pages simplified at once) for as long
-    as it runs. Waiting for a slot counts against the page's deadline."""
+    as it runs. Waiting for a slot counts against the page's deadline.
+
+    Cancelling this call stops that work (#5838): the thread is told, kills
+    the process it is waiting for, and ends."""
     deadline = time.monotonic() + simplify.DEADLINE_SECONDS
     if slots is not None:
         try:
@@ -311,16 +324,29 @@ async def _simplify(
                 f"pages and none finished within {simplify.DEADLINE_SECONDS:g} s; "
                 "try again later"
             ) from None
-    work = asyncio.ensure_future(
-        asyncio.to_thread(
-            extract_content_from_html, page_raw, use_readability_js, deadline
-        )
-    )
+    cancel = threading.Event()
+
+    def extract() -> str:
+        try:
+            return extract_content_from_html(
+                page_raw, use_readability_js, deadline, cancel
+            )
+        except readability_js.ExtractionCancelled:
+            # `cancel` is set only below, on the way out with CancelledError,
+            # so nothing receives this.
+            return simplify.FAILED
+
+    work = asyncio.ensure_future(asyncio.to_thread(extract))
     if slots is not None:
         # Released when the work ends, not when this call does: a cancelled
-        # call leaves its thread running until the deadline stops it.
+        # call's thread still has to kill and reap its process, or to finish
+        # the one-time probe for Node.js (`readability_js.node_path`).
         work.add_done_callback(lambda _: slots.release())
-    return await asyncio.shield(work)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
 
 
 def get_robots_txt_url(url: str) -> str:
@@ -1142,7 +1168,7 @@ def create_server(
         raw: Annotated[
             bool,
             Field(
-                description="Get the actual HTML content of the requested page, without simplification.",
+                description="Return the HTTP response body without HTML simplification. Fetch does not run page JavaScript: if a script adds the text you need after page load, use a browser tool.",
                 strict=True,
             ),
         ] = False,

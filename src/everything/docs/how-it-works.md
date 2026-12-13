@@ -39,9 +39,15 @@
 
 ### Module: `server/events.ts`
 
-- Serves the events extension (`io.modelcontextprotocol/events`) on 2026-07-28: `events/list`, `events/poll` and `events/stream`, with explicit schemas. Webhook delivery is not offered.
+- Serves the events extension (`io.modelcontextprotocol/events`) on 2026-07-28: `events/list`, `events/poll` and `events/stream`, with explicit schemas. The event types, cursors and replay it defines are shared with webhook delivery.
 - `clock-tick` is computed from the clock (tick *k* at *k* × 5 s), so a poll or a replaying stream needs no stored history. `custom-event` is raised by `trigger-event` through `emitCustomEvent`, a process-wide bus every open `custom-event` stream listens on.
 - A `PushStream` sends one stream's notifications in order, tagged with the request id, re-arms the heartbeat after each, and ends on cancellation, on termination, on a failed send, or when its server instance is cleaned up. An abrupt end (cancellation, a failed send, cleanup) drops what is still queued; a termination sends it first.
+
+### Modules: `server/events-webhook.ts`, `server/webhook-subscriptions.ts`, `server/webhook-outbox.ts`, `server/webhook-sender.ts`
+
+- Webhook delivery outlives the request that asked for it, while every 2026-07-28 HTTP request is served by a fresh server instance. So the subscriptions belong to the Streamable HTTP app: `createApp()` builds one `WebhookSubscriptions`, hands it to each instance through the context with the request's principal, and closes it on shutdown, which ends every timer and request it holds.
+- `events-webhook.ts` serves `events/subscribe` and `events/unsubscribe`: it checks for a principal, validates the request and turns the event type into a feed. `webhook-subscriptions.ts` owns identity, lifetime, endpoint verification, the cursor watermark and the `gap` and `terminated` envelopes. `webhook-outbox.ts` sends one subscription's messages, with retries, the rate limit and suspension. `webhook-sender.ts` makes one POST, to a checked address only (`outbound.ts` decides what is public).
+- The principal comes from `transports/bearer-auth.ts`, Express middleware that is mounted only when `MCP_AUTH_TOKENS` is set. It puts the SDK's `AuthInfo` on the request, and `createMcpHandler` passes that to the factory.
 
 ## Resource Subscriptions
 

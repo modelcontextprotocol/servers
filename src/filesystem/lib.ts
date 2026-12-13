@@ -1,3 +1,4 @@
+import { isUtf8 } from "buffer";
 import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
@@ -213,6 +214,45 @@ export async function validateListedEntry(
     throw new OutsideAllowedDirectoriesError(entryPath, allowedDirectories);
   }
   return entryPath;
+}
+
+// statfs `type` of a Linux SMB mount, in the kernel's linux/magic.h: SMB1, and
+// SMB2 and later.
+const CIFS_SUPER_MAGIC = 0xff534d42;
+const SMB2_SUPER_MAGIC = 0xfe534d42;
+
+/**
+ * Whether a listing of `directory` can type a symlink as a regular file, so
+ * that an entry typed as one still needs validatePath (#5910).
+ *
+ * A Linux SMB mount with the `mfsymlinks` option stores a link as a file of a
+ * special form. readdir takes its type from the server's attributes and
+ * reports a regular file; only lstat reads the file and reports a link. The
+ * mount option is not in the statfs result, so this is true on every SMB
+ * mount; without the option, full validation only costs time.
+ *
+ * Asked of the directory itself rather than once per walk, because a mount can
+ * sit anywhere below the walked directory. A directory whose type cannot be
+ * read is treated as one that hides links, except on a timeout, which rejects
+ * as every other timed-out call does.
+ */
+async function listsLinksAsFiles(directory: string): Promise<boolean> {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    const { type } = await withFsTimeout(
+      fs.statfs(directory),
+      "statfs",
+      directory,
+    );
+    return type === CIFS_SUPER_MAGIC || type === SMB2_SUPER_MAGIC;
+  } catch (error) {
+    if (error instanceof FsTimeoutError) {
+      throw error;
+    }
+    return true;
+  }
 }
 
 /**
@@ -992,6 +1032,28 @@ export async function getFileStats(filePath: string): Promise<FileInfo> {
   };
 }
 
+/**
+ * The metadata of an `entry` listed by listValidatedDirectory(validDirectory),
+ * following it when it is a link; undefined when the entry cannot be resolved
+ * or stat'd (a dangling link, one whose target is outside the allowed
+ * directories, an unreadable entry, one removed since the listing). The
+ * reasons are deliberately not told apart: which one it was would describe a
+ * link's target outside the allowed directories (#5743).
+ */
+export async function statListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<FileInfo | undefined> {
+  try {
+    return await getFileStats(
+      await validateListedEntry(validDirectory, entry, allowedDirectories),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 export async function readFileContent(
   filePath: string,
   encoding: string = "utf-8",
@@ -1048,8 +1110,11 @@ export async function writeFileContent(
  *   the lstat and the open. Once the handle is verified, every write goes
  *   through it.
  *
- * The trade-off is crash-atomicity: a crash mid-write leaves a partly written
- * file, where the rename left either the old content or the new.
+ * The trade-off is atomicity: a crash mid-write leaves a file holding parts of
+ * the old and the new content, where the rename left one or the other. A write
+ * that fails without a crash, on a full disk say, is undone, and its error says
+ * whether the file still holds its original content (#5905; replaceContent in
+ * pinned-directory.ts).
  */
 async function overwriteInPlace(
   filePath: string,
@@ -1646,6 +1711,27 @@ export function describeEditMismatch(
 const editsInProgress = new Map<string, Promise<unknown>>();
 
 /**
+ * The text of a file about to be edited, refusing bytes that are not valid
+ * UTF-8 (#5837). The whole file is written back from this text, and decoding
+ * turns every invalid byte into U+FFFD, so an edit to one line would destroy
+ * the others, with nothing in the diff to show it. The bytes are checked
+ * rather than the text, so a file that really contains U+FFFD still edits.
+ * A byte order mark stays in the text, so it is written back with the rest.
+ */
+function decodeForEdit(bytes: Buffer, filePath: string): string {
+  if (!isUtf8(bytes)) {
+    throw new Error(
+      `Cannot edit ${filePath}: the file is not valid UTF-8 text. ` +
+        "No changes were made. Do not rewrite the file from what " +
+        "read_text_file returns: the bytes that are not valid UTF-8 are " +
+        "already replaced with U+FFFD there. Convert the file to UTF-8 first, " +
+        "or edit it with a program that supports its encoding.",
+    );
+  }
+  return bytes.toString("utf-8");
+}
+
+/**
  * Apply `edits` to the file at `filePath` and return the diff. Calls on one
  * path in this process run one after the other, each on the file as the one
  * before left it; a write by another process between this call's read and
@@ -1686,7 +1772,7 @@ async function applyFileEditsInTurn(
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
   const rawBytes = await readFileInDirectory(filePath);
-  const rawContent = rawBytes.toString("utf-8");
+  const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
@@ -2002,6 +2088,10 @@ export async function searchFilesWithValidation(
       return true;
     }
 
+    // Whether this directory's listing can hide links (listsLinksAsFiles),
+    // asked once, and only if a file in it matches.
+    let hidesLinks: boolean | undefined;
+
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
 
@@ -2014,6 +2104,10 @@ export async function searchFilesWithValidation(
 
       visit();
 
+      // Use glob matching for the search pattern. Outside the guarded block
+      // below, so a pattern minimatch refuses (too long) fails the search.
+      const matched = minimatch(relativePath, pattern, { dot: true });
+
       // Only validation is guarded: an entry refused by validatePath (outside
       // the allowed directories, a dangling link) is skipped silently. A
       // timeout still ends the whole search rather than returning partial
@@ -2025,6 +2119,15 @@ export async function searchFilesWithValidation(
           entry,
           allowedDirectories,
         );
+        // A file about to be named may be a link the listing did not show as
+        // one, whose target decides whether it is named (#5910).
+        if (
+          matched &&
+          entry.isFile() &&
+          (hidesLinks ??= await listsLinksAsFiles(validPath))
+        ) {
+          await validatePath(validEntryPath, allowedDirectories, "read");
+        }
       } catch (error) {
         if (error instanceof FsTimeoutError) {
           throw error;
@@ -2032,8 +2135,6 @@ export async function searchFilesWithValidation(
         continue;
       }
 
-      // Use glob matching for the search pattern
-      const matched = minimatch(relativePath, pattern, { dot: true });
       if (matched) {
         results.push(fullPath);
       }

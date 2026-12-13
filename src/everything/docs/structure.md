@@ -38,10 +38,16 @@ src/everything
      │   ├── index.ts
      │   ├── context.ts
      │   ├── events.ts
+     │   ├── events-webhook.ts
      │   ├── icons.ts
      │   ├── logging.ts
+     │   ├── outbound.ts
      │   ├── roots.ts
-     │   └── tasks.ts
+     │   ├── tasks.ts
+     │   ├── webhook-outbox.ts
+     │   ├── webhook-sender.ts
+     │   ├── webhook-signature.ts
+     │   └── webhook-subscriptions.ts
      ├── tools
      │   ├── index.ts
      │   ├── echo.ts
@@ -70,6 +76,7 @@ src/everything
      │   ├── trigger-sampling-request.ts
      │   └── trigger-url-elicitation.ts
      └── transports
+         ├── bearer-auth.ts
          ├── idle-sessions.ts
          ├── in-memory-event-store.ts
          ├── listen.ts
@@ -158,17 +165,29 @@ src/everything
   - On the 2025 era, sets resource subscription handlers via `setSubscriptionHandlers(server, subscribed)` and registers the capability-gated tools after `initialize`.
   - Exposes `{ server, cleanup }` to the chosen transport. Cleanup stops any running intervals in the server when the connection ends.
 - `context.ts`
-  - The per-instance context features receive: the era, the change publisher, the 2025-era subscriptions and a cleanup registry.
+  - The per-instance context features receive: the era, the change publisher, the 2025-era subscriptions, the authenticated principal and webhook subscriptions (if any) and a cleanup registry.
 - `events.ts`
   - 2026-07-28: the server side of the events extension (`events/list`, `events/poll`, `events/stream`), its two event types (`clock-tick`, `custom-event`) and the process-wide bus `trigger-event` raises `custom-event` on.
+- `events-webhook.ts`
+  - 2026-07-28: the events extension's webhook methods (`events/subscribe`, `events/unsubscribe`), which need an authenticated principal.
 - `icons.ts`
   - The light- and dark-themed icon pairs (SEP-973) attached to the server info and to every tool, prompt, resource and resource template, one pair per kind, as inline SVG `data:` URIs.
 - `logging.ts`
   - Implements simulated logging (2025 era). Periodically sends randomized log messages at various levels to the connected client. Started/stopped on demand via a dedicated tool.
 - `roots.ts`
   - 2025 era: syncs the client's roots after `initialize` and on `roots/list_changed`, reporting each answer as a log message.
+- `outbound.ts`
+  - What the server's outbound requests share: `isNonPublic(address, family)`, which classifies a resolved address, and `raceAbort(promise, signal)`.
 - `tasks.ts`
   - 2026-07-28: the server side of the tasks extension (`tasks/get`, `tasks/update`, `tasks/cancel`) and the process-wide task store the task tools create tasks in.
+- `webhook-outbox.ts`
+  - `WebhookOutbox`: delivers one webhook subscription's messages, with retries, a rate limit and suspension, and reports its `deliveryStatus`.
+- `webhook-sender.ts`
+  - `createWebhookSender(allowedOrigins)`: makes one POST to a callback URL, connecting only to an address it has checked. `parseAllowedOrigins()` reads `EVENTS_WEBHOOK_ALLOWED_ORIGINS`.
+- `webhook-signature.ts`
+  - Standard Webhooks: parses `whsec_` secrets and signs deliveries.
+- `webhook-subscriptions.ts`
+  - `WebhookSubscriptions`: one Streamable HTTP app's webhook subscriptions, with their identity, lifetime, limits, endpoint verification and cursors.
 
 ### `tools/`
 
@@ -208,7 +227,7 @@ src/everything
 - `trigger-list-changed.ts`
   - Registers a `trigger-list-changed` tool that publishes a tools, prompts or resources list change.
 - `trigger-event.ts`
-  - 2026-07-28: registers a `trigger-event` tool that raises `custom-event` on the open `events/stream` subscriptions, or sends them a recoverable error or a termination.
+  - 2026-07-28: registers a `trigger-event` tool that raises `custom-event` on the open `events/stream` subscriptions and webhooks, or sends them a recoverable error or a termination.
 - `trigger-log-messages.ts`
   - Registers a `trigger-log-messages` tool that sends one log message per level, filtered by the request's or session's log level.
 - `trigger-multi-step-elicitation.ts`
@@ -236,8 +255,10 @@ src/everything
 
 ### `transports/`
 
+- `bearer-auth.ts`
+  - `parseAuthTokens()`: reads `MCP_AUTH_TOKENS` (unset: no authentication). `requireBearerToken(tokens)`: Express middleware that answers `401` without a valid token and puts the token's principal on the request.
 - `idle-sessions.ts`
-  - `watchIdleSessions(timeoutMillis, evict)`: decides when a 2025-era Streamable HTTP session has been idle too long. A request counts as activity until its response closes, so an open stream or a running call keeps its session; `evict` is called once for a session with no open response for the timeout.
+  - `watchIdleSessions(timeoutMillis, evict)`: decides when a 2025-era Streamable HTTP session has been idle too long. An HTTP request counts as activity until its response closes, and a JSON-RPC request until it is answered or cancelled, so an open stream keeps its session, and so does a running call even after its client's connection drops; `evict` is called once for a session with neither for the timeout.
   - `sessionIdleTimeoutMillis()`: reads `SESSION_IDLE_TIMEOUT_MILLIS` (default 30 minutes; `0` disables eviction).
 - `in-memory-event-store.ts`
   - `InMemoryEventStore`: the Streamable HTTP transport's event store for resumability. Replays only the events of the stream a `Last-Event-ID` belongs to, and reports an unknown event ID as having no stream, so the SDK refuses the resume.
@@ -258,6 +279,7 @@ src/everything
 - `streamableHttp.ts`
   - Express server exposing a single `/mcp` endpoint for both protocol eras.
   - 2026-07-28: a session-less POST carrying the per-request envelope (classified by the SDK's `isLegacyRequest`) is served by `createMcpHandler`, a fresh server per request, publishing change notifications on the handler's bus.
+  - Requires a bearer token on `/mcp` when `MCP_AUTH_TOKENS` is set (`bearer-auth.ts`), and holds the app's webhook subscriptions, which it ends on shutdown.
   - 2025 era: POST (JSON‑RPC), GET (SSE stream), and DELETE (session termination) using `NodeStreamableHTTPServerTransport` from `@modelcontextprotocol/node`.
   - Uses an `InMemoryEventStore` for resumable sessions and tracks transports by `sessionId`.
   - Answers a request for an unknown or ended `Mcp-Session-Id` with `404 Not Found`, and closes every open session on `SIGINT`.
