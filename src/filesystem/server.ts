@@ -403,7 +403,7 @@ export function createServer(
     {
       title: "Read File (Deprecated)",
       description:
-        "Read the complete contents of a file as text. DEPRECATED: Use read_text_file instead.",
+        "Read the complete contents of a file as UTF-8 text. DEPRECATED: Use read_text_file instead.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -422,11 +422,14 @@ export function createServer(
       title: "Read Text File",
       description:
         "Read the complete contents of a file from the file system as text. " +
-        "Handles various text encodings and provides detailed error messages " +
-        "if the file cannot be read. Use this tool when you need to examine " +
+        "Always decodes the file as UTF-8, whatever its extension or actual encoding: " +
+        "bytes that are not valid UTF-8 come back as the replacement character U+FFFD, " +
+        "not as an error. To get the exact bytes of a binary file or a file in another " +
+        "encoding, use read_media_file, which returns them as base64. " +
+        "Use this tool when you need to examine " +
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
-        "the last N lines of a file. Operates on the file as text regardless of extension. " +
+        "the last N lines of a file. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),

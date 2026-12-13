@@ -284,6 +284,19 @@ describe("expandHome", () => {
     expect(expandHome("~backup.jsonl")).toBe("~backup.jsonl");
   });
 
+  // On POSIX a backslash is a filename character, so ~\notes.jsonl names a
+  // file, not one in the home directory (#5735). win32-file-path.test.ts
+  // covers the Windows expansion.
+  it("leaves ~\\ alone on POSIX", () => {
+    const realPlatform = process.platform;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      expect(expandHome("~\\notes.jsonl")).toBe("~\\notes.jsonl");
+    } finally {
+      Object.defineProperty(process, "platform", { value: realPlatform });
+    }
+  });
+
   it("leaves absolute paths unchanged", () => {
     expect(expandHome("/var/data/memory.jsonl")).toBe("/var/data/memory.jsonl");
   });
