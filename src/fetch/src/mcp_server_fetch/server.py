@@ -1168,7 +1168,7 @@ def create_server(
         raw: Annotated[
             bool,
             Field(
-                description="Get the actual HTML content of the requested page, without simplification.",
+                description="Return the HTTP response body without HTML simplification. Fetch does not run page JavaScript: if a script adds the text you need after page load, use a browser tool.",
                 strict=True,
             ),
         ] = False,

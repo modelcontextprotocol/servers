@@ -23,7 +23,7 @@ The markdown of an HTML page opens with the page's title as a `#` heading (its `
     - `url` (string, required): URL to fetch
     - `max_length` (integer, optional): Maximum number of characters to return (default: 5000)
     - `start_index` (integer, optional): Start content from this character index (default: 0)
-    - `raw` (boolean, optional): Get raw content without markdown conversion (default: false)
+    - `raw` (boolean, optional): Return the HTTP response body without HTML simplification (default: false). Fetch does not run page JavaScript, with or without `raw`: if a script adds the text you need after page load, use a browser tool
     - `timeout_ms` (integer, optional): HTTP request timeout for this call, in milliseconds, from 100 to 600000 (default: the server's timeout, 30000 unless configured; see [Customization - Timeout](#customization---timeout))
     - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true` (it only reads, and it reaches arbitrary hosts on the internet)
 

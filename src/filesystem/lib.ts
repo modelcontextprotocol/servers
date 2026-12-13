@@ -945,6 +945,28 @@ export async function getFileStats(filePath: string): Promise<FileInfo> {
   };
 }
 
+/**
+ * The metadata of an `entry` listed by listValidatedDirectory(validDirectory),
+ * following it when it is a link; undefined when the entry cannot be resolved
+ * or stat'd (a dangling link, one whose target is outside the allowed
+ * directories, an unreadable entry, one removed since the listing). The
+ * reasons are deliberately not told apart: which one it was would describe a
+ * link's target outside the allowed directories (#5743).
+ */
+export async function statListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<FileInfo | undefined> {
+  try {
+    return await getFileStats(
+      await validateListedEntry(validDirectory, entry, allowedDirectories),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 export async function readFileContent(
   filePath: string,
   encoding: string = "utf-8",
