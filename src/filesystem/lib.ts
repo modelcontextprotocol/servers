@@ -26,8 +26,10 @@ import {
   overwriteFileInDirectory,
   readDirectoryInPlace,
   readFileInDirectory,
+  removeEntryInDirectory,
   renameIntoDirectory,
   statInDirectory,
+  type DeletionIdentity,
 } from "./pinned-directory.js";
 
 // Type definitions
@@ -590,10 +592,18 @@ async function anchorInAllowedDirectory(
  * path, so create_directory can mkdir -p it; a symlink whose target is
  * missing is named as broken (#5191); and a chain of symlinks too long to
  * follow is reported as a loop.
+ *
+ * With `refuseLink`, a path whose own last component is a symlink is refused
+ * instead of followed, wherever the link leads (#5723); links above it are
+ * still resolved. The last realpath then only supplies the on-disk spelling of
+ * that component, and only where it names the same entry of the same directory,
+ * so a link put there after the walk saw a file or a directory is not followed
+ * either.
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
+  refuseLink: boolean,
 ): Promise<string> {
   const anchor = await anchorInAllowedDirectory(
     absolutePath,
@@ -680,6 +690,22 @@ async function resolveUnicodeEquivalentPath(
 
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
+    if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
+      const directory = await realpathWithTimeout(path.dirname(currentPath));
+      const name = path.basename(currentPath);
+      const asWalked = path.join(directory, name);
+      if (!isInside(asWalked)) refuse();
+      // Differs from asWalked for another spelling of the entry (its letter
+      // case, or its normalization), or for a link that took its place.
+      const real = await realpathWithTimeout(asWalked).catch(() => asWalked);
+      const onDisk = path.basename(real);
+      return real !== asWalked &&
+        path.dirname(real) === directory &&
+        caseMatchKey(onDisk) === caseMatchKey(name) &&
+        (await namesOneEntry(directory, name, onDisk))
+        ? real
+        : asWalked;
+    }
     const realPath = await realpathWithTimeout(currentPath);
     if (!isInside(realPath)) refuse();
     return path.join(realPath, ...tail);
@@ -766,6 +792,11 @@ async function resolveUnicodeEquivalentPath(
       continue;
     }
 
+    if (refuseLink && part.via === undefined && pending.length === 0) {
+      throw new Error(
+        `Cannot delete: ${absolutePath} is a symbolic link. Neither the link nor its target was deleted`,
+      );
+    }
     hops += 1;
     if (hops > MAX_SYMLINK_HOPS) {
       throw Object.assign(
@@ -858,7 +889,10 @@ async function resolveUnicodeEquivalentPath(
 // the read-only directories, and is refused when the resolved path falls in
 // one, so a write tool cannot skip the check: the mode is required, and the
 // "write" overload does not compile without the list. A "move" (move_file's
-// two ends) is a write that is also refused when the path contains one.
+// two ends) is a write that is also refused when the path contains one. A
+// "delete" (#5723) is checked as a move is, and is also refused when the path
+// is itself a symlink: every other mode resolves one to its target, which is
+// the one thing a delete must never act on.
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
@@ -867,22 +901,30 @@ export async function validatePath(
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "write" | "move",
+  access: "write" | "move" | "delete",
   readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "read" | "write" | "move",
+  access: "read" | "write" | "move" | "delete",
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   // A path that is not valid UTF-8 text may name a different entry from the
   // one meant, as requested or once realpath has decoded it: refuse both.
   assertRepresentableRequestPath(requestedPath);
-  const resolved = await resolveAllowedPath(requestedPath, allowedDirectories);
+  const resolved = await resolveAllowedPath(
+    requestedPath,
+    allowedDirectories,
+    access === "delete",
+  );
   assertRepresentableRequestPath(resolved);
   if (access !== "read") {
-    await assertWritable(resolved, readOnlyDirectories, access);
+    await assertWritable(
+      resolved,
+      readOnlyDirectories,
+      access === "write" ? "write" : "move",
+    );
   }
   return resolved;
 }
@@ -892,6 +934,7 @@ export async function validatePath(
 async function resolveAllowedPath(
   requestedPath: string,
   allowedDirectories: readonly string[],
+  refuseLink: boolean,
 ): Promise<string> {
   const expandedPath = expandHome(requestedPath);
   // Do not silently reinterpret a Windows drive path as a relative POSIX path.
@@ -950,7 +993,11 @@ async function resolveAllowedPath(
   // and refuses one that leaves, so a symlink inside an allowed directory
   // cannot reach outside it (see resolveUnicodeEquivalentPath).
   try {
-    return await resolveUnicodeEquivalentPath(absolute, allowedDirectories);
+    return await resolveUnicodeEquivalentPath(
+      absolute,
+      allowedDirectories,
+      refuseLink,
+    );
   } catch (error) {
     // The allowed directory itself is gone, so no parent of the path exists.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -1205,6 +1252,128 @@ export async function copyFile(
     throw error;
   }
   throw new Error(`Destination already exists: ${destinationPath}`);
+}
+
+/** An entry findDeletable has checked, as deleteEntry must still find it. */
+export interface DeletableEntry {
+  /** Where the entry really is, as validatePath resolved it. */
+  readonly path: string;
+  readonly kind: "file" | "directory";
+  readonly identity: DeletionIdentity;
+}
+
+/**
+ * Whether the directory at `directoryPath` is one of the allowed directories,
+ * by spelling or by identity, so another spelling of one (a different case, a
+ * symlink to it) counts too.
+ */
+async function isAllowedDirectory(
+  directoryPath: string,
+  identity: DeletionIdentity,
+  allowedDirectories: readonly string[],
+): Promise<boolean> {
+  for (const allowed of allowedDirectories) {
+    if (normalizePathFormat(allowed) === normalizePathFormat(directoryPath)) {
+      return true;
+    }
+    try {
+      const stats = await withFsTimeout(
+        fs.stat(allowed, { bigint: true }),
+        "stat",
+        allowed,
+      );
+      if (
+        stats.ino !== 0n &&
+        stats.dev === identity.dev &&
+        stats.ino === identity.ino
+      ) {
+        return true;
+      }
+    } catch (error) {
+      // One that is gone is not this directory. Any other failure leaves the
+      // question open, so the delete is refused.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return false;
+}
+
+/**
+ * Check everything about a delete that can be checked before the user is asked
+ * (#5723): `requestedPath` is inside the allowed directories and writable, is
+ * not itself a symlink, and is a regular file or, for `kind` "directory", an
+ * empty directory that is not an allowed one. Nothing is changed. The entry
+ * returned is what deleteEntry is to delete, or to refuse if it changed.
+ */
+export async function findDeletable(
+  requestedPath: string,
+  kind: DeletableEntry["kind"],
+  allowedDirectories: readonly string[],
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<DeletableEntry> {
+  const entryPath = await validatePath(
+    requestedPath,
+    allowedDirectories,
+    "delete",
+    readOnlyDirectories,
+  );
+  const stats = await withFsTimeout(
+    fs.lstat(entryPath, { bigint: true }),
+    "lstat",
+    entryPath,
+  );
+  const { dev, ino, birthtimeNs } = stats;
+  const entry = { path: entryPath, kind, identity: { dev, ino, birthtimeNs } };
+  if (kind === "file") {
+    if (stats.isDirectory()) {
+      throw new Error(
+        `Cannot delete: ${entryPath} is a directory. delete_file deletes one file; delete_directory deletes an empty directory`,
+      );
+    }
+    if (!stats.isFile()) {
+      throw new Error(`Cannot delete: not a regular file: ${entryPath}`);
+    }
+    return entry;
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`Cannot delete: not a directory: ${entryPath}`);
+  }
+  if (await isAllowedDirectory(entryPath, entry.identity, allowedDirectories)) {
+    throw new Error(
+      `Cannot delete: ${entryPath} is an allowed directory of this server`,
+    );
+  }
+  const entries = await listValidatedDirectory(entryPath, false);
+  if (entries.length > 0) throw notEmptyError(entryPath);
+  return entry;
+}
+
+function notEmptyError(directoryPath: string): Error {
+  return new Error(
+    `Cannot delete: directory is not empty: ${directoryPath}. delete_directory deletes only an empty directory; list_directory shows what it holds`,
+  );
+}
+
+/** Delete the entry findDeletable returned (see pinned-directory.ts). */
+export async function deleteEntry(
+  entry: DeletableEntry,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<void> {
+  try {
+    removeEntryInDirectory(
+      entry.path,
+      entry.kind,
+      entry.identity,
+      readOnlyDirectories.identities,
+    );
+  } catch (error) {
+    // Filled since it was checked. POSIX allows either code.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOTEMPTY" || code === "EEXIST") {
+      throw notEmptyError(entry.path);
+    }
+    throw error;
+  }
 }
 
 // File Editing Functions

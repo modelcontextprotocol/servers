@@ -5,7 +5,12 @@
 // transport (#4854), and holding the allow-list in this closure rather than in
 // a module global lets two instances coexist in one process.
 import { McpServer } from "@modelcontextprotocol/server";
-import type { Root } from "@modelcontextprotocol/server";
+import type {
+  CallToolResult,
+  InputRequiredResult,
+  Root,
+  ServerContext,
+} from "@modelcontextprotocol/server";
 import path from "path";
 import { pathToFileURL } from "url";
 import { z } from "zod";
@@ -24,6 +29,8 @@ import {
   createDirectory,
   moveFile,
   copyFile,
+  findDeletable,
+  deleteEntry,
   searchFilesWithValidation,
   isExcludedPath,
   applyFileEdits,
@@ -34,6 +41,12 @@ import {
   createEntryBudget,
 } from "./lib.js";
 import { registerFileResources } from "./file-resources.js";
+import {
+  canAskUser,
+  confirmDelete,
+  deleteStateCodec,
+  takeAnswer,
+} from "./confirm-delete.js";
 import {
   describeReadOnlyDirectories,
   NO_READ_ONLY_DIRECTORIES,
@@ -258,6 +271,14 @@ const CopyFileArgsSchema = z.object({
     .describe("Where to create the copy; nothing may exist there yet"),
 });
 
+const DeleteFileArgsSchema = z.object({
+  path: pathArg("The file to delete"),
+});
+
+const DeleteDirectoryArgsSchema = z.object({
+  path: pathArg("The empty directory to delete"),
+});
+
 const SearchFilesArgsSchema = z.object({
   path: pathArg("The directory to search under"),
   pattern: z
@@ -333,6 +354,12 @@ export interface ServerOptions {
    * since the other directories are writable.
    */
   readOnlyDirectories?: ReadOnlyDirectories;
+  /**
+   * Let the delete tools delete without asking when the client cannot be
+   * asked (`--allow-unconfirmed-delete`, #5723). Without it such a delete is
+   * refused. A client that supports form elicitation is asked either way.
+   */
+  allowUnconfirmedDelete?: boolean;
 }
 
 /**
@@ -359,10 +386,14 @@ export function createServer(
   // stale answer cannot undo a newer update, such as a revocation (#5097).
   let rootsGeneration = 0;
 
-  const server = new McpServer({
-    name: "secure-filesystem-server",
-    version: SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: "secure-filesystem-server",
+      version: SERVER_VERSION,
+    },
+    // Only the delete tools return a requestState (confirm-delete.ts).
+    { requestState: { verify: deleteStateCodec.verify } },
+  );
 
   // The barrier every tool call waits on, so a call that arrives while roots are
   // being fetched is checked against the roots that come back rather than the
@@ -1101,6 +1132,83 @@ export function createServer(
         structuredContent: { content: text },
       };
     },
+  );
+
+  // delete_file and delete_directory (#5723). With a client that can be asked,
+  // the handler runs at least twice: once to return the question, and again
+  // when the answer arrives. Each run validates the path from scratch, so what
+  // is deleted was checked after the user answered, and confirmDelete accepts
+  // the answer only for the entry the user was asked about.
+  const deleteHandler =
+    (kind: "file" | "directory") =>
+    async (
+      args: { path: string },
+      ctx: ServerContext,
+    ): Promise<CallToolResult | InputRequiredResult> => {
+      const answer = takeAnswer(ctx);
+      const entry = await findDeletable(
+        args.path,
+        kind,
+        allowedDirectories,
+        readOnlyDirectories,
+      );
+      const question = await confirmDelete(
+        entry,
+        answer,
+        canAskUser(server, ctx, options.era ?? "legacy"),
+        options.allowUnconfirmedDelete === true,
+      );
+      if (question !== undefined) return question;
+      await deleteEntry(entry, readOnlyDirectories);
+      const text = `Successfully deleted ${kind} ${args.path}`;
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: { content: text },
+      };
+    };
+
+  server.registerTool(
+    "delete_file",
+    {
+      title: "Delete File",
+      description:
+        "Permanently delete one file; there is no trash and no undo. The user is asked to " +
+        "confirm first, and anything but a confirmation deletes nothing. If the client " +
+        "cannot ask the user, the delete is refused unless the server was started to allow it. " +
+        "Refuses a directory (use delete_directory) and a symbolic link, whose target is never " +
+        "deleted. Only works within allowed directories.",
+      inputSchema: jsonSchema2020(DeleteFileArgsSchema.shape),
+      outputSchema: jsonSchema2020({ content: z.string() }),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    },
+    deleteHandler("file"),
+  );
+
+  server.registerTool(
+    "delete_directory",
+    {
+      title: "Delete Directory",
+      description:
+        "Permanently delete one empty directory. A directory that holds anything, hidden files " +
+        "included, is refused: there is no recursive delete. The user is asked to confirm " +
+        "first, and anything but a confirmation deletes nothing. If the client cannot ask the " +
+        "user, the delete is refused unless the server was started to allow it. An allowed " +
+        "directory itself and a symbolic link are refused. Only works within allowed directories.",
+      inputSchema: jsonSchema2020(DeleteDirectoryArgsSchema.shape),
+      outputSchema: jsonSchema2020({ content: z.string() }),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    },
+    deleteHandler("directory"),
   );
 
   server.registerTool(
