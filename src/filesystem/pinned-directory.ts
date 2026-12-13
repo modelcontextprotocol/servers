@@ -538,14 +538,19 @@ async function restoreContent(
       // Cut short, by the failed step or another process: the end is gone.
       return false;
     }
-    await ftruncate(fd, size);
-    await writeAt(fd, original.subarray(0, overwritten), 0);
+    // A step that fails here does not decide the answer, the read below does:
+    // the bytes it would have put back can be the ones already there.
+    await ftruncate(fd, size).catch(() => undefined);
+    await writeAt(fd, original.subarray(0, overwritten), 0).catch(
+      () => undefined,
+    );
     return (
       fs.fstatSync(fd).size === size &&
       (await readStart(fd, original.length)).equals(original)
     );
   } catch {
-    // The error that made the write fail is the one to report.
+    // The file cannot be read back, so nothing can be claimed about it. The
+    // error that made the write fail is the one to report.
     return false;
   }
 }

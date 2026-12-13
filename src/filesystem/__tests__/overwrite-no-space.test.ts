@@ -249,6 +249,32 @@ describe("overwriteFileInDirectory", () => {
     expect(read()).toBe("repginal");
   });
 
+  it("says the file is unchanged when putting the bytes back fails but they never changed", async () => {
+    fs.writeFileSync(file, "original");
+    let full = false;
+    replaceWrite((fd, bytes, offset, _length, position, callback) => {
+      if (full) {
+        callback(errno("ENOSPC"));
+        return;
+      }
+      full = true;
+      realWrite(fd, bytes, offset, 3, position, callback);
+    });
+    await expect(overwrite("oriental")).rejects.toThrow(UNCHANGED);
+    expect(read()).toBe("original");
+  });
+
+  it("does not claim the file is unchanged when it cannot be read back", async () => {
+    fs.writeFileSync(file, "original");
+    replaceWrite((_fd, _bytes, _offset, _length, _position, callback) => {
+      vi.spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+        (args[args.length - 1] as (error: Error) => void)(errno("EIO"));
+      }) as typeof fs.read);
+      callback(errno("EIO"));
+    });
+    await expect(overwrite("replaced")).rejects.toThrow(DAMAGED);
+  });
+
   it("does not claim the file is unchanged when a failed cut lost its end", async () => {
     fs.writeFileSync(file, "a much longer original");
     vi.spyOn(fs, "ftruncate").mockImplementationOnce(((
