@@ -152,6 +152,8 @@ async def test_list_tools_wire_shape(web: FakeWeb) -> None:
         "idempotentHint": True,
         "openWorldHint": True,
     }
+    # #5923: checked by its guidance, not its wording, in test_eras.py.
+    assert tool["inputSchema"]["properties"]["raw"].pop("description")
     # MCPServer derives the schema from the tool function's signature (#5174),
     # so the model is named after the tool and carries no description.
     assert tool["inputSchema"] == {
@@ -182,7 +184,6 @@ async def test_list_tools_wire_shape(web: FakeWeb) -> None:
             },
             "raw": {
                 "default": False,
-                "description": "Get the actual HTML content of the requested page, without simplification.",
                 "title": "Raw",
                 "type": "boolean",
             },
