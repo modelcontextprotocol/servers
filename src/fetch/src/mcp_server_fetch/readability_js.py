@@ -179,17 +179,6 @@ def _child_env() -> dict[str, str] | None:
     return {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
 
 
-def _kill_group(pgid: int) -> None:
-    """Kill the process group ``pgid``, if it still has members (POSIX only)."""
-    if sys.platform != "win32":
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            # No such group, or (macOS's EPERM) only exited processes in it,
-            # as when the child ends by itself just before it is killed.
-            pass
-
-
 def _kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill ``proc`` and everything it started (npm runs node, `npm.cmd` runs cmd)."""
     if sys.platform == "win32":
@@ -207,8 +196,13 @@ def _kill_tree(proc: subprocess.Popen[Any]) -> None:
             # is still killed below.
             pass
     else:
-        # start_new_session made the child a process-group leader.
-        _kill_group(proc.pid)
+        try:
+            # start_new_session made the child a process-group leader.
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            # No such group, or (macOS's EPERM) only exited processes in it,
+            # as when the child ends by itself just before it is killed.
+            pass
     # Whatever the tree kill did, the direct child is certainly gone after this.
     proc.kill()
 
@@ -239,15 +233,14 @@ def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
 
 def _join(
     thread: threading.Thread, timeout: float, cancel: threading.Event | None
-) -> bool:
-    """Wait for ``thread`` to end, or for ``timeout`` seconds: False when
-    ``cancel`` is set first, with the thread still running."""
+) -> None:
+    """Wait for ``thread`` to end, for at most ``timeout`` seconds, or until
+    ``cancel`` is set."""
     deadline = time.monotonic() + timeout
     while thread.is_alive() and (remaining := deadline - time.monotonic()) > 0:
         if cancel is not None and cancel.is_set():
-            return False
+            return
         thread.join(min(POLL_INTERVAL_SECONDS, remaining))
-    return True
 
 
 def _wait(
@@ -397,13 +390,11 @@ def _supervise(
         _log(f"{Path(argv[0]).name} {stopped} and was killed")
         return None
     for reader in readers:
-        if not _join(reader, DRAIN_TIMEOUT_SECONDS, cancel):
-            # The child has exited, but something it started holds the pipes.
-            # Its process group outlives it on POSIX. On Windows its tree can
-            # no longer be found, and its pid may already be another process's,
-            # so there the wait only ends.
-            _kill_group(proc.pid)
-            break
+        # Something the child started can hold the pipes after it has exited. A
+        # cancel ends the wait for it, as the timeout does, and nothing is
+        # killed: the child has been reaped, so its pid, and the group named
+        # after it, may already be another process's.
+        _join(reader, DRAIN_TIMEOUT_SECONDS, cancel)
     return subprocess.CompletedProcess(
         argv,
         proc.returncode,

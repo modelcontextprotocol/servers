@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -237,27 +238,36 @@ async def test_cancelling_kills_readability_js_and_starts_nothing_more(
 
 @posix_only
 @pytest.mark.usefixtures("page")
-async def test_cancelling_kills_what_node_left_holding_its_output(
+async def test_cancelling_ends_the_wait_for_output_node_left_open(
     node: FakeNode,
     workers: list[str | None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # node has exited, and the server is reading its output to the end, which
-    # a process it started keeps open.
+    # a process it started keeps open. The cancel gives the slot back without
+    # waiting for that process, which is not killed: node's pid, and so its
+    # group's id, may be another process's by then.
     monkeypatch.setattr(readability_js, "DRAIN_TIMEOUT_SECONDS", 2 * PATIENCE)
     node.install()
     node.exits.touch()
-    async with connect(ignore_robots_txt=True) as (session, _):
-        async with anyio.create_task_group() as tg:
+    child = None
+    try:
+        async with (
+            connect(ignore_robots_txt=True) as (session, _),
+            anyio.create_task_group() as tg,
+        ):
             call = Call(tg, session)
             await until(lambda: written(node.runs), "node to start")
             pid, child = map(int, node.runs.read_text().split())
             await until(lambda: gone(pid), "node to exit")
-            assert not dead(child)
             await call.cancel()
-            await until(lambda: dead(child), "the process node left to be killed")
-        node.fast.touch()
-        assert "From Readability.js" in await fetch(session, "tool")
+            node.fast.touch()
+            # Well before the drain's own timeout would have freed the slot.
+            with anyio.fail_after(PATIENCE):
+                assert "From Readability.js" in await fetch(session, "tool")
+    finally:
+        if child is not None:
+            os.kill(child, signal.SIGKILL)
     assert workers == ["<p>From Readability.js</p>"]
 
 
