@@ -279,7 +279,7 @@ On Windows, use:
 }
 ```
 
-- `MEMORY_FILE_PATH`: Path to the memory storage JSONL file (default: `memory.jsonl` in the server directory). A leading `~` expands to your home directory; a relative path resolves against the server directory. Set it to an absolute path you own; see [Choosing where the graph is stored](#choosing-where-the-graph-is-stored).
+- `MEMORY_FILE_PATH`: Path to the memory storage JSONL file (default: `memory.jsonl` in the server directory). A leading `~/` (or, on Windows, `~\`) expands to your home directory; a relative path resolves against the server directory. Set it to an absolute path you own; see [Choosing where the graph is stored](#choosing-where-the-graph-is-stored).
 - `MEMORY_MAX_ENTITIES`: The most entities the graph may hold. Unset by default (no limit).
 - `MEMORY_MAX_RELATIONS`: The most relations the graph may hold. Unset by default (no limit).
 - `MEMORY_MAX_FILE_BYTES`: The most bytes the memory file may hold. Unset by default (no limit).
