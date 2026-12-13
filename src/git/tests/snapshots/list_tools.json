@@ -124,6 +124,121 @@
       }
     },
     {
+      "name": "git_diff_summary",
+      "description": "Lists the changed files with their added and deleted line counts, without any file content, for unstaged changes, staged changes, or a revision or revision range. Untracked files are not listed",
+      "inputSchema": {
+        "properties": {
+          "repo_path": {
+            "description": "The path to the Git repository.",
+            "title": "Repo Path",
+            "type": "string"
+          },
+          "scope": {
+            "description": "What to summarize: 'unstaged' (what git_diff_unstaged shows), 'staged' (what git_diff_staged shows), or 'revision' (what git_diff shows for target)",
+            "enum": [
+              "unstaged",
+              "staged",
+              "revision"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target": {
+            "default": "",
+            "description": "Required with scope 'revision', and refused with any other: a branch, tag, commit SHA or relative revision (HEAD~1) to compare the working tree with, or a revision range (main..feature, main...feature)",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path",
+          "scope"
+        ],
+        "type": "object",
+        "title": "diff_summaryArguments"
+      },
+      "outputSchema": {
+        "properties": {
+          "files": {
+            "description": "The changed files, in Git's order; empty when nothing changed",
+            "items": {
+              "$ref": "#/$defs/FileChange"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object",
+        "$defs": {
+          "FileChange": {
+            "description": "One changed file and its line counts.",
+            "properties": {
+              "path": {
+                "description": "The file's path, relative to the repository root. A byte that is not valid UTF-8 is shown as U+FFFD",
+                "title": "Path",
+                "type": "string"
+              },
+              "added": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Lines added; null for a binary file",
+                "title": "Added"
+              },
+              "deleted": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Lines deleted; null for a binary file",
+                "title": "Deleted"
+              },
+              "old_path": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Present only for a file Git reports as renamed or copied: the path it came from",
+                "title": "Old Path"
+              }
+            },
+            "required": [
+              "path",
+              "added",
+              "deleted"
+            ],
+            "title": "FileChange",
+            "type": "object"
+          }
+        },
+        "description": "The files that changed.",
+        "title": "DiffSummary"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "git_commit",
       "description": "Records changes to the repository",
       "inputSchema": {
