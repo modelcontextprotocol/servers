@@ -311,7 +311,8 @@ a fetch (a Node.js process and a Python process, each allowed up to the page's d
 of memory), so the cap bounds what concurrent requests can take together. A page beyond it waits for a slot; the wait
 counts against its 60 second deadline, and a page that gets no slot in time fails with a tool error saying the server is
 busy. Fetches that simplify nothing (`raw`, Markdown, JSON, plain text) take no slot, and a fetch the client cancels
-gives its slot back as soon as its process has been stopped.
+gives its slot back once its work has stopped (see [Customization - HTML
+extraction](#customization---html-extraction)).
 
 Set the cap, from 1 to 64, with `--max-concurrent-extractions` in the `args` list, or with the
 `FETCH_MAX_CONCURRENT_EXTRACTIONS` environment variable when the flag is not given. An invalid value stops the server at
@@ -347,8 +348,9 @@ deadline passes, the process is stopped and the tool returns `<error>Page failed
 the page; it returns the same when the process fails. The deadline does not cover the download, which `timeout_ms`
 bounds (see [Customization - Timeout](#customization---timeout)), nor, on the first page after the server starts, the
 one-time npm install described below. **When the client cancels the request**, the process working on its page is killed,
-together with anything it started, and no later stage runs. Only a one-time npm install already under way is left to
-finish, keeping the request's slot until it does, because later requests use its result. The Python process is limited
+together with anything it started, and no later stage runs. Only the one-time check for Node.js and its npm install,
+once under way, are left to finish, because later requests use their result; the request that started them keeps its
+slot until they do. The Python process is limited
 to 2 GiB of memory on every platform: on Linux by its address-space limit, on Windows by a job object, and on macOS,
 which refuses both, by the server checking its memory footprint every 50 ms and stopping it once it is over, so there
 the limit holds to within what it can allocate in that time. If Windows refuses the job object, that is written to
