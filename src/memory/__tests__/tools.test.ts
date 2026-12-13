@@ -194,7 +194,7 @@ const expectedTools = [
     name: "add_observations",
     title: "Add Observations",
     description:
-      "Add new observations to existing entities in the knowledge graph",
+      "Add new observations to existing entities in the knowledge graph. If any entity named in the call does not exist, the whole call fails and nothing in it is saved, not even the observations for entities that do exist.",
     inputSchema: {
       type: "object",
       properties: {
@@ -805,6 +805,16 @@ describe("memory tools over the protocol", () => {
         entities: [alice, bob],
         relations: [],
       });
+    });
+
+    // Otherwise a model reads the refusal as covering only the missing entity,
+    // and never resends the observations for the others (#5864).
+    it("says in its description that a missing entity fails the whole call", async () => {
+      const { tools } = await client.listTools();
+      const tool = tools.find((t) => t.name === "add_observations");
+      expect(tool?.description).toContain(
+        "If any entity named in the call does not exist, the whole call fails and nothing in it is saved",
+      );
     });
 
     it("stores and reports an observation repeated in one call once", async () => {
