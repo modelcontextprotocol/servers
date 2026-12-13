@@ -908,6 +908,9 @@ describe("edit_file", () => {
   });
 
   it("applies an exact edit and returns a fenced unified diff", async () => {
+    // A Windows path holds backslashes, so its ---/+++ names are C-quoted
+    // (#5877); for an ASCII path that is what JSON.stringify writes.
+    const name = file.includes("\\") ? JSON.stringify(file) : file;
     const result = await call(client, "edit_file", {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
@@ -916,8 +919,8 @@ describe("edit_file", () => {
       "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
-        `--- ${file}\toriginal\n` +
-        `+++ ${file}\tmodified\n` +
+        `--- ${name}\toriginal\n` +
+        `+++ ${name}\tmodified\n` +
         "@@ -1,4 +1,4 @@\n" +
         " function greet() {\n" +
         "   console.log('hi');\n" +
@@ -927,6 +930,21 @@ describe("edit_file", () => {
         "```\n\n",
     );
     expect(await fs.readFile(file, "utf-8")).toContain("return 2;");
+  });
+
+  it("C-quotes a non-ASCII file name in the diff's ---/+++ lines", async () => {
+    const named = path.join(dir, "\u00e9.txt");
+    await fs.writeFile(named, "a\n");
+    const text = textOf(
+      await call(client, "edit_file", {
+        path: named,
+        edits: [{ oldText: "a", newText: "b" }],
+      }),
+    );
+    expect(text).toContain(`Index: ${named}\n`);
+    expect(text).toMatch(/^--- ".*\\303\\251\.txt"\toriginal$/m);
+    expect(text).toMatch(/^\+\+\+ ".*\\303\\251\.txt"\tmodified$/m);
+    expect(await fs.readFile(named, "utf-8")).toBe("b\n");
   });
 
   it("leaves the file alone on a dry run", async () => {
