@@ -870,6 +870,23 @@ describe("memory tools over the protocol", () => {
         relations: [aliceWorksAtAcme],
       });
     });
+
+    // #5836: a repeated name asks for the same entity, so it is one item.
+    it.each([
+      [["Bob", "Bob"], "Entities deleted successfully"],
+      [["Bob", "Bob", "Zed"], "Deleted 1 of 2 entities. Not found: Zed"],
+      [["Zed", "Zed"], "Deleted 0 of 1 entities. Not found: Zed"],
+      [
+        ["Zed", "Bob", "Yan", "Zed", "Bob"],
+        "Deleted 1 of 3 entities. Not found: Zed, Yan",
+      ],
+    ])("counts each distinct name in %j once", async (entityNames, message) => {
+      const result = await call(client, "delete_entities", { entityNames });
+      expect(result).toEqual({
+        content: [{ type: "text", text: message }],
+        structuredContent: { success: true, message },
+      });
+    });
   });
 
   describe("delete_entities when nothing matches", () => {
