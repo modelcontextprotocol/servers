@@ -2023,7 +2023,7 @@ export function createServer(
     {
       title: "Add Observations",
       description:
-        "Add new observations to existing entities in the knowledge graph",
+        "Add new observations to existing entities in the knowledge graph. If any entity named in the call does not exist, the whole call fails and nothing in it is saved, not even the observations for entities that do exist.",
       inputSchema: z.object({
         observations: z
           .array(
