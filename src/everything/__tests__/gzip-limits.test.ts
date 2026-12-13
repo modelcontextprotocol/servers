@@ -1,11 +1,14 @@
 /**
  * Characterizes the environment variables that configure
- * `gzip-file-as-resource` (#4854): `GZIP_MAX_FETCH_SIZE`,
- * `GZIP_MAX_FETCH_TIME_MILLIS` and `GZIP_ALLOWED_DOMAINS`, which is applied to
- * every redirect hop (#5130). The tool reads them once, when its module loads,
- * so this file sets them before it imports the server (vitest gives each test
- * file its own module graph). Its fixture is on loopback, so it also sets
- * `GZIP_ALLOW_PRIVATE_IPS`.
+ * `gzip-file-as-resource` (#4854): `GZIP_MAX_FETCH_SIZE` and
+ * `GZIP_ALLOWED_DOMAINS`, which is applied to every redirect hop (#5130). The
+ * tool reads them once, when its module loads, so this file sets them before it
+ * imports the server (vitest gives each test file its own module graph). Its
+ * fixture is on loopback, so it also sets `GZIP_ALLOW_PRIVATE_IPS`.
+ *
+ * `GZIP_MAX_FETCH_TIME_MILLIS` is left at its default here, since these fetches
+ * are expected to complete however busy the machine is (#5937);
+ * `gzip-fetch-deadline.test.ts` covers it.
  */
 import { createServer as createHttpServer, type Server } from "node:http";
 import { once } from "node:events";
@@ -26,13 +29,11 @@ let port: number;
 
 beforeAll(async () => {
   vi.stubEnv("GZIP_MAX_FETCH_SIZE", "16");
-  vi.stubEnv("GZIP_MAX_FETCH_TIME_MILLIS", "150");
   vi.stubEnv("GZIP_ALLOWED_DOMAINS", " Example.COM, localhost ,,[::1]");
   vi.stubEnv("GZIP_ALLOW_PRIVATE_IPS", "1");
   harness = await import("./harness.js");
 
   http = createHttpServer((req, res) => {
-    if (req.url === "/hang") return; // never answers
     if (req.url === "/redirect") {
       res.writeHead(302, { location: "/file" }).end("moved");
       return;
@@ -120,13 +121,6 @@ describe("gzip-file-as-resource limits", () => {
   it("does not apply the domain list to data: URLs, but does apply the size limit", async () => {
     const data = `data:text/plain;base64,${Buffer.from("x".repeat(17)).toString("base64")}`;
     expect(await gzipText(data)).toBe(`Response from ${data} exceeds 16 bytes`);
-  });
-
-  it("aborts a fetch that takes longer than GZIP_MAX_FETCH_TIME_MILLIS", async () => {
-    const url = `http://localhost:${port}/hang`;
-    expect(await gzipText(url)).toBe(
-      `Fetching ${url} took more than 150 ms and was aborted.`,
-    );
   });
 
   it("follows a redirect to a listed host", async () => {

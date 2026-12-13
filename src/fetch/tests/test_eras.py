@@ -95,6 +95,21 @@ async def test_each_era_is_negotiated(web: FakeWeb, mode: str, negotiated: str) 
         assert client.session.protocol_version == negotiated
 
 
+@pytest.mark.parametrize(("mode", "negotiated"), ERAS)
+async def test_raw_description_says_no_javascript_runs(
+    web: FakeWeb, mode: str, negotiated: str
+) -> None:
+    # #5923: a raw retry cannot find text that a script adds after page load,
+    # so the description says so and names the alternative.
+    async with connect(mode) as client:
+        assert client.session.protocol_version == negotiated
+        [tool] = (await client.list_tools()).tools
+    description = tool.input_schema["properties"]["raw"]["description"]
+    assert "response body" in description
+    assert "does not run page JavaScript" in description
+    assert "browser tool" in description
+
+
 async def test_auto_mode_discovers_the_2026_07_28_era(web: FakeWeb) -> None:
     # An auto client probes server/discover first and only falls back to the
     # handshake on a server that refuses it; this server no longer does.
