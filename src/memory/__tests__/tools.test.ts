@@ -194,7 +194,7 @@ const expectedTools = [
     name: "add_observations",
     title: "Add Observations",
     description:
-      "Add new observations to existing entities in the knowledge graph",
+      "Add new observations to existing entities in the knowledge graph. If any entity named in the call does not exist, the whole call fails and nothing in it is saved, not even the observations for entities that do exist.",
     inputSchema: {
       type: "object",
       properties: {
@@ -329,7 +329,7 @@ const expectedTools = [
     name: "read_graph",
     title: "Read Graph",
     description:
-      "Read the entire knowledge graph: every entity with its observations, and every relation. The result grows with the graph, so use this only when you need everything; prefer search_nodes to find entities by keyword and open_nodes to read entities whose names you know.",
+      "Read the knowledge graph. Without options it returns every entity, observation and relation, so the result grows with the graph. Pass entityTypes to filter by type, or observationLimit: 0 for a cheap overview (counts instead of observations) to follow with open_nodes. Prefer search_nodes to find entities by keyword and open_nodes to read entities whose names you know.",
     inputSchema: {
       type: "object",
       properties: {
@@ -807,6 +807,16 @@ describe("memory tools over the protocol", () => {
       });
     });
 
+    // Otherwise a model reads the refusal as covering only the missing entity,
+    // and never resends the observations for the others (#5864).
+    it("says in its description that a missing entity fails the whole call", async () => {
+      const { tools } = await client.listTools();
+      const tool = tools.find((t) => t.name === "add_observations");
+      expect(tool?.description).toContain(
+        "If any entity named in the call does not exist, the whole call fails and nothing in it is saved",
+      );
+    });
+
     it("stores and reports an observation repeated in one call once", async () => {
       const result = await call(client, "add_observations", {
         observations: [
@@ -858,6 +868,23 @@ describe("memory tools over the protocol", () => {
       expect(await readGraph()).toEqual({
         entities: [alice, acme],
         relations: [aliceWorksAtAcme],
+      });
+    });
+
+    // #5836: a repeated name asks for the same entity, so it is one item.
+    it.each([
+      [["Bob", "Bob"], "Entities deleted successfully"],
+      [["Bob", "Bob", "Zed"], "Deleted 1 of 2 entities. Not found: Zed"],
+      [["Zed", "Zed"], "Deleted 0 of 1 entities. Not found: Zed"],
+      [
+        ["Zed", "Bob", "Yan", "Zed", "Bob"],
+        "Deleted 1 of 3 entities. Not found: Zed, Yan",
+      ],
+    ])("counts each distinct name in %j once", async (entityNames, message) => {
+      const result = await call(client, "delete_entities", { entityNames });
+      expect(result).toEqual({
+        content: [{ type: "text", text: message }],
+        structuredContent: { success: true, message },
       });
     });
   });

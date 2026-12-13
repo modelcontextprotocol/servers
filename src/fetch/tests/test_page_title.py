@@ -66,11 +66,11 @@ async def test_readability_js_result_gains_the_dropped_title(web: FakeWeb) -> No
 
 @pytest.mark.usefixtures("python_readability")
 async def test_python_result_is_not_given_a_second_title(web: FakeWeb) -> None:
-    # The pure-Python extractor keeps the `<h1>` (and opens with the
-    # `<title>`), so the title is already there and nothing is added.
+    # The pure-Python extractor keeps the `<h1>`, so the title is already
+    # there and nothing is added.
     text = await fetch(web, SPHINX_PAGE)
-    assert not text.startswith(f"{PREFIX}# ")
-    assert "What’s new in 2.1.0" in text
+    assert text.startswith(f"{PREFIX}# What’s new in 2.1.0 (Aug 30, 2023)")
+    assert text.count("What’s new in 2.1.0") == 1
     assert "These are the changes in pandas 2.1.0" in text
 
 
@@ -128,8 +128,12 @@ def test_page_title(html: str, expected: str | None) -> None:
         # Already opens with the title as a heading, at any level.
         ("# Title Here\n\nBody.", "# Title Here\n\nBody."),
         ("\n## title here ¶\n\nBody.", "\n## title here ¶\n\nBody."),
-        # A first line that holds the whole title, heading or not.
-        ("<p>Title Here — Site</p>Skip\n", "<p>Title Here — Site</p>Skip\n"),
+        # A first heading that holds the whole title.
+        ("# Title Here — Site\n\nBody.", "# Title Here — Site\n\nBody."),
+        # A first line that is the title, though not a heading.
+        ("**Title Here**\n\nBody.", "**Title Here**\n\nBody."),
+        # A first sentence that mentions the title does not name the page.
+        ("Title Here is a page.\n", "# Title Here\n\nTitle Here is a page.\n"),
         # A first heading the title holds (the title adds a site name).
         ("# Title\n\nBody.", "# Title\n\nBody."),
         # A first paragraph the title holds is not a heading: title added.
