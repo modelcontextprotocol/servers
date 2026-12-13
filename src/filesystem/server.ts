@@ -30,7 +30,7 @@ import {
   tailFile,
   headFile,
   listValidatedDirectory,
-  validateListedEntry,
+  statListedEntry,
   createEntryBudget,
 } from "./lib.js";
 import { registerFileResources } from "./file-resources.js";
@@ -464,7 +464,7 @@ export function createServer(
     {
       title: "Read File (Deprecated)",
       description:
-        "Read the complete contents of a file as text. DEPRECATED: Use read_text_file instead.",
+        "Read the complete contents of a file as UTF-8 text. DEPRECATED: Use read_text_file instead.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -483,11 +483,14 @@ export function createServer(
       title: "Read Text File",
       description:
         "Read the complete contents of a file from the file system as text. " +
-        "Handles various text encodings and provides detailed error messages " +
-        "if the file cannot be read. Use this tool when you need to examine " +
+        "Always decodes the file as UTF-8, whatever its extension or actual encoding: " +
+        "bytes that are not valid UTF-8 come back as the replacement character U+FFFD, " +
+        "not as an error. To get the exact bytes of a binary file or a file in another " +
+        "encoding, use read_media_file, which returns them as base64. " +
+        "Use this tool when you need to examine " +
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
-        "the last N lines of a file. Operates on the file as text regardless of extension. " +
+        "the last N lines of a file. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
@@ -774,8 +777,9 @@ export function createServer(
         "List the files and directories directly inside a path, each marked [FILE] or [DIR]. " +
         "Use it to see what a directory contains; when you also need each entry's size or " +
         "want entries sorted by size, use list_directory_with_sizes instead, and for a " +
-        "recursive view use directory_tree. Returns one line per entry. Only works within " +
-        "allowed directories.",
+        "recursive view use directory_tree. Returns one line per entry. A symlink is marked " +
+        "[DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. " +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ListDirectoryArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -792,12 +796,20 @@ export function createServer(
         "read",
       );
       const entries = await listValidatedDirectory(validPath, false);
-      const formatted = entries
-        .map(
-          (entry) =>
-            `${entry.isDirectory() ? "[DIR]" : "[FILE]"} ${entry.name}`,
-        )
-        .join("\n");
+      // The listing types a link as a link, so only a link is resolved here, to
+      // label one that leads to an allowed directory [DIR] (#5743). Any other
+      // entry is labelled from the listing, with no filesystem call.
+      const lines = await Promise.all(
+        entries.map(async (entry) => {
+          const isDirectory =
+            entry.isDirectory() ||
+            (entry.isSymbolicLink() &&
+              (await statListedEntry(validPath, entry, allowedDirectories))
+                ?.isDirectory === true);
+          return `${isDirectory ? "[DIR]" : "[FILE]"} ${entry.name}`;
+        }),
+      );
+      const formatted = lines.join("\n");
       return {
         content: [{ type: "text" as const, text: formatted }],
         structuredContent: { content: formatted },
@@ -814,7 +826,8 @@ export function createServer(
         "marked [FILE] or [DIR], sorted by name or by size, largest first (sortBy). Use it " +
         "when sizes matter, such as finding the largest files; for names only, use " +
         "list_directory, which returns less text. Returns one line per entry, followed by " +
-        "the totals. Only works within allowed directories.",
+        "the totals. A symlink is marked [DIR] when it leads to a directory within the " +
+        "allowed directories, [FILE] otherwise. Only works within allowed directories.",
       inputSchema: jsonSchema2020(ListDirectoryWithSizesArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -841,34 +854,28 @@ export function createServer(
       };
       const detailedEntries = await Promise.all(
         entries.map(async (entry): Promise<SizedEntry> => {
-          try {
-            // Validate each entry, so a symlink whose target is outside the
-            // allowed directories is listed with no size rather than the
-            // target's; the size is then read from the resolved entry,
-            // anchored to its directory (lib.ts). An entry that is not a
-            // link is validated from the listing itself (#5825).
-            const validEntryPath = await validateListedEntry(
-              validPath,
-              entry,
-              allowedDirectories,
-            );
-            const stats = await getFileStats(validEntryPath);
-            return {
-              name: entry.name,
-              isDirectory: entry.isDirectory(),
-              size: stats.size,
-            };
-          } catch {
-            // The entry could not be stat'd (unreadable, a dangling symlink,
-            // removed since readdir, or outside the allowed directories).
-            // Its size is unknown, not 0: inventing one would list it as an
-            // empty file and count it in the total (#5190).
-            return {
-              name: entry.name,
-              isDirectory: entry.isDirectory(),
-              size: undefined,
-            };
-          }
+          // Each entry is validated, so a symlink whose target is outside the
+          // allowed directories is listed with no size rather than the
+          // target's; the size is then read from the resolved entry, anchored
+          // to its directory (lib.ts). An entry that is not a link is
+          // validated from the listing itself (#5825).
+          const stats = await statListedEntry(
+            validPath,
+            entry,
+            allowedDirectories,
+          );
+          return {
+            name: entry.name,
+            // A link that resolved is what it leads to, so one to an allowed
+            // directory is a directory (#5743). One that did not is [FILE],
+            // whatever its target is.
+            isDirectory: entry.isDirectory() || stats?.isDirectory === true,
+            // Undefined when the entry could not be stat'd (unreadable, a
+            // dangling symlink, removed since readdir, or outside the allowed
+            // directories). Its size is unknown, not 0: inventing one would
+            // list it as an empty file and count it in the total (#5190).
+            size: stats?.size,
+          };
         }),
       );
 

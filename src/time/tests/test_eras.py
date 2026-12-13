@@ -130,6 +130,25 @@ async def test_tool_call_succeeds_in_each_era(mode: str, negotiated: str) -> Non
 
 
 @pytest.mark.parametrize(("mode", "negotiated"), ERAS)
+async def test_convert_time_takes_a_source_date_in_each_era(
+    mode: str, negotiated: str
+) -> None:
+    async with connect(mode) as client:
+        result = await client.call_tool(
+            "convert_time",
+            {
+                "source_timezone": "America/New_York",
+                "time": "09:30",
+                "target_timezone": "Europe/London",
+                "date": "2027-03-15",
+            },
+        )
+    assert result.is_error is False
+    data = json.loads(text_of(result))
+    assert data["target"]["datetime"] == "2027-03-15T13:30:00+00:00"
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), ERAS)
 async def test_tool_failure_is_an_is_error_result_in_each_era(
     mode: str, negotiated: str
 ) -> None:
