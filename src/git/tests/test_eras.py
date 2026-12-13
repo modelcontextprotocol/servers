@@ -17,6 +17,7 @@
 # backward-compatibility net; this file adds what differs by era and shows
 # that the rest does not.
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -186,6 +187,24 @@ async def test_tool_failure_is_an_is_error_result_in_each_era(
         f"Error executing tool git_status: Repository path '{Path('/')}' is "
         f"outside the allowed repository '{repo_dir(repo)}'"
     )
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), ERAS)
+async def test_structured_content_is_an_object_in_each_era(
+    repo: git.Repo, mode: str, negotiated: str
+) -> None:
+    # #5835: before 2026-07-28, structuredContent must be a JSON object, so
+    # git_diff_summary wraps its list in one, and sends it to both eras.
+    (repo_dir(repo) / "test.txt").write_text("changed\n", newline="\n")
+    async with connect(mode, repo_dir(repo)) as client:
+        result = await client.call_tool(
+            "git_diff_summary",
+            {"repo_path": str(repo_dir(repo)), "scope": "unstaged"},
+        )
+    assert result.is_error is False
+    expected = {"files": [{"path": "test.txt", "added": 1, "deleted": 5}]}
+    assert result.structured_content == expected
+    assert json.loads(text_of(result)) == expected
 
 
 @pytest.mark.parametrize(("mode", "negotiated"), ERAS)

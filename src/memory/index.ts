@@ -42,10 +42,17 @@ export const defaultMemoryPath = path.join(defaultMemoryDir, "memory.jsonl");
 // Expand a leading "~" to the user's home directory. MCP clients pass
 // MEMORY_FILE_PATH from JSON config, where no shell performs tilde expansion,
 // so an unexpanded "~" would otherwise be treated as a relative path and
-// joined onto the package directory. Mirrors the helper of the same name in
-// the filesystem server (src/filesystem/path-utils.ts).
+// joined onto the package directory. A bare "~" and "~/…" expand everywhere,
+// "~\…" on Windows only (#5735): on POSIX a backslash is an ordinary filename
+// character, so "~\notes" there names a file and is left as it is. Mirrors the
+// helper of the same name in the filesystem server
+// (src/filesystem/path-utils.ts).
 export function expandHome(filepath: string): string {
-  if (filepath.startsWith("~/") || filepath === "~") {
+  if (
+    filepath === "~" ||
+    filepath.startsWith("~/") ||
+    (process.platform === "win32" && filepath.startsWith("~\\"))
+  ) {
     return path.join(os.homedir(), filepath.slice(1));
   }
   return filepath;
@@ -1563,20 +1570,31 @@ export class KnowledgeGraphManager {
     });
   }
 
+  // deleted and notFound split the distinct requested names, in request
+  // order: a name repeated in the request is listed once (#5836).
   async deleteEntities(
     entityNames: string[],
   ): Promise<{ deleted: string[]; notFound: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       const present = new Set(graph.entities.map((e) => e.name));
-      const deleted = entityNames.filter((name) => present.has(name));
-      const notFound = entityNames.filter((name) => !present.has(name));
       const toDelete = new Set(entityNames);
+      const deleted = [...toDelete].filter((name) => present.has(name));
+      const notFound = [...toDelete].filter((name) => !present.has(name));
       graph.entities = graph.entities.filter((e) => !toDelete.has(e.name));
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
       );
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // Save only a graph this call changed, so a no-op delete leaves the
+      // graph file untouched (#5865). The counts decide, not `deleted`: a name
+      // that is not found can still have had relations removed above.
+      if (
+        graph.entities.length < size.entities ||
+        graph.relations.length < size.relations
+      ) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deleted, notFound };
     });
   }
@@ -1609,7 +1627,10 @@ export class KnowledgeGraphManager {
           missingEntities.push(d.entityName);
         }
       });
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // As in deleteEntities: nothing matched, nothing to save.
+      if (deletedCount > 0) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deletedCount, missingEntities };
     });
   }
@@ -1632,7 +1653,10 @@ export class KnowledgeGraphManager {
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(relationKey(r)),
       );
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // As in deleteEntities: nothing matched, nothing to save.
+      if (deletedCount > 0) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deletedCount };
     });
   }
@@ -2023,7 +2047,7 @@ export function createServer(
     {
       title: "Add Observations",
       description:
-        "Add new observations to existing entities in the knowledge graph",
+        "Add new observations to existing entities in the knowledge graph. If any entity named in the call does not exist, the whole call fails and nothing in it is saved, not even the observations for entities that do exist.",
       inputSchema: z.object({
         observations: z
           .array(
@@ -2097,7 +2121,7 @@ export function createServer(
       const message =
         notFound.length === 0
           ? "Entities deleted successfully"
-          : `Deleted ${deleted.length} of ${entityNames.length} entities. Not found: ${notFound.join(", ")}`;
+          : `Deleted ${deleted.length} of ${deleted.length + notFound.length} entities. Not found: ${notFound.join(", ")}`;
       return {
         content: [{ type: "text" as const, text: message }],
         structuredContent: { success: true, message },
@@ -2203,7 +2227,7 @@ export function createServer(
     {
       title: "Read Graph",
       description:
-        "Read the entire knowledge graph: every entity with its observations, and every relation. The result grows with the graph, so use this only when you need everything; prefer search_nodes to find entities by keyword and open_nodes to read entities whose names you know.",
+        "Read the knowledge graph. Without options it returns every entity, observation and relation, so the result grows with the graph. Pass entityTypes to filter by type, or observationLimit: 0 for a cheap overview (counts instead of observations) to follow with open_nodes. Prefer search_nodes to find entities by keyword and open_nodes to read entities whose names you know.",
       inputSchema: z.object({
         entityTypes: ReadGraphEntityTypesSchema,
         observationLimit: ObservationLimitSchema,
