@@ -1563,15 +1563,17 @@ export class KnowledgeGraphManager {
     });
   }
 
+  // deleted and notFound split the distinct requested names, in request
+  // order: a name repeated in the request is listed once (#5836).
   async deleteEntities(
     entityNames: string[],
   ): Promise<{ deleted: string[]; notFound: string[] }> {
     return this.withLock(async () => {
       const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
       const present = new Set(graph.entities.map((e) => e.name));
-      const deleted = entityNames.filter((name) => present.has(name));
-      const notFound = entityNames.filter((name) => !present.has(name));
       const toDelete = new Set(entityNames);
+      const deleted = [...toDelete].filter((name) => present.has(name));
+      const notFound = [...toDelete].filter((name) => !present.has(name));
       graph.entities = graph.entities.filter((e) => !toDelete.has(e.name));
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
@@ -2097,7 +2099,7 @@ export function createServer(
       const message =
         notFound.length === 0
           ? "Entities deleted successfully"
-          : `Deleted ${deleted.length} of ${entityNames.length} entities. Not found: ${notFound.join(", ")}`;
+          : `Deleted ${deleted.length} of ${deleted.length + notFound.length} entities. Not found: ${notFound.join(", ")}`;
       return {
         content: [{ type: "text" as const, text: message }],
         structuredContent: { success: true, message },
