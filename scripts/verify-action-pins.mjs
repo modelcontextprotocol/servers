@@ -3,7 +3,7 @@
 // Ported from the MCP Inspector's `scripts/verify-action-pins.mjs`
 // (inspector#2484).
 //
-// This repo's workflows use moving major tags (`actions/checkout@v6`), and for
+// This repo's workflows use moving major tags (`actions/checkout@v7`), and for
 // an ordinary CI job that stays the convention. It is the wrong rule for a job
 // holding a credential: a tag is mutable, so whoever can move `v6` replaces the
 // code that runs next to the credential, on the next run, with no change in

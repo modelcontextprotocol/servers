@@ -206,12 +206,14 @@ build jobs and `sdk-watch.yml`'s `sweep`, whose outputs `analyze` reads.
 
 - **Every action in a credentialed job is pinned to a full commit SHA, with the
   release it was resolved from in a trailing comment**:
-  `uses: actions/checkout@<40-hex sha> # v6.1.0`. A tag can be moved, and a
+  `uses: actions/checkout@<40-hex sha> # v7.0.1`. A tag can be moved, and a
   moved tag runs new code next to the credential with no change in this
   repository. The same holds for **a job whose artifact a credentialed job
   downloads**, since what it builds is what gets published, and for **a job
   whose outputs a credentialed job reads**, since the reader acts on them.
-  `verify:action-pins` enforces both. Other jobs keep moving major tags.
+  `verify:action-pins` enforces both. Other jobs keep moving major tags, or
+  the exact release tag of an action that publishes no major tag
+  (`astral-sh/setup-uv`, since its v8).
 - **A job that holds a publish credential does not install dependencies or
   build.** `release.yml` builds, tests and verifies each package in a job
   with no `id-token`, and the publish job only downloads that artifact and

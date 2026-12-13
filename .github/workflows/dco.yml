@@ -44,7 +44,7 @@ jobs:
     name: DCO signoff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The whole history, so both ends of the range and their merge base

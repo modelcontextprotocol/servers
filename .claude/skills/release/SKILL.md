@@ -852,7 +852,7 @@ Resolve the SHA and the version **from the same lookup**, so the comment cannot
 name a release the SHA is not:
 
 ```sh
-ACTION=actions/checkout TAG=v6.1.0
+ACTION=actions/checkout TAG=v7.0.1
 echo "uses: $ACTION@$(gh api "repos/$ACTION/commits/$TAG" --jq .sha) # $TAG"
 ```
 

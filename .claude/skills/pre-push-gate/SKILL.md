@@ -147,12 +147,12 @@ is not written as `retry:` at the start of an expression.
 ### `verify:action-pins`
 
 A job that holds a credential, one whose artifact such a job downloads, or one
-whose outputs such a job reads, uses an action by a tag (`actions/checkout@v6`) or by a SHA with no exact-version
+whose outputs such a job reads, uses an action by a tag (`actions/checkout@v7`) or by a SHA with no exact-version
 comment. The finding names the workflow, the job and the `uses:` value. Pin it
 as `owner/repo@<40-hex sha> # vX.Y.Z`, resolving both from one lookup:
 
 ```sh
-ACTION=actions/checkout TAG=v6.1.0
+ACTION=actions/checkout TAG=v7.0.1
 echo "uses: $ACTION@$(gh api "repos/$ACTION/commits/$TAG" --jq .sha) # $TAG"
 ```
 
