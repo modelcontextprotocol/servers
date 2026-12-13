@@ -1,4 +1,8 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  ProtocolError,
+  ProtocolErrorCode,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
   resourceTypeCompleter,
@@ -19,6 +23,8 @@ import { PROMPT_ICONS } from "../server/icons.js";
  * Register a prompt with an embedded resource reference
  * - Takes a resource type and id
  * - Returns the corresponding dynamically created resource
+ * - Answers a value it does not accept with -32602 (Invalid params); a plain
+ *   Error would reach the client as -32603 (Internal error)
  *
  * @param server
  */
@@ -46,7 +52,8 @@ export const registerEmbeddedResourcePrompt = (server: McpServer) => {
           resourceType as typeof RESOURCE_TYPE_TEXT | typeof RESOURCE_TYPE_BLOB,
         )
       ) {
-        throw new Error(
+        throw new ProtocolError(
+          ProtocolErrorCode.InvalidParams,
           `Invalid resourceType: ${args?.resourceType}. Must be ${RESOURCE_TYPE_TEXT} or ${RESOURCE_TYPE_BLOB}.`,
         );
       }
@@ -58,7 +65,8 @@ export const registerEmbeddedResourcePrompt = (server: McpServer) => {
         !Number.isInteger(resourceId) ||
         resourceId < 1
       ) {
-        throw new Error(
+        throw new ProtocolError(
+          ProtocolErrorCode.InvalidParams,
           `Invalid resourceId: ${args?.resourceId}. Must be a finite positive integer.`,
         );
       }

@@ -31,7 +31,7 @@ PAGE = "https://example.com/app"
 FAILED = "<error>Page failed to be simplified from HTML</error>"
 
 # The shape of the page in the issue's reproduction: client-rendered, nothing
-# to extract. (A <title> would survive simplification as text, so it has none.)
+# to extract. (`test_python_title.py` covers one with a <title>.)
 SPA_SHELL = """<!doctype html><html><head><meta charset="utf-8">
 <script type="module" src="/assets/index.js"></script></head>
 <body><div id="root"></div></body></html>"""

@@ -171,6 +171,10 @@ test("needsManifestEdit and the checklist follow the declared ranges", () => {
   );
   assert.equal(needsManifestEdit(lock), false);
   assert.match(checklist(lock)[0], /No manifest edit needed/);
+  assert.match(
+    checklist(lock)[1],
+    /^- \[ \] `npm update @modelcontextprotocol\/sdk` at the root/,
+  );
 
   const major = groupState(
     group("python-sdk"),
@@ -193,6 +197,29 @@ test("needsManifestEdit and the checklist follow the declared ranges", () => {
     { "@modelcontextprotocol/sdk": "1.32.1" },
   );
   assert.match(checklist(npmEdit)[0], /changeset/);
+  assert.match(checklist(npmEdit)[1], /^- \[ \] `npm install` at the root/);
+  assert.doesNotMatch(checklist(npmEdit)[1], /npm update/);
+});
+
+test("the npm lock refresh names each package that is behind, once", () => {
+  const state = groupState(
+    group("typescript-sdk"),
+    [
+      row("@modelcontextprotocol/server", "src/a", "^2.3.1", "2.4.0"),
+      row("@modelcontextprotocol/client", "src/a", "^2.3.1", "2.4.0"),
+      row("@modelcontextprotocol/client", "src/b", "^2.3.1", "2.4.0"),
+      row("@modelcontextprotocol/core", "src/a", "^2.3.1", "2.5.0"),
+    ],
+    {
+      "@modelcontextprotocol/client": "2.5.0",
+      "@modelcontextprotocol/core": "2.5.0",
+      "@modelcontextprotocol/server": "2.5.0",
+    },
+  );
+  assert.match(
+    checklist(state)[1],
+    /`npm update @modelcontextprotocol\/client @modelcontextprotocol\/server` at the root/,
+  );
 });
 
 test("titles, labels and bodies", () => {

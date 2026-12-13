@@ -46,6 +46,22 @@
 #
 # Everything here is synchronous: the caller runs extraction in a worker
 # thread (`asyncio.to_thread`), so the server's event loop never waits on it.
+#
+# A thread cannot be cancelled, so the caller passes each request's work a
+# `cancel` event and sets it when the client cancels the request (#5838).
+# `_run` checks it before it starts a process and every POLL_INTERVAL_SECONDS
+# while it waits for one; once it is set, the process tree is killed and reaped
+# as on a timeout, and `ExtractionCancelled` is raised. Raising, where every
+# other failure returns None, is what keeps a cancelled request from falling
+# back on the next extractor, or logging that it does.
+#
+# The Node.js probe and its one-time npm install are the exception: they are
+# the process's, not the request's. Their result is kept for every later
+# request, others may be waiting for them, and a client that gives up sooner
+# than npm needs would otherwise kill each attempt and never get one
+# finished. So a cancel lets them run on, under their own timeouts, and the
+# request whose thread runs them stops when they end. A request that is only
+# waiting for another's probe stops waiting at once.
 
 from __future__ import annotations
 
@@ -74,6 +90,8 @@ VERSION_TIMEOUT_SECONDS = 10.0
 # How long cleanup after a timeout may wait: for `taskkill`, and for the
 # killed child to be reaped.
 KILL_TIMEOUT_SECONDS = 5.0
+# How often a wait looks at the request's `cancel` event.
+POLL_INTERVAL_SECONDS = 0.05
 # How much of a child's stdout, and of its stderr, is kept. It is only ever
 # logged (npm's progress, Node.js's error), so a megabyte is plenty.
 OUTPUT_LIMIT_BYTES = 1024 * 1024
@@ -93,6 +111,15 @@ JS_DEPENDENCIES = ("@mozilla/readability", "jsdom", "minimist")
 _probe_lock = threading.Lock()
 _probed = False
 _node: str | None = None
+
+
+class ExtractionCancelled(Exception):
+    """The request this work was for has been cancelled, so the work stopped."""
+
+
+def raise_if_cancelled(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ExtractionCancelled
 
 
 def javascript_dir() -> Path:
@@ -172,7 +199,9 @@ def _kill_tree(proc: subprocess.Popen[Any]) -> None:
         try:
             # start_new_session made the child a process-group leader.
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # No such group, or (macOS's EPERM) only exited processes in it,
+            # as when the child ends by itself just before it is killed.
             pass
     # Whatever the tree kill did, the direct child is certainly gone after this.
     proc.kill()
@@ -190,7 +219,7 @@ def _collect(stream: IO[bytes], into: bytearray, limit: int) -> None:
 
 def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
     """Write ``data`` to a child's stdin in chunks, then close it. Stops early
-    when ``stop`` is set (the child timed out) or the child stops reading."""
+    when ``stop`` is set (the child is being killed) or the child stops reading."""
     try:
         with stream:
             view = memoryview(data)
@@ -202,25 +231,45 @@ def _feed(stream: IO[bytes], data: bytes, stop: threading.Event) -> None:
         pass
 
 
+def _join(
+    thread: threading.Thread, timeout: float, cancel: threading.Event | None
+) -> None:
+    """Wait for ``thread`` to end, for at most ``timeout`` seconds, or until
+    ``cancel`` is set."""
+    deadline = time.monotonic() + timeout
+    while thread.is_alive() and (remaining := deadline - time.monotonic()) > 0:
+        if cancel is not None and cancel.is_set():
+            return
+        thread.join(min(POLL_INTERVAL_SECONDS, remaining))
+
+
 def _wait(
-    proc: subprocess.Popen[Any], timeout: float, memory_limit: int | None
+    proc: subprocess.Popen[Any],
+    timeout: float,
+    memory_limit: int | None,
+    cancel: threading.Event | None,
 ) -> str | None:
     """Wait for ``proc`` to exit: None when it did, else why it must be killed.
 
     Where the parent has to watch a child's memory (`memory.watcher`, macOS),
-    a ``memory_limit`` is enforced by reading it between short waits."""
+    a ``memory_limit`` is enforced by reading it between short waits; a
+    ``cancel`` event is looked at between them too. With neither, it is one
+    wait."""
     watch = memory.watcher() if memory_limit is not None else None
-    if watch is None or memory_limit is None:
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return f"did not finish within {round(timeout, 1):g} s"
-        return None
+    interval = timeout
+    if cancel is not None:
+        interval = min(interval, POLL_INTERVAL_SECONDS)
+    if watch is not None:
+        interval = min(interval, memory.POLL_INTERVAL_SECONDS)
     deadline = time.monotonic() + timeout
     while (remaining := deadline - time.monotonic()) > 0:
+        if cancel is not None and cancel.is_set():
+            return "was working for a cancelled request"
         try:
-            proc.wait(timeout=min(memory.POLL_INTERVAL_SECONDS, remaining))
+            proc.wait(timeout=min(interval, remaining))
         except subprocess.TimeoutExpired:
+            if watch is None or memory_limit is None:
+                continue
             used = watch(proc.pid)
             if used is not None and used > memory_limit:
                 return f"used more than {memory_limit} bytes of memory"
@@ -236,6 +285,7 @@ def _run(
     input: bytes | None = None,
     output_limit: int | None = None,
     memory_limit: int | None = None,
+    cancel: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``argv`` detached from the server's stdio, or None if it could not
     start, did not finish within ``timeout`` seconds, or went over
@@ -246,7 +296,11 @@ def _run(
     stdout at ``output_limit`` (default OUTPUT_LIMIT_BYTES). A
     ``memory_limit`` is set by the kernel on Windows (`memory.limit_child`)
     and watched by this process on macOS (`memory.watcher`); on Linux the
-    child is expected to lower its own limit."""
+    child is expected to lower its own limit.
+
+    Raises `ExtractionCancelled` when ``cancel`` is set: without starting
+    ``argv`` if it already is, or after killing it if it is set while it runs."""
+    raise_if_cancelled(cancel)
     try:
         proc = subprocess.Popen(
             argv,
@@ -260,6 +314,7 @@ def _run(
             start_new_session=True,
         )
     except OSError as e:
+        raise_if_cancelled(cancel)
         _log(f"could not start {argv[0]}: {e}")
         return None
     release = _no_limit
@@ -270,9 +325,15 @@ def _run(
             # The time limit still bounds the child.
             _log(f"could not limit the memory of {Path(argv[0]).name}: {e}")
     try:
-        return _supervise(proc, argv, timeout, input, output_limit, memory_limit)
+        done = _supervise(
+            proc, argv, timeout, input, output_limit, memory_limit, cancel
+        )
     finally:
         release()
+    # Whether it was killed for this, or ended by itself just before: a
+    # cancelled request's result, or failure, is not acted on.
+    raise_if_cancelled(cancel)
+    return done
 
 
 def _no_limit() -> None:
@@ -286,9 +347,11 @@ def _supervise(
     input: bytes | None,
     output_limit: int | None,
     memory_limit: int | None,
+    cancel: threading.Event | None,
 ) -> subprocess.CompletedProcess[str] | None:
     """`_run`'s work once ``proc`` has started: feed it, collect its output,
-    and wait for it, killing it on a timeout or over its memory limit."""
+    and wait for it, killing it on a timeout, over its memory limit, or once
+    ``cancel`` is set."""
     out, err = bytearray(), bytearray()
     limits = (
         OUTPUT_LIMIT_BYTES if output_limit is None else output_limit,
@@ -313,7 +376,7 @@ def _supervise(
         )
     for reader in readers:
         reader.start()
-    stopped = _wait(proc, timeout, memory_limit)
+    stopped = _wait(proc, timeout, memory_limit, cancel)
     if stopped is not None:
         stop_feeding.set()
         _kill_tree(proc)
@@ -327,7 +390,11 @@ def _supervise(
         _log(f"{Path(argv[0]).name} {stopped} and was killed")
         return None
     for reader in readers:
-        reader.join(DRAIN_TIMEOUT_SECONDS)
+        # Something the child started can hold the pipes after it has exited. A
+        # cancel ends the wait for it, as the timeout does, and nothing is
+        # killed: the child has been reaped, so its pid, and the group named
+        # after it, may already be another process's.
+        _join(reader, DRAIN_TIMEOUT_SECONDS, cancel)
     return subprocess.CompletedProcess(
         argv,
         proc.returncode,
@@ -410,27 +477,43 @@ def _find_node() -> str | None:
     return node
 
 
-def node_path() -> str | None:
+def node_path(cancel: threading.Event | None = None) -> str | None:
     """The Node.js to run Readability.js with, or None to use pure Python.
 
     Probed once per process, under a lock, so concurrent first calls run one
     `npm install` between them. A failed probe is not retried until the server
     restarts, so a missing or broken Node.js costs one probe, not one per call.
+
+    Once ``cancel`` is set, no probe is started and waiting for another call's
+    ends, with `ExtractionCancelled`. A probe already running is not stopped:
+    its result is every request's (see the top of this file).
     """
     global _probed, _node
-    with _probe_lock:
+    raise_if_cancelled(cancel)
+    while not _probe_lock.acquire(timeout=POLL_INTERVAL_SECONDS):
+        raise_if_cancelled(cancel)
+    try:
         if not _probed:
+            raise_if_cancelled(cancel)
             _node = _find_node()
             _probed = True
         return _node
+    finally:
+        _probe_lock.release()
 
 
-def extract_article(html: str, timeout: float | None = None) -> str | None:
+def extract_article(
+    html: str,
+    timeout: float | None = None,
+    cancel: threading.Event | None = None,
+) -> str | None:
     """Readability.js's article HTML for ``html`` ("" when it finds none), or
     None when Readability.js is unavailable or failed, to fall back on.
 
     It runs for at most EXTRACT_TIMEOUT_SECONDS, or ``timeout`` when that is
-    shorter (what is left of the page's deadline)."""
+    shorter (what is left of the page's deadline). Once ``cancel`` is set it is
+    stopped, or not started, and `ExtractionCancelled` is raised."""
+    raise_if_cancelled(cancel)
     limit = (
         EXTRACT_TIMEOUT_SECONDS
         if timeout is None
@@ -439,7 +522,7 @@ def extract_article(html: str, timeout: float | None = None) -> str | None:
     if limit <= 0:
         _log("no time is left for Readability.js; using the pure-Python extractor")
         return None
-    node = node_path()
+    node = node_path(cancel)
     if node is None:
         return None
     jsdir = javascript_dir()
@@ -470,6 +553,7 @@ def extract_article(html: str, timeout: float | None = None) -> str | None:
             ],
             timeout=limit,
             cwd=jsdir,
+            cancel=cancel,
         )
         if done is None:
             _log(

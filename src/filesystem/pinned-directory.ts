@@ -15,12 +15,15 @@
 // cannot move the operation. A read opens the file that way and then reads
 // only through the descriptor, which stays bound to the file it opened, so
 // the read is anchored however long it takes. Every check happens before a
-// byte is written or read, so nothing ever needs rolling back, except in two
-// moves: the cross-device move copies, and so removes its copy if a later
-// step fails; the same-device move can anchor only one side of each rename
-// (rename takes two paths), so it first moves its source to a fresh random
-// name inside the anchored source directory, renames only that name across,
-// checks it arrived by identity, and puts the source back if anything fails.
+// byte is written or read, so a refusal never needs rolling back. Three
+// operations undo what they did when a later step fails. An overwrite puts the
+// original bytes back when its write fails, on a full disk say
+// (replaceContent, #5905). The cross-device move copies, and so removes its
+// copy if a later step fails. The same-device move can anchor only one side of
+// each rename (rename takes two paths), so it first moves its source to a
+// fresh random name inside the anchored source directory, renames only that
+// name across, checks it arrived by identity, and puts the source back if
+// anything fails.
 //
 // A listing enters the listed directory itself and reads ".". Two
 // consequences follow. Entering needs search (x) permission on the directory,
@@ -66,9 +69,9 @@ import { isWindowsUncRoot } from "./path-validation.js";
 import { readOnlyRefusal } from "./read-only-directories.js";
 
 // Descriptor I/O, looked up on fs at call time so tests can stand in for it.
-function ftruncate(fd: number): Promise<void> {
+function ftruncate(fd: number, length: number): Promise<void> {
   return new Promise((resolve, reject) =>
-    fs.ftruncate(fd, 0, (error) => (error ? reject(error) : resolve())),
+    fs.ftruncate(fd, length, (error) => (error ? reject(error) : resolve())),
   );
 }
 
@@ -419,13 +422,16 @@ export async function createFileInDirectory(
  * file `expected` (its BigInt lstat) describes, through a single descriptor.
  *
  * With `unchangedFrom`, the file must still hold exactly those bytes, read
- * through the same descriptor just before it is truncated (#5856): edit_file
+ * through the same descriptor just before it is written (#5856): edit_file
  * passes what it read, so an edit made by another process in between is
  * refused rather than overwritten. Within one process edit_file calls on a
  * path are queued instead (applyFileEdits in lib.ts), so this check is what
  * catches a writer in another process. It narrows that race to the moment
  * between the check and the write; without a lock that every writer honours
  * it cannot close it.
+ *
+ * A write that fails partway is undone where it can be, and its error says
+ * whether the file still holds its original content (replaceContent, #5905).
  */
 export async function overwriteFileInDirectory(
   filePath: string,
@@ -443,6 +449,7 @@ export async function overwriteFileInDirectory(
     onWindows(),
     readOnly,
   );
+  let writing = false;
   try {
     if (!opened.isFile() || !isSameEntry(expected, opened)) {
       throw new Error(
@@ -454,21 +461,157 @@ export async function overwriteFileInDirectory(
         `Refusing to write: ${filePath} changed after it was read, so the edit was not applied. Read the file again and retry the edit`,
       );
     }
-    await ftruncate(fd);
-    await writeAll(fd, content);
+    const next = Buffer.from(content, "utf-8");
+    const size = unchangedFrom?.length ?? Number(opened.size);
+    const original =
+      unchangedFrom?.subarray(0, next.length) ??
+      (await readStart(fd, Math.min(size, next.length)));
+    writing = true;
+    await replaceContent(fd, filePath, next, size, original);
   } finally {
-    await close(fd);
+    await close(fd).catch((error: unknown) => {
+      // A network filesystem can hold a write back and report its failure
+      // only here, where the descriptor is gone and nothing can be undone.
+      throw writing ? failedWriteError(filePath, error, false) : error;
+    });
   }
 }
 
 /**
- * Whether the file open at `fd` holds exactly `expected`. It is read by
- * position, so the descriptor's offset stays at 0 for the write that follows,
- * and at most one byte past `expected`'s length, which is enough to tell a
- * longer file.
+ * Replace the content of the file open at `fd`, `size` bytes long, with
+ * `next`. `original` is the bytes at its start that `next` overwrites.
+ *
+ * The file is never emptied first (#5905): a write that then fails, for lack
+ * of space say, would lose content the caller never meant to touch. Instead
+ * the part of `next` past the old end is written first, because that is what
+ * needs new space, and a failure there has changed no original byte. Then the
+ * existing range is overwritten, and only then is the file cut to its new
+ * length. Offsets count bytes, so a character that straddles the old end is
+ * written in two halves and is whole once both are.
+ *
+ * Overwriting can itself need space: a hole in a sparse file has no blocks,
+ * and a copy-on-write filesystem (btrfs, ZFS, APFS after a clone) allocates
+ * new ones for every write. So a failure at any step is undone: see
+ * restoreContent. The price on a completely full btrfs volume is that even
+ * shorter content is refused, where emptying the file first made room. What this cannot cover is a server killed partway, and a
+ * reader in the meantime, which can see old and new content mixed.
+ */
+async function replaceContent(
+  fd: number,
+  filePath: string,
+  next: Buffer,
+  size: number,
+  original: Buffer,
+): Promise<void> {
+  let overwritten = 0;
+  try {
+    await writeAt(fd, next.subarray(size), size);
+    await writeAt(fd, next.subarray(0, size), 0, (written) => {
+      overwritten = written;
+    });
+    await ftruncate(fd, next.length);
+  } catch (error) {
+    throw failedWriteError(
+      filePath,
+      error,
+      await restoreContent(fd, size, original, overwritten),
+    );
+  }
+}
+
+/**
+ * Undo a failed replaceContent, and return whether the file holds its
+ * original content again. The answer comes from reading the file back, not
+ * from the steps having succeeded, since it is what the caller is told. Only
+ * the `overwritten` bytes are written back, so a hole that could not be filled
+ * is not tried again; and the file is cut to its old size first, which frees
+ * the space a copy-on-write filesystem needs to write them.
+ */
+async function restoreContent(
+  fd: number,
+  size: number,
+  original: Buffer,
+  overwritten: number,
+): Promise<boolean> {
+  try {
+    if (fs.fstatSync(fd).size < size) {
+      // Cut short, by the failed step or another process: the end is gone.
+      return false;
+    }
+    // A step that fails here does not decide the answer, the read below does:
+    // the bytes it would have put back can be the ones already there.
+    await ftruncate(fd, size).catch(() => undefined);
+    await writeAt(fd, original.subarray(0, overwritten), 0).catch(
+      () => undefined,
+    );
+    return (
+      fs.fstatSync(fd).size === size &&
+      (await readStart(fd, original.length)).equals(original)
+    );
+  } catch {
+    // The file cannot be read back, so nothing can be claimed about it. The
+    // error that made the write fail is the one to report.
+    return false;
+  }
+}
+
+/** The error for a write that failed, saying what it did to the file. */
+function failedWriteError(
+  filePath: string,
+  error: unknown,
+  restored: boolean,
+): Error {
+  const { message, code } = error as NodeJS.ErrnoException;
+  const outcome = restored
+    ? "No changes were made. The file still holds its original content"
+    : "The file may be damaged: it could not be restored, and may hold parts of both its old and new content. Check it before using it";
+  return Object.assign(
+    new Error(`Could not write ${filePath}: ${message}. ${outcome}`, {
+      cause: error,
+    }),
+    { code },
+  );
+}
+
+/**
+ * Write all of `bytes` at `position`. `onProgress` is given the number of
+ * bytes written so far after each write, which can be short: a disk that
+ * fills up takes what fits, and only the next write fails.
+ */
+async function writeAt(
+  fd: number,
+  bytes: Buffer,
+  position: number,
+  onProgress?: (written: number) => void,
+): Promise<void> {
+  let total = 0;
+  while (total < bytes.length) {
+    const offset = total;
+    total += await new Promise<number>((resolve, reject) =>
+      fs.write(
+        fd,
+        bytes,
+        offset,
+        bytes.length - offset,
+        position + offset,
+        (error, written) => (error ? reject(error) : resolve(written)),
+      ),
+    );
+    onProgress?.(total);
+  }
+}
+
+/**
+ * Whether the file open at `fd` holds exactly `expected`. At most one byte
+ * past `expected`'s length is read, which is enough to tell a longer file.
  */
 async function holdsExactly(fd: number, expected: Buffer): Promise<boolean> {
-  const buffer = Buffer.alloc(expected.length + 1);
+  return (await readStart(fd, expected.length + 1)).equals(expected);
+}
+
+/** The first `length` bytes of the file open at `fd`, or all if it has fewer. */
+async function readStart(fd: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(length);
   let total = 0;
   while (total < buffer.length) {
     const { bytesRead } = await readAt(
@@ -481,9 +624,7 @@ async function holdsExactly(fd: number, expected: Buffer): Promise<boolean> {
     if (bytesRead === 0) break;
     total += bytesRead;
   }
-  return (
-    total === expected.length && buffer.subarray(0, total).equals(expected)
-  );
+  return buffer.subarray(0, total);
 }
 
 /**
@@ -1099,6 +1240,65 @@ export async function copyFileInDirectory(
     }
     throw error;
   }
+}
+
+/**
+ * What tells one entry from another across the time a user takes to answer
+ * (#5723). The creation time is part of it because a volume can give a new
+ * file the inode number of one just deleted.
+ */
+export type DeletionIdentity = Pick<
+  fs.BigIntStats,
+  "dev" | "ino" | "birthtimeNs"
+>;
+
+/**
+ * Delete the file or the empty directory at `entryPath` (#5723), relative to
+ * its anchored directory, only while it is still the entry `expected`
+ * describes and of that `kind`. Neither call follows a symlink at the name,
+ * and rmdir removes a directory only when it is empty, so whatever another
+ * process does in between, no link's target and no directory's contents can
+ * be deleted. The entry is refused when it is in a read-only directory, or is
+ * one itself. Nothing in POSIX or Node deletes by identity, so an entry put at
+ * the name between the check and the call right after it would be the one
+ * deleted.
+ */
+export function removeEntryInDirectory(
+  entryPath: string,
+  kind: "file" | "directory",
+  expected: DeletionIdentity,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
+): void {
+  const name = path.basename(entryPath);
+  inDirectory(path.dirname(entryPath), () => {
+    refuseReadOnlyAnchor(entryPath, readOnly);
+    const found = lstatIfPresent(name);
+    if (
+      found === undefined ||
+      found.dev !== expected.dev ||
+      found.ino !== expected.ino ||
+      found.birthtimeNs !== expected.birthtimeNs ||
+      !(kind === "file" ? found.isFile() : found.isDirectory())
+    ) {
+      throw new Error(
+        `Refusing to delete: ${entryPath} was removed or replaced after it was checked`,
+      );
+    }
+    const protectedDirectory =
+      found.ino === 0n ? undefined : readOnly.get(`${found.dev}:${found.ino}`);
+    if (protectedDirectory !== undefined) {
+      throw readOnlyRefusal(entryPath, "is in", protectedDirectory);
+    }
+    try {
+      if (kind === "file") {
+        fs.unlinkSync(name);
+      } else {
+        fs.rmdirSync(name);
+      }
+    } catch (error) {
+      throw namingPath(error, name, entryPath);
+    }
+  });
 }
 
 // Reads. The file is opened as the copy source above

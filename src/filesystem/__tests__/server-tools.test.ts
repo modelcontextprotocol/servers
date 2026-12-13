@@ -39,6 +39,8 @@ const TOOL_NAMES = [
   "directory_tree",
   "move_file",
   "copy_file",
+  "delete_file",
+  "delete_directory",
   "search_files",
   "get_file_info",
   "list_allowed_directories",
@@ -162,6 +164,20 @@ describe("server identity and tool list", () => {
         readOnlyHint: false,
         idempotentHint: true,
         destructiveHint: false,
+        openWorldHint: false,
+      },
+      delete_file: {
+        title: "Delete File",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      delete_directory: {
+        title: "Delete Directory",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
         openWorldHint: false,
       },
       search_files: { title: "Search Files", ...readOnly },
@@ -394,6 +410,42 @@ describe("read_text_file and read_file", () => {
       head: 1,
     });
     expect(legacy).toEqual(current);
+  });
+
+  // The description promises UTF-8 only, and points at read_media_file for
+  // anything else (#5746). Each claim is checked against what the tools return.
+  it("decodes any file as UTF-8, as its description says (#5746)", async () => {
+    const { tools } = await client.listTools();
+    const described = (name: string) =>
+      tools.find((t) => t.name === name)?.description ?? "";
+    expect(described("read_text_file")).toContain(
+      "Always decodes the file as UTF-8",
+    );
+    expect(described("read_text_file")).toContain("use read_media_file");
+    expect(described("read_text_file")).not.toContain("various text encodings");
+    expect(described("read_file")).toContain("as UTF-8 text");
+
+    // "é" in Latin-1 is the single byte 0xe9, which is not valid UTF-8.
+    const latin1 = path.join(dir, "latin1.txt");
+    const bytes = Buffer.from("caf\u00e9\n", "latin1");
+    await fs.writeFile(latin1, bytes);
+    for (const tool of ["read_text_file", "read_file"]) {
+      for (const [args, newline] of [
+        [{}, "\n"],
+        [{ head: 1 }, ""],
+        [{ tail: 1 }, ""],
+      ] as const) {
+        const result = await call(client, tool, { path: latin1, ...args });
+        expect(result.isError).toBeFalsy();
+        expect(textOf(result)).toBe(`caf\ufffd${newline}`);
+      }
+    }
+
+    const media = await call(client, "read_media_file", { path: latin1 });
+    expect(media.content[0]).toMatchObject({
+      type: "resource",
+      resource: { blob: bytes.toString("base64") },
+    });
   });
 
   it("returns the first N lines with head", async () => {
@@ -912,12 +964,18 @@ describe("edit_file", () => {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
     });
-    expect(textOf(result)).toBe(
+    // Whether the ---/+++ names are quoted depends on the temporary directory's
+    // path (#5877), so they are masked here; lib.test.ts pins the quoting.
+    const text = textOf(result).replace(
+      /^(---|\+\+\+) .*code\.ts"?\t/gm,
+      "$1 NAME\t",
+    );
+    expect(text).toBe(
       "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
-        `--- ${file}\toriginal\n` +
-        `+++ ${file}\tmodified\n` +
+        "--- NAME\toriginal\n" +
+        "+++ NAME\tmodified\n" +
         "@@ -1,4 +1,4 @@\n" +
         " function greet() {\n" +
         "   console.log('hi');\n" +
@@ -927,6 +985,21 @@ describe("edit_file", () => {
         "```\n\n",
     );
     expect(await fs.readFile(file, "utf-8")).toContain("return 2;");
+  });
+
+  it("C-quotes a non-ASCII file name in the diff's ---/+++ lines", async () => {
+    const named = path.join(dir, "\u00e9.txt");
+    await fs.writeFile(named, "a\n");
+    const text = textOf(
+      await call(client, "edit_file", {
+        path: named,
+        edits: [{ oldText: "a", newText: "b" }],
+      }),
+    );
+    expect(text).toContain(`Index: ${named}\n`);
+    expect(text).toMatch(/^--- ".*\\303\\251\.txt"\toriginal$/m);
+    expect(text).toMatch(/^\+\+\+ ".*\\303\\251\.txt"\tmodified$/m);
+    expect(await fs.readFile(named, "utf-8")).toBe("b\n");
   });
 
   it("leaves the file alone on a dry run", async () => {
