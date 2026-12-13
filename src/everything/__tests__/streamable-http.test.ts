@@ -23,7 +23,9 @@
  * serves an app with a five-second idle timeout and moves a fake clock past
  * it (only `setInterval` and `Date` are faked, so the HTTP round trips stay
  * real), pinning that the abandoned session is closed, cleaned up and then
- * answered 404 while one with an open stream is left alone. The timing rules
+ * answered 404 while one with an open stream is left alone, and so is one
+ * whose call is still running after its connection dropped (#5913), which the
+ * client can then resume. The timing rules
  * themselves are in `idle-sessions.test.ts`.
  */
 import type { Server } from "node:http";
@@ -117,14 +119,14 @@ async function post(message: object, sessionId?: string) {
 }
 
 /** Initialize a session over raw HTTP; returns its id and the init events. */
-async function rawInitialize() {
+async function rawInitialize(capabilities: object = {}) {
   const response = await post({
     jsonrpc: "2.0",
     id: 1,
     method: "initialize",
     params: {
       protocolVersion: "2025-11-25",
-      capabilities: {},
+      capabilities,
       clientInfo: { name: "raw", version: "0" },
     },
   });
@@ -750,6 +752,168 @@ describe("idle sessions (#5558)", () => {
       );
     });
     expect((await post(ping, sessionId)).status).toBe(404);
+  });
+
+  describe("a call still running after its connection drops (#5913)", () => {
+    /** Read an SSE response until an event's message satisfies `wanted`. */
+    async function readUntil(
+      response: Response,
+      wanted: (message: { id?: unknown; method?: string }) => boolean,
+    ) {
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`stream ended without it: ${text}`);
+        text += decoder.decode(value, { stream: true });
+        // Only whole events: the last piece may still be arriving.
+        const events = parseSse(text.slice(0, text.lastIndexOf("\n\n") + 2));
+        for (const { data } of events) {
+          if (data === "") continue;
+          const message = JSON.parse(data);
+          if (wanted(message)) return { message, events };
+        }
+      }
+    }
+
+    /**
+     * Start a call that runs until the test lets it finish (it waits for the
+     * client's answer to an elicitation), then drop its connection. Returns
+     * once the server has seen the response close, with the event to resume
+     * the stream from and the id of the elicitation to answer.
+     */
+    async function dropMidCall() {
+      const { sessionId } = await rawInitialize({ elicitation: { form: {} } });
+      const closed = new Promise<void>((resolve) =>
+        http.once("request", (_req, res) => res.once("close", resolve)),
+      );
+      const controller = new AbortController();
+      const response = await fetch(mcp, {
+        method: "POST",
+        headers: {
+          ...JSON_HEADERS,
+          "mcp-session-id": sessionId,
+          "mcp-protocol-version": "2025-11-25",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "trigger-elicitation-request", arguments: {} },
+        }),
+        signal: controller.signal,
+      });
+      const { message, events } = await readUntil(
+        response,
+        ({ method }) => method === "elicitation/create",
+      );
+      controller.abort();
+      await closed;
+      return {
+        sessionId,
+        elicitationId: message.id,
+        lastEventId: events[events.length - 1].id!,
+      };
+    }
+
+    /** Let the idle timeout pass until `sessionId` is evicted. */
+    async function expectEvicted(sessionId: string) {
+      await vi.waitFor(() => {
+        vi.advanceTimersByTime(IDLE);
+        expect(log).toHaveBeenCalledWith(
+          `Transport closed for session ${sessionId}, removing from transports map`,
+        );
+      });
+      expect((await post(ping, sessionId)).status).toBe(404);
+    }
+
+    it("keeps the session, so the client can resume and get the result", async () => {
+      await serveWithIdleTimeout(IDLE);
+      const { sessionId, elicitationId, lastEventId } = await dropMidCall();
+      vi.advanceTimersByTime(10 * IDLE);
+      expect(log).not.toHaveBeenCalledWith(
+        `Session ${sessionId} idle for ${IDLE} ms, closing it`,
+      );
+
+      const resumed = await fetch(mcp, {
+        headers: {
+          accept: "text/event-stream",
+          "mcp-session-id": sessionId,
+          "mcp-protocol-version": "2025-11-25",
+          "last-event-id": lastEventId,
+        },
+      });
+      expect(resumed.status).toBe(200);
+      const answered = await post(
+        { jsonrpc: "2.0", id: elicitationId, result: { action: "decline" } },
+        sessionId,
+      );
+      expect(answered.status).toBe(202);
+      const { message } = await readUntil(resumed, ({ id }) => id === 2);
+      expect(message.result.content[0].text).toContain("declined");
+
+      // The call has settled, so the session can be idle again.
+      await expectEvicted(sessionId);
+    });
+
+    it("lets the session go once the client cancels the call", async () => {
+      await serveWithIdleTimeout(IDLE);
+      const { sessionId } = await dropMidCall();
+      const cancelled = await post(
+        {
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 2, reason: "gone" },
+        },
+        sessionId,
+      );
+      expect(cancelled.status).toBe(202);
+      await expectEvicted(sessionId);
+    });
+
+    it("lets the session end at once on a DELETE", async () => {
+      await serveWithIdleTimeout(IDLE);
+      const { sessionId } = await dropMidCall();
+      const ended = await fetch(mcp, {
+        method: "DELETE",
+        headers: {
+          "mcp-session-id": sessionId,
+          "mcp-protocol-version": "2025-11-25",
+        },
+      });
+      expect(ended.status).toBe(200);
+      expect((await post(ping, sessionId)).status).toBe(404);
+      vi.advanceTimersByTime(10 * IDLE);
+      expect(log).not.toHaveBeenCalledWith(
+        `Session ${sessionId} idle for ${IDLE} ms, closing it`,
+      );
+    });
+
+    it("does not keep the session for good when the client never answers", async () => {
+      await serveWithIdleTimeout(IDLE);
+      // Also hold back the one timer that matters: the elicitation's timeout.
+      const setTimer = globalThis.setTimeout;
+      let expire: (() => void) | undefined;
+      vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+        fn: () => void,
+        ms?: number,
+      ) => {
+        if (ms !== 10 * 60 * 1000) return setTimer(fn, ms);
+        expire = fn;
+        return setTimer(() => {}, 0);
+      }) as typeof setTimeout);
+      const { sessionId } = await dropMidCall();
+      vi.advanceTimersByTime(10 * IDLE);
+      expect(log).not.toHaveBeenCalledWith(
+        `Session ${sessionId} idle for ${IDLE} ms, closing it`,
+      );
+
+      // Ten minutes on, the request fails, the call with it, and nothing is
+      // left running.
+      expire!();
+      await expectEvicted(sessionId);
+    });
   });
 
   it("stops looking for idle sessions on shutdown", async () => {
