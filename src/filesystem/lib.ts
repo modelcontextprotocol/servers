@@ -1001,8 +1001,11 @@ export async function writeFileContent(
  *   the lstat and the open. Once the handle is verified, every write goes
  *   through it.
  *
- * The trade-off is crash-atomicity: a crash mid-write leaves a partly written
- * file, where the rename left either the old content or the new.
+ * The trade-off is atomicity: a crash mid-write leaves a file holding parts of
+ * the old and the new content, where the rename left one or the other. A write
+ * that fails without a crash, on a full disk say, is undone, and its error says
+ * whether the file still holds its original content (#5905; replaceContent in
+ * pinned-directory.ts).
  */
 async function overwriteInPlace(
   filePath: string,
