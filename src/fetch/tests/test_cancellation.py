@@ -66,6 +66,16 @@ def gone(pid: int) -> bool:
     return False
 
 
+def dead(pid: int) -> bool:
+    """Gone, or a zombie: a killed grandchild stays one where PID 1 reaps
+    nothing, as in some containers. The server's own child must be `gone`."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return gone(pid)
+    return stat.rpartition(")")[2].split()[0] == "Z"
+
+
 def written(path: Path) -> bool:
     return path.exists() and path.read_text().endswith("\n")
 
@@ -87,7 +97,8 @@ class FakeNode:
     """A `node` and an `npm` of shell script, and what they recorded.
 
     `node` appends its pid and its child's to ``runs`` and hangs, unless
-    ``fast`` exists, when it writes an article. `npm` writes ``installing`` and
+    ``fast`` exists, when it writes an article, or ``exits`` does, when it
+    exits and leaves its child running. `npm` writes ``installing`` and
     installs once ``finish`` exists.
     """
 
@@ -97,6 +108,7 @@ class FakeNode:
         self.jsdir.mkdir()
         self.runs = root / "runs"
         self.fast = root / "fast"
+        self.exits = root / "exits"
         self.installing = root / "installing"
         self.finish = root / "finish"
         self.paths = {
@@ -105,7 +117,8 @@ class FakeNode:
                 'if [ "$1" = "-v" ]; then echo v24.0.0; exit 0; fi\n'
                 f'if [ -e "{self.fast}" ]; then echo fast >> "{self.runs}"; '
                 'echo \'{"content": "<p>From Readability.js</p>"}\' > "$5"; exit 0; fi\n'
-                f'sleep 3600 &\necho "$$ $!" >> "{self.runs}"\nwait\n',
+                f'sleep 3600 &\necho "$$ $!" >> "{self.runs}"\n'
+                f'if [ ! -e "{self.exits}" ]; then wait; fi\n',
             ),
             "npm": self._script(
                 "npm",
@@ -210,9 +223,8 @@ async def test_cancelling_kills_readability_js_and_starts_nothing_more(
             await until(lambda: written(node.runs), "node to start")
             await call.cancel()
         # node, and the process it started.
-        pids = [int(pid) for pid in node.runs.read_text().split()]
-        assert len(pids) == 2
-        await until(lambda: all(map(gone, pids)), f"{pids} to be killed")
+        pid, child = map(int, node.runs.read_text().split())
+        await until(lambda: gone(pid) and dead(child), "node's tree to be killed")
         # The only slot is free again, and the next page gets Readability.js:
         # the cancel was not taken for a Node.js that does not work.
         node.fast.touch()
@@ -221,6 +233,32 @@ async def test_cancelling_kills_readability_js_and_starts_nothing_more(
     err = capfd.readouterr().err
     assert "node was working for a cancelled request and was killed" in err
     assert "pure-Python extractor" not in err
+
+
+@posix_only
+@pytest.mark.usefixtures("page")
+async def test_cancelling_kills_what_node_left_holding_its_output(
+    node: FakeNode,
+    workers: list[str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # node has exited, and the server is reading its output to the end, which
+    # a process it started keeps open.
+    monkeypatch.setattr(readability_js, "DRAIN_TIMEOUT_SECONDS", 2 * PATIENCE)
+    node.install()
+    node.exits.touch()
+    async with connect(ignore_robots_txt=True) as (session, _):
+        async with anyio.create_task_group() as tg:
+            call = Call(tg, session)
+            await until(lambda: written(node.runs), "node to start")
+            pid, child = map(int, node.runs.read_text().split())
+            await until(lambda: gone(pid), "node to exit")
+            assert not dead(child)
+            await call.cancel()
+            await until(lambda: dead(child), "the process node left to be killed")
+        node.fast.touch()
+        assert "From Readability.js" in await fetch(session, "tool")
+    assert workers == ["<p>From Readability.js</p>"]
 
 
 @pytest.mark.usefixtures("page", "python_readability")
@@ -256,7 +294,9 @@ async def test_cancelling_kills_the_worker(
 
 @pytest.mark.parametrize("watched", [False, True])
 def test_a_cancel_ends_the_wait_with_and_without_the_memory_watch(
-    monkeypatch: pytest.MonkeyPatch, watched: bool
+    monkeypatch: pytest.MonkeyPatch,
+    watched: bool,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     cancel = threading.Event()
     started: list[subprocess.Popen[bytes]] = []
@@ -275,13 +315,15 @@ def test_a_cancel_ends_the_wait_with_and_without_the_memory_watch(
     with pytest.raises(readability_js.ExtractionCancelled):
         readability_js._run(
             [sys.executable, "-c", "import time; time.sleep(3600)"],
-            timeout=3600,
+            timeout=PATIENCE,
             memory_limit=10,
             cancel=cancel,
         )
     [proc] = started
     # Reaped, not only killed.
     assert proc.returncode is not None and proc.returncode != 0
+    # By the cancel, and not by the timeout.
+    assert "was working for a cancelled request" in capfd.readouterr().err
 
 
 # --- A cancel that lands between processes ------------------------------------
@@ -327,6 +369,21 @@ def test_a_process_that_fails_as_the_cancel_lands_is_not_fallen_back_from(
     assert capfd.readouterr().err == ""
 
 
+def test_a_process_that_cannot_start_as_the_cancel_lands_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    cancel = threading.Event()
+
+    def popen(*args: Any, **kwargs: Any) -> None:
+        cancel.set()
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(readability_js.subprocess, "Popen", popen)
+    with pytest.raises(readability_js.ExtractionCancelled):
+        readability_js._run(["x"], timeout=5, cancel=cancel)
+    assert capfd.readouterr().err == ""
+
+
 # --- The probe and the npm install are shared -----------------------------------
 
 
@@ -355,13 +412,16 @@ async def test_cancelling_does_not_stop_the_shared_install(
         connect(ignore_robots_txt=True) as (session, _),
         anyio.create_task_group() as tg,
     ):
-        first = Call(tg, session)
-        await until(lambda: written(node.installing), "npm to start")
-        second = Call(tg, session)
-        await until(waiting.is_set, "the second request to want Node.js")
-        await first.cancel()
-        assert not gone(int(node.installing.read_text()))
-        node.finish.touch()
+        try:
+            first = Call(tg, session)
+            await until(lambda: written(node.installing), "npm to start")
+            second = Call(tg, session)
+            await until(waiting.is_set, "the second request to want Node.js")
+            await first.cancel()
+            assert not gone(int(node.installing.read_text()))
+        finally:
+            # Nothing else ends npm, which a failure here would leave waiting.
+            node.finish.touch()
         await second.ended.wait()
         assert second.text is not None and "From Readability.js" in second.text
     # One install, and only the second request went on to extract its page.
@@ -436,7 +496,14 @@ async def test_cancelling_before_the_thread_starts_extracts_nothing(
     executor = ThreadPoolExecutor(max_workers=1)
     asyncio.get_running_loop().set_default_executor(executor)
     unblock = threading.Event()
-    executor.submit(unblock.wait, PATIENCE)
+    blocked = threading.Event()
+
+    def block() -> None:
+        blocked.set()
+        unblock.wait(PATIENCE)
+
+    executor.submit(block)
+    await until(blocked.is_set, "the thread to be busy")
     slots = asyncio.Semaphore(1)
     task = asyncio.ensure_future(server_module._simplify(PAGE, HTML, False, slots))
     await until(lambda: executor._work_queue.qsize() == 1, "the work to be queued")
