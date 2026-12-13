@@ -694,6 +694,27 @@ describe("clock-tick deliveries", () => {
     );
   });
 
+  it("sends another envelope for a gap that happens before one is retried", async () => {
+    const alice = await as("alice");
+    const jump = 2 * RETAINED_TICKS * TICK_PERIOD_MS;
+    // The endpoint may have taken the first attempt and lost only its answer,
+    // in which case it ignores the retry, which has the same webhook-id.
+    let refusals = 1;
+    endpoint.answer = ({ body }) =>
+      body.type === "gap" && refusals-- > 0 ? { status: 503, body: "" } : OK;
+    await alice.result("events/subscribe", subscription({ ttlMs: null }));
+    vi.setSystemTime(START + jump);
+    await settle(TO_NEXT_TICK);
+    vi.setSystemTime(START + 2 * jump);
+    await settle(4 * RATE_WINDOW_MS);
+    const ids = endpoint.deliveries
+      .filter((d) => d.body.type === "gap")
+      .map((d) => d.headers["webhook-id"]);
+    expect(ids).toHaveLength(3);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
   it("answers truncated on refresh for a gap the endpoint never heard of", async () => {
     const alice = await as("alice");
     endpoint.answer = ({ body }) =>
@@ -784,6 +805,26 @@ describe("custom-event deliveries", () => {
     const again = await bob.result("events/subscribe", custom());
     expect(again).not.toHaveProperty("deliveryStatus");
     expect(endpoint.verifications).toHaveLength(before + 1);
+  });
+
+  it("stops retrying a terminated envelope once the subscription is opened again", async () => {
+    const alice = await as("alice");
+    const first = await alice.result("events/subscribe", custom());
+    endpoint.answer = () => ({ status: 503, body: "" });
+    await alice.call("trigger-event", { kind: "terminate" });
+    await settle();
+    expect(endpoint.bodies.map((b) => b.type)).toEqual(["terminated"]);
+    // The same key has the same id, so a retry would end the new one.
+    endpoint.answer = () => OK;
+    const second = await alice.result("events/subscribe", custom());
+    expect(second.id).toBe(first.id);
+    await settle(RETRY_DELAYS_MS[0]);
+    expect(endpoint.deliveries).toHaveLength(1);
+    await alice.call("trigger-event", { message: "still here" });
+    await settle();
+    expect(endpoint.bodies.at(-1)!.data).toMatchObject({
+      message: "still here",
+    });
   });
 
   it("keeps a bounded number of terminated envelopes on their way", async () => {

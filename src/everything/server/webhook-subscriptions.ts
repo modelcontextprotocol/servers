@@ -203,8 +203,8 @@ export class WebhookSubscriptions {
   private readonly allowedOrigins: ReadonlySet<string>;
   private readonly send: WebhookSender;
   private readonly subscriptions = new Map<string, Subscription>();
-  /** The outboxes of ended subscriptions still delivering `terminated`. */
-  private readonly farewells = new Set<WebhookOutbox>();
+  /** The outboxes of ended subscriptions still delivering `terminated`, by subscription id. */
+  private readonly farewells = new Map<string, WebhookOutbox>();
   /** When verifications were sent, by host and by principal. */
   private readonly verifications = new Map<string, number[]>();
   private readonly ending = new AbortController();
@@ -299,7 +299,7 @@ export class WebhookSubscriptions {
   close(): void {
     this.ending.abort();
     for (const key of [...this.subscriptions.keys()]) this.drop(key);
-    for (const outbox of this.farewells) outbox.close();
+    for (const outbox of this.farewells.values()) outbox.close();
     this.farewells.clear();
     this.verifications.clear();
   }
@@ -416,6 +416,10 @@ export class WebhookSubscriptions {
     { principal, url, secret }: SubscribeRequest,
     feed: WebhookFeed,
   ): Subscription {
+    // The same key has the same id, so a `terminated` still being retried
+    // for the last subscription would tell the endpoint this one is over.
+    this.farewells.get(id)?.close();
+    this.farewells.delete(id);
     const subscription: Subscription = {
       id,
       principal,
@@ -483,23 +487,25 @@ export class WebhookSubscriptions {
 
   /**
    * Send a `gap` envelope. One is on its way at a time, and it covers the
-   * gaps there were when it was last sent. If the endpoint never takes it,
-   * the next refresh answers `truncated: true` instead.
+   * gaps there were when it was first sent: an endpoint that took it but
+   * whose answer was lost ignores the retry, which has the same `webhook-id`,
+   * so a later gap needs an envelope of its own. If the endpoint never takes
+   * it, the next refresh answers `truncated: true` instead.
    */
   private tellGap(subscription: Subscription): void {
     if (subscription.tellingGap) return;
     subscription.tellingGap = true;
-    let covered = 0;
+    let covered: number | undefined;
     subscription.outbox.add({
       id: `msg_gap_${randomUUID()}`,
       body: () => {
-        covered = subscription.gaps;
+        covered ??= subscription.gaps;
         return { type: "gap", cursor: this.watermark(subscription) };
       },
       done: (acknowledged) => {
         subscription.tellingGap = false;
         if (!acknowledged) return;
-        subscription.gapsTold = Math.max(subscription.gapsTold, covered);
+        subscription.gapsTold = Math.max(subscription.gapsTold, covered ?? 0);
         if (subscription.gaps > subscription.gapsTold) {
           this.tellGap(subscription);
         }
@@ -519,16 +525,16 @@ export class WebhookSubscriptions {
     this.subscriptions.delete(key);
     clearTimeout(subscription.expiry);
     subscription.stopFeed();
-    const { outbox } = subscription;
+    const { id, outbox } = subscription;
     if (this.farewells.size >= MAX_SUBSCRIPTIONS) {
       outbox.close();
       return;
     }
-    this.farewells.add(outbox);
+    this.farewells.set(id, outbox);
     outbox.finish({
       id: `msg_terminated_${randomUUID()}`,
       body: () => ({ type: "terminated", error }),
-      done: () => this.farewells.delete(outbox),
+      done: () => this.farewells.delete(id),
     });
   }
 
