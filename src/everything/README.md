@@ -23,7 +23,7 @@ The `get-env` tool returns the server's environment variables, but masks the val
 
 The server serves both protocol eras, over stdio and Streamable HTTP, from one process:
 
-- **2026-07-28** clients connect with `server/discover`, send their protocol version, identity and capabilities with each request, and have no session. The server demonstrates the revision's new features for them: multi-round-trip requests (`input_required`) with `requestState`, `subscriptions/listen` change notifications, per-request log levels, cache hints (`ttlMs` / `cacheScope`), the tasks (`io.modelcontextprotocol/tasks`) and events (`io.modelcontextprotocol/events`, poll and push delivery) extensions under the `extensions` capability, and `x-mcp-header` with JSON Schema 2020-12 tool schemas.
+- **2026-07-28** clients connect with `server/discover`, send their protocol version, identity and capabilities with each request, and have no session. The server demonstrates the revision's new features for them: multi-round-trip requests (`input_required`) with `requestState`, `subscriptions/listen` change notifications, per-request log levels, cache hints (`ttlMs` / `cacheScope`), the tasks (`io.modelcontextprotocol/tasks`) and events (`io.modelcontextprotocol/events`, poll and push delivery, and [webhook delivery](#events-webhook-delivery) when the server authenticates its clients) extensions under the `extensions` capability, and `x-mcp-header` with JSON Schema 2020-12 tool schemas.
 - **2025-era** clients connect with the `initialize` handshake, as before. Elicitation, sampling and roots are served to them from the same multi-round-trip handlers through the SDK's legacy shim.
 
 Roots, sampling and logging are deprecated as of 2026-07-28 and stay available, labelled deprecated. [Server Features](docs/features.md) marks which era each feature belongs to.
@@ -42,6 +42,38 @@ The `gzip-file-as-resource` tool fetches the URL it is given, so these environme
 `GZIP_MAX_FETCH_SIZE` takes a whole number of bytes, and `GZIP_MAX_FETCH_TIME_MILLIS` a whole number of milliseconds up to 2147483647, with no unit suffix. A value that is neither (an empty string, `10MB`, a negative or a fraction) is not used: the server writes a one-line warning to stderr and applies the default instead.
 
 By default the tool refuses a URL whose host resolves to a non-public address, and follows at most five redirects, checking each hop the same way. An IPv6 address that wraps an IPv4 one (IPv4-mapped, IPv4-translated, or in the NAT64 prefix `64:ff9b::/96`) is judged by that IPv4, and any other IPv6 address outside global unicast (`2000::/3`) is refused. `GZIP_ALLOWED_DOMAINS` filters names, not addresses: a listed name that resolves to a private address is still refused unless `GZIP_ALLOW_PRIVATE_IPS` is set. The address is checked before the request and resolved again when it is made, so a DNS answer that changes in between (DNS rebinding) is not caught. `data:` URLs are not fetched, so neither check applies to them.
+
+## Authentication (Streamable HTTP)
+
+The server authenticates nobody by default. Set `MCP_AUTH_TOKENS` to make its Streamable HTTP endpoint require a bearer token, which also gives each request a *principal* (who is calling):
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MCP_AUTH_TOKENS` | unset (no authentication) | Comma-separated `principal:token` pairs, such as `alice:<token>,bob:<token>`. A principal is 1 to 64 letters, digits, `.`, `_`, `@` or `-`, and may have several tokens; a token is at least 16 characters (`openssl rand -hex 32` makes a good one) |
+
+With it set, every request to `/mcp` from a client of either protocol era must send `Authorization: Bearer <token>`, and one without a valid token is answered `401` with a `WWW-Authenticate: Bearer` challenge. A malformed value stops the server from starting. Tokens are never logged or returned, and `get-env` masks the variable.
+
+This is a minimal way for a test server to know who is calling, not an authorization server: there is no OAuth flow or metadata, no scopes and no expiry, and a token is revoked by restarting the server without it. Send tokens over plain HTTP on the loopback interface only; anywhere else, put a TLS-terminating proxy in front. Only Streamable HTTP reads the variable: stdio is reached by whoever started the process, and the deprecated HTTP+SSE transport stays unauthenticated.
+
+## Events webhook delivery
+
+On 2026-07-28 the events extension can also deliver by webhook: a client calls `events/subscribe` with a callback URL and a signing secret, and the server POSTs each event to it, signed as [Standard Webhooks](https://www.standardwebhooks.com/) specifies. The extension allows that only to an authenticated principal, so it needs `MCP_AUTH_TOKENS` above. Without it, event types advertise poll and push only, and `events/subscribe` and `events/unsubscribe` are answered `Forbidden` (`-32024`).
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `EVENTS_WEBHOOK_ALLOWED_ORIGINS` | empty | Comma-separated origins, such as `http://127.0.0.1:4000`, that callbacks may go to although they are not public addresses. Plain `http` is accepted for a loopback origin only |
+
+By default a callback URL must be `https`, and the server connects only to globally routable addresses: it resolves the host before every attempt, refuses it if any address is loopback, private, link-local or otherwise not public, and connects to the address it checked. Redirects are never followed. List an origin in `EVENTS_WEBHOOK_ALLOWED_ORIGINS` to receive on your own machine or private network; it must still answer the server's verification challenge like any other. For an `https` receiver with a certificate from a private authority, start the server with Node's `NODE_EXTRA_CA_CERTS`.
+
+To try it locally, with a receiver listening on port 4000:
+
+```shell
+MCP_AUTH_TOKENS="alice:$(openssl rand -hex 32)" \
+EVENTS_WEBHOOK_ALLOWED_ORIGINS=http://127.0.0.1:4000 \
+npx @modelcontextprotocol/server-everything streamableHttp
+```
+
+The methods, limits, retries and delivery status are described under [Events](docs/features.md#events).
 
 ## Requirements
 
@@ -136,8 +168,10 @@ Both HTTP transports (Streamable HTTP and HTTP+SSE) listen on the loopback inter
 | `PORT` | `3001` | The port the HTTP transport listens on |
 | `HOST` | `127.0.0.1` | The address it binds; `0.0.0.0` (or `::`) for every interface |
 | `SESSION_IDLE_TIMEOUT_MILLIS` | `1800000` (30 minutes) | Streamable HTTP only: how long a 2025-era session may sit idle before the server ends it; `0` never ends one |
+| `MCP_AUTH_TOKENS` | unset | Streamable HTTP only: the bearer tokens it requires; see [Authentication](#authentication-streamable-http) |
+| `EVENTS_WEBHOOK_ALLOWED_ORIGINS` | empty | Streamable HTTP only: see [Events webhook delivery](#events-webhook-delivery) |
 
-A 2025-era Streamable HTTP session normally ends when its client sends a `DELETE`. One whose client goes away without doing so is ended by the server once it has been idle for `SESSION_IDLE_TIMEOUT_MILLIS`: its server instance is closed and its timers and subscriptions are released. Idle means no request in flight and no stream open, so a client that keeps its `GET` stream open, or is waiting on a long tool call, is never timed out; the clock starts when the session's last response closes, and idle sessions are looked for every tenth of the timeout (no less than a second and no more than a minute apart), so one is ended that much late at most. A request for a session the server has ended is answered `404 Not Found` (`Session not found`), which is the [specification's signal](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management) for the client to start a new session with a fresh `initialize`. Set a short timeout to exercise that path in a client under test, or `0` to keep every session until its client ends it. A value that is not a non-negative number is ignored in favor of the default. 2026-07-28 clients have no sessions, and an HTTP+SSE session ends when its stream's connection closes, so neither is affected.
+A 2025-era Streamable HTTP session normally ends when its client sends a `DELETE`. One whose client goes away without doing so is ended by the server once it has been idle for `SESSION_IDLE_TIMEOUT_MILLIS`: its server instance is closed and its timers and subscriptions are released. Idle means no request still running and no stream open, so a client that keeps its `GET` stream open, or is waiting on a long tool call, is never timed out. That holds even if the client's connection drops during the call: the call runs on, and the session stays for the client to resume the stream with `Last-Event-ID` and collect the result. A request stops running when it is answered or the client cancels it; one waiting for input from a client that has gone fails after ten minutes at most, so it does not keep a session for good. The clock starts when the session's last request settles or its last response closes, whichever is later, and idle sessions are looked for every tenth of the timeout (no less than a second and no more than a minute apart), so one is ended that much late at most. A request for a session the server has ended is answered `404 Not Found` (`Session not found`), which is the [specification's signal](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management) for the client to start a new session with a fresh `initialize`. Set a short timeout to exercise that path in a client under test, or `0` to keep every session until its client ends it. A value that is not a non-negative number is ignored in favor of the default. 2026-07-28 clients have no sessions, and an HTTP+SSE session ends when its stream's connection closes, so neither is affected.
 
 Both HTTP transports (Streamable HTTP and HTTP+SSE) accept browser requests only from a localhost origin: an `Origin` header whose host is `localhost`, `127.0.0.1` or `[::1]`, on any port, such as the MCP Inspector's. A request carrying any other `Origin` is refused with `403 Forbidden`. Clients that send no `Origin` header, which is every non-browser client, are unaffected.
 

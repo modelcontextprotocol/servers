@@ -28,7 +28,9 @@
 #   worker is killed when the deadline passes, and the page is reported as
 #   failing to simplify. A Readability.js run takes at most half of what is
 #   left (and never more than its own 30 s), so that the worker always has
-#   time to fall back on the pure-Python extractor.
+#   time to fall back on the pure-Python extractor. A request the client
+#   cancels stops sooner: the worker is killed then, and no later stage starts
+#   (#5838; see `readability_js`).
 # - Output: the Markdown is cut at OUTPUT_LIMIT_BYTES (twice the HTML the
 #   server reads), with a note saying so, and the server reads no more than
 #   the worker may write.
@@ -53,7 +55,9 @@
 
 from __future__ import annotations
 
+import re
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,8 +96,32 @@ sys.exit(main(sys.argv[2:]))
 """
 
 
+# A `<title>` in readabilipy's serialized tree. Its text is escaped, and so is
+# a ">" in an attribute, so the first "</title>" is the one that closes it.
+_TREE_TITLE = r"<title(?: [^>]*)?>([^<]*(?:<(?!/title>)[^<]*)*)</title>"
+# The document's own title or titles, from its `<head>`: they open the tree,
+# whose root is a `<div>`, and only the `<body>`, if any is left, follows them.
+# With nothing in the head readabilipy unwraps the `<body>`, so a title that
+# opens such a tree and is followed by anything else is the body's.
+_HEAD_TITLES = re.compile(rf"\A(<div[^>]*>)(?:{_TREE_TITLE})+(?=<body|</div>\Z)")
+_ANY_TITLE = re.compile(_TREE_TITLE)
+
+
+def _without_titles(tree: str) -> str:
+    """readabilipy's simplified ``tree`` without its `<title>` elements (#5885).
+
+    readabilipy keeps the document's title as `<title><p>…</p></title>`, whose
+    content is parsed as text, so the `<p>` tags reached the Markdown. That
+    title is dropped: `with_page_title` writes the page's title. Any other is
+    a stray in the page's body; its text is kept as a paragraph, as
+    Readability.js keeps it. (An inline SVG's is gone already, with the SVG.)
+    """
+    return _ANY_TITLE.sub(r"\1", _HEAD_TITLES.sub(r"\1", tree))
+
+
 def _readability_content(html: str) -> str:
-    """readabilipy's pure-Python simplified HTML for ``html``, or "" when it has none.
+    """readabilipy's pure-Python simplified HTML for ``html``, without its
+    `<title>`, or "" when it has none.
 
     Readability.js is not run through readabilipy (see `readability_js`), so
     this only ever asks it for its pure-Python extractor, which starts no process.
@@ -110,7 +138,7 @@ def _readability_content(html: str) -> str:
         # Under beautifulsoup4 <= 4.12 the same page comes back as an empty
         # tree, reported by the caller as this same failure.
         return ""
-    return ret["content"] or ""
+    return _without_titles(ret["content"] or "")
 
 
 def _hiding_declaration(declaration: str) -> bool:
@@ -370,10 +398,13 @@ def run_worker(
     article: str | None,
     recovered: str | None = None,
     timeout: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> Simplified | None:
     """Run the worker on the page for at most ``timeout`` seconds (default
     DEADLINE_SECONDS), or None when it failed or was stopped (the reason is
-    logged to stderr)."""
+    logged to stderr). Once ``cancel`` is set the worker is killed, or not
+    started, and `readability_js.ExtractionCancelled` is raised."""
+    readability_js.raise_if_cancelled(cancel)
     if timeout is None:
         timeout = DEADLINE_SECONDS
     if timeout <= 0:
@@ -397,6 +428,7 @@ def run_worker(
         # The Markdown with its truncation note, and the unhidden page, each
         # within the limit, in UTF-8; a frame cut short is rejected below.
         output_limit=2 * OUTPUT_LIMIT_BYTES + 4096,
+        cancel=cancel,
     )
     if done is None:
         readability_js._log("simplifying the page was stopped")
