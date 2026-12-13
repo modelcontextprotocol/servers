@@ -45,6 +45,7 @@ import {
   canAskUser,
   confirmDelete,
   deleteStateCodec,
+  takeAnswer,
 } from "./confirm-delete.js";
 import {
   describeReadOnlyDirectories,
@@ -1083,6 +1084,7 @@ export function createServer(
       args: { path: string },
       ctx: ServerContext,
     ): Promise<CallToolResult | InputRequiredResult> => {
+      const answer = takeAnswer(ctx);
       const entry = await findDeletable(
         args.path,
         kind,
@@ -1091,7 +1093,7 @@ export function createServer(
       );
       const question = await confirmDelete(
         entry,
-        ctx,
+        answer,
         canAskUser(server, ctx, options.era ?? "legacy"),
         options.allowUnconfirmedDelete === true,
       );

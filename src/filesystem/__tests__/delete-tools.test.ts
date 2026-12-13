@@ -632,6 +632,24 @@ describe("over Streamable HTTP", () => {
     expect(exists(file)).toBeDefined();
   });
 
+  it("spends a confirmation whose delete was refused", async () => {
+    const url = await start();
+    const first = await rawCall(url, "delete_directory", empty);
+    const answer = {
+      requestState: first.result?.requestState,
+      ...accepted,
+    };
+    const inside = path.join(empty, "new.txt");
+    await fs.writeFile(inside, "");
+    const filled = await rawCall(url, "delete_directory", empty, answer);
+    expectError(filled.result as CallToolResult, /is not empty/);
+    // The same directory, empty again: the user is to be asked again.
+    await fs.rm(inside);
+    const later = await rawCall(url, "delete_directory", empty, answer);
+    expectError(later.result as CallToolResult, /was already answered once/);
+    expect(exists(empty)).toBeDefined();
+  });
+
   it("refuses a tampered or expired state with -32602", async () => {
     const url = await start();
     const first = await rawCall(url, "delete_file", file);

@@ -1,5 +1,6 @@
 // Asks the user before delete_file or delete_directory removes anything
-// (#5723). The tools call confirmDelete() with the entry they have just
+// (#5723). The tools first call takeAnswer(), which reads the user's answer if
+// the call carries one, and then confirmDelete() with the entry they have just
 // validated; it returns the question to put to the user, returns nothing when
 // the delete may go ahead, or throws the reason it may not.
 //
@@ -18,7 +19,9 @@
 // through the client, so it is signed and expires (the SDK rejects a tampered
 // or expired one with -32602 before the handler runs). It also counts once:
 // the same file can come back to the same path (from another hard link, say),
-// so an answered question is remembered until its state expires.
+// so an answered question is remembered until its state expires. It is spent
+// before the path is validated, so one whose delete is then refused (the
+// directory was filled meanwhile) cannot be used later without asking again.
 //
 // A client that cannot be asked gets a refusal, unless the operator started
 // the server with --allow-unconfirmed-delete. The flag covers only those
@@ -69,7 +72,7 @@ export const deleteStateCodec = createRequestStateCodec<DeleteState>({
 const answered = new Map<string, number>();
 
 /** Record that the question `id` was answered; false if it already was. */
-function takeAnswer(id: string): boolean {
+function markAnswered(id: string): boolean {
   const now = Date.now();
   for (const [old, expiry] of answered) {
     if (expiry > now) break;
@@ -166,6 +169,42 @@ async function ask(entry: DeletableEntry): Promise<InputRequiredResult> {
   });
 }
 
+/** The user's answer to a question this server asked. */
+export interface Answer {
+  /** The digest of the entry the question was about. */
+  readonly target: string;
+  readonly action: "accept" | "decline" | "cancel";
+  /** Whether they also selected `confirm`. */
+  readonly confirmed: boolean;
+}
+
+/**
+ * The answer this call carries, which is spent by reading it, or undefined
+ * when it carries none (one with no state answers no question this server
+ * asked). Throws when the question was already answered. Called before
+ * anything else can fail.
+ */
+export function takeAnswer(ctx: ServerContext): Answer | undefined {
+  const state = ctx.mcpReq.requestState<DeleteState>();
+  const answer = inputResponse(ctx.mcpReq.inputResponses, QUESTION);
+  if (state === undefined || answer.kind !== "elicit") return undefined;
+  if (!markAnswered(state.id)) {
+    throw new Error(
+      "Nothing was deleted: the question this answers was already answered once. Call the tool again to ask again.",
+    );
+  }
+  const content = acceptedContent(
+    ctx.mcpReq.inputResponses,
+    QUESTION,
+    ConfirmationSchema,
+  );
+  return {
+    target: state.target,
+    action: answer.action,
+    confirmed: content?.confirm === true,
+  };
+}
+
 /**
  * Decide whether `entry`, validated for this very call, may be deleted.
  * Returns the question to send when the user has not answered yet and
@@ -174,7 +213,7 @@ async function ask(entry: DeletableEntry): Promise<InputRequiredResult> {
  */
 export async function confirmDelete(
   entry: DeletableEntry,
-  ctx: ServerContext,
+  answer: Answer | undefined,
   canAsk: boolean,
   allowUnconfirmed: boolean,
 ): Promise<InputRequiredResult | undefined> {
@@ -184,31 +223,18 @@ export async function confirmDelete(
       `Nothing was deleted: deleting ${entry.path} needs the user's confirmation, and the server cannot ask for it on this connection (the client does not support form elicitation, or is a 2025-era client over HTTP). The server's operator can allow deleting without confirmation by starting it with ${ALLOW_UNCONFIRMED_DELETE}.`,
     );
   }
-  const state = ctx.mcpReq.requestState<DeleteState>();
-  const answer = inputResponse(ctx.mcpReq.inputResponses, QUESTION);
-  // An answer with no state answers no question this server asked.
-  if (state === undefined || answer.kind !== "elicit") return ask(entry);
-  if (!takeAnswer(state.id)) {
-    throw new Error(
-      `Nothing was deleted: the question this answers was already answered once. Call the tool again to ask about ${entry.path} again.`,
-    );
-  }
+  if (answer === undefined) return ask(entry);
   if (answer.action !== "accept") {
     throw new Error(
       `Nothing was deleted: the user ${answer.action === "decline" ? "declined" : "cancelled"} the request to delete ${entry.path}.`,
     );
   }
-  if (state.target !== digestOf(entry)) {
+  if (answer.target !== digestOf(entry)) {
     throw new Error(
       `Nothing was deleted: ${entry.path} is not the entry the user was asked about. It was replaced, or the path changed, after the question; call the tool again to ask again.`,
     );
   }
-  const content = acceptedContent(
-    ctx.mcpReq.inputResponses,
-    QUESTION,
-    ConfirmationSchema,
-  );
-  if (content?.confirm !== true) {
+  if (!answer.confirmed) {
     throw new Error(
       `Nothing was deleted: the user did not confirm deleting ${entry.path}.`,
     );
