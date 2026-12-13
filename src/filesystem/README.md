@@ -204,8 +204,15 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     `copy_file` fail the same way for a missing destination directory
   - An existing file is overwritten in place, so it keeps its inode, creation
     time, hard links and permissions (`edit_file` writes the same way). The
-    overwrite is not crash-atomic: a crash mid-write can leave the file partly
-    written. A read-only file is refused rather than replaced
+    overwrite is not atomic: a crash mid-write can leave the file holding parts
+    of its old and new content, and a program that reads it during the write can
+    see such a mix. A read-only file is refused rather than replaced
+  - An overwrite that fails, because the disk or a quota is full, say, is
+    undone, and the error ends with "No changes were made. The file still holds
+    its original content". If it cannot be undone, the error says "The file may
+    be damaged" instead: check the file before using it. (Some network
+    filesystems report a lack of space only when the file is closed, which is
+    too late to undo.) `edit_file` behaves the same way
   - Allowed-directory checks are path-based: they check the name you pass,
     not every name the file has. A hard link is a real name of the same file,
     so when a file inside an allowed directory is also hard-linked from
