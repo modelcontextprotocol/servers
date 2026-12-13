@@ -93,7 +93,7 @@ Example:
       - `entityName` (string): Target entity
       - `contents` (string[]): New observations to add
   - Returns added observations per entity
-  - Fails if entity doesn't exist
+  - Fails if any named entity doesn't exist: the whole call is refused and nothing in it is saved, not even the observations for entities that do exist
 
 - **delete_entities**
   - Remove whole entities, with all their observations
