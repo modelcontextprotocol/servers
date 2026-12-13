@@ -173,12 +173,20 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     than read, as it is by every tool and by `resources/read`
 
 - **read_media_file**
-  - Read a file and return it as a base64-encoded content block with its MIME type
+  - Read a file and return its bytes as a base64-encoded content block with a MIME type
   - Inputs:
     - `path` (string)
-  - Reads the file and returns base64 data with the corresponding MIME type. Image and
-    audio files are returned as `image`/`audio` content; any other file type is returned as
-    an embedded `resource` (a valid MCP content block for arbitrary binary data)
+  - The MIME type comes from the file extension alone (in any letter case); the contents
+    are not inspected. The extension also decides the kind of content block:
+
+    | Extensions | Returned as |
+    |---|---|
+    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp` | `image` content |
+    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav` | `audio` content |
+    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
+    | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
+
+  - To read a UTF-8 text file as text, use `read_text_file`
 
 - **read_multiple_files**
   - Read multiple files simultaneously

@@ -84,6 +84,67 @@ const ReadTextFileArgsSchema = z.object({
     .describe("If provided, returns only the first N lines of the file"),
 });
 
+/**
+ * The MIME types read_media_file reports, by lowercase extension. The contents
+ * are never sniffed: any other extension is application/octet-stream. image/*
+ * and audio/* types become image/audio content blocks, the rest embedded
+ * resources. A type is the registered one, or the de facto one where that is
+ * what clients recognize. Extensions that file-resources.ts also lists have the
+ * same type there.
+ */
+const MEDIA_FILE_MIME_TYPES: Readonly<Record<string, string>> = {
+  // Images
+  ".apng": "image/apng",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".jxl": "image/jxl",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".webp": "image/webp",
+  // Audio
+  ".aac": "audio/aac",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
+  ".mid": "audio/midi",
+  ".midi": "audio/midi",
+  ".mp3": "audio/mpeg",
+  ".oga": "audio/ogg",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg", // Opus in an Ogg container (RFC 7845)
+  ".wav": "audio/wav",
+  // Video, which has no content block type of its own
+  ".mov": "video/quicktime",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  // Documents and archives
+  ".docx":
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".gz": "application/gzip",
+  ".pdf": "application/pdf",
+  ".pptx":
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".zip": "application/zip",
+  // Text
+  ".csv": "text/csv",
+  ".htm": "text/html",
+  ".html": "text/html",
+  ".json": "application/json",
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".xml": "application/xml",
+};
+
 const ReadMediaFileArgsSchema = z.object({
   path: pathArg("The image, audio or other file to read as base64"),
 });
@@ -448,9 +509,13 @@ export function createServer(
     {
       title: "Read Media File",
       description:
-        "Read a file and return it as a base64-encoded content block with its MIME type. " +
-        "Image and audio files are returned as image/audio content; any other file type is " +
-        "returned as an embedded resource. Only works within allowed directories.",
+        "Read a file and return its bytes as a base64-encoded content block with a MIME type. " +
+        "The type comes from the file extension alone; the contents are not inspected. " +
+        "Files with a common image or audio extension are returned as image/audio content. " +
+        "Any other file is returned as an embedded resource, as application/octet-stream " +
+        "when its extension is missing or not recognized. " +
+        "To read a UTF-8 text file as text, use read_text_file. " +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMediaFileArgsSchema.shape),
       outputSchema: jsonSchema2020({
         content: z.array(
@@ -486,20 +551,8 @@ export function createServer(
         "read",
       );
       const extension = path.extname(validPath).toLowerCase();
-      const mimeTypes: Record<string, string> = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".bmp": "image/bmp",
-        ".svg": "image/svg+xml",
-        ".mp3": "audio/mpeg",
-        ".wav": "audio/wav",
-        ".ogg": "audio/ogg",
-        ".flac": "audio/flac",
-      };
-      const mimeType = mimeTypes[extension] || "application/octet-stream";
+      const mimeType =
+        MEDIA_FILE_MIME_TYPES[extension] ?? "application/octet-stream";
       // Read through the anchored descriptor, as every read is (lib.ts).
       const data = await readFileContent(validPath, "base64");
 
