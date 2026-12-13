@@ -248,6 +248,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
 - **list_directory**
   - List the entries directly inside a directory, one per line, with [FILE] or [DIR] prefixes
   - Input: `path` (string)
+  - A symlink is marked [DIR] when it leads to a directory within the allowed directories; any other symlink, including a dangling one or one leaving the allowed directories, is marked [FILE]
   - For sizes or a size-sorted listing, use `list_directory_with_sizes`; for a recursive view, use `directory_tree`
 
 - **list_directory_with_sizes**
@@ -258,6 +259,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `sortBy` (string, optional): Sort entries by "name" or "size" (default: "name"; "size" lists the largest first)
   - Returns detailed listing with file sizes and summary statistics
   - Shows total files, directories, and combined size
+  - A symlink is marked [DIR], and counted as a directory, when it leads to a directory within the allowed directories; any other symlink is marked [FILE]
   - An entry that cannot be stat'd (unreadable, a dangling symlink, or a symlink leaving the allowed directories) is listed with size `unknown` and left out of the combined size
 
 - **move_file**
