@@ -87,7 +87,9 @@ def test_every_stage_draws_from_one_deadline(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(server_module, "time", clock)
     calls: list[tuple[str, float]] = []
 
-    def extract_article(html: str, timeout: float | None = None) -> str:
+    def extract_article(
+        html: str, timeout: float | None = None, cancel: Any = None
+    ) -> str:
         assert timeout is not None
         calls.append(("js", timeout))
         clock.now += timeout  # a run that uses all it was given
@@ -98,6 +100,7 @@ def test_every_stage_draws_from_one_deadline(monkeypatch: pytest.MonkeyPatch) ->
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         assert timeout is not None
         calls.append(("worker", timeout))
@@ -122,12 +125,14 @@ def test_finding_node_is_not_part_of_the_deadline(
     clock = FakeClock()
     monkeypatch.setattr(server_module, "time", clock)
 
-    def slow_probe() -> None:
+    def slow_probe(cancel: Any = None) -> None:
         clock.now += 100
 
     calls: list[tuple[str, float]] = []
 
-    def extract_article(html: str, timeout: float | None = None) -> None:
+    def extract_article(
+        html: str, timeout: float | None = None, cancel: Any = None
+    ) -> None:
         assert timeout is not None
         calls.append(("js", timeout))
 
@@ -136,6 +141,7 @@ def test_finding_node_is_not_part_of_the_deadline(
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         assert timeout is not None
         calls.append(("worker", timeout))
@@ -161,6 +167,7 @@ def test_the_deadline_defaults_to_deadline_seconds(
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         seen.append(timeout)
         return simplify.Simplified("md")
@@ -179,7 +186,9 @@ def test_no_second_pass_once_the_deadline_has_passed(
     monkeypatch.setattr(server_module, "time", clock)
     stages: list[str] = []
 
-    def extract_article(html: str, timeout: float | None = None) -> str:
+    def extract_article(
+        html: str, timeout: float | None = None, cancel: Any = None
+    ) -> str:
         stages.append("js")
         return "<p>short</p>"
 
@@ -188,6 +197,7 @@ def test_no_second_pass_once_the_deadline_has_passed(
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         stages.append("worker")
         clock.now += 100
@@ -206,7 +216,9 @@ def test_no_second_worker_when_the_second_readability_run_used_the_time(
     monkeypatch.setattr(server_module, "time", clock)
     stages: list[str] = []
 
-    def extract_article(html: str, timeout: float | None = None) -> str:
+    def extract_article(
+        html: str, timeout: float | None = None, cancel: Any = None
+    ) -> str:
         stages.append("js")
         if html != "p":
             clock.now += 100
@@ -217,6 +229,7 @@ def test_no_second_worker_when_the_second_readability_run_used_the_time(
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         stages.append("worker")
         return simplify.Simplified("first", unhidden="unhidden page")
@@ -246,7 +259,7 @@ async def test_a_hung_readability_js_still_leaves_the_worker_time(
     monkeypatch.setattr(simplify, "DEADLINE_SECONDS", 0.6)
     given: list[float | None] = []
 
-    def hung(html: str, timeout: float | None = None) -> None:
+    def hung(html: str, timeout: float | None = None, cancel: Any = None) -> None:
         given.append(timeout)
         time.sleep(timeout or 0)
 
@@ -283,7 +296,7 @@ def test_extract_article_never_runs_past_its_own_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     timeouts: list[float] = []
-    monkeypatch.setattr(readability_js, "node_path", lambda: "/x/node")
+    monkeypatch.setattr(readability_js, "node_path", lambda cancel=None: "/x/node")
 
     def run(argv: list[str], timeout: float, **_: Any) -> None:
         timeouts.append(timeout)
@@ -450,7 +463,9 @@ class Gauge:
         self.peak = 0
         self.lock = threading.Lock()
 
-    def __call__(self, html: str, use_js: bool = True, deadline: Any = None) -> str:
+    def __call__(
+        self, html: str, use_js: bool = True, deadline: Any = None, cancel: Any = None
+    ) -> str:
         with self.lock:
             self.running += 1
             self.peak = max(self.peak, self.running)
@@ -518,7 +533,9 @@ async def test_a_cancelled_fetch_keeps_its_slot_until_its_work_ends(
 ) -> None:
     release = threading.Event()
 
-    def blocked(html: str, use_js: bool = True, deadline: Any = None) -> str:
+    def blocked(
+        html: str, use_js: bool = True, deadline: Any = None, cancel: Any = None
+    ) -> str:
         release.wait(10)
         return "done"
 

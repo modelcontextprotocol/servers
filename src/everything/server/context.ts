@@ -18,6 +18,7 @@
 // request and the change goes out on the handler's subscription bus.
 
 import type { McpServer } from "@modelcontextprotocol/server";
+import type { WebhookSubscriptions } from "./webhook-subscriptions.js";
 
 /** The protocol era a server instance serves. */
 export type Era = "legacy" | "modern";
@@ -42,6 +43,13 @@ export type ServerContext = {
    * method.
    */
   subscribed: Set<string>;
+  /**
+   * Who the request was authenticated as. Set only on the 2026-07-28 HTTP
+   * path, and only when the server was started with bearer tokens.
+   */
+  principal?: string;
+  /** The app's webhook subscriptions; set whenever `principal` is. */
+  webhooks?: WebhookSubscriptions;
   /** Run `fn` when the instance is cleaned up (a connection or session ends). */
   onCleanup: (fn: () => void) => void;
 };

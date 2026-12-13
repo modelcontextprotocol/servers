@@ -93,14 +93,14 @@ Example:
       - `entityName` (string): Target entity
       - `contents` (string[]): New observations to add
   - Returns added observations per entity
-  - Fails if entity doesn't exist
+  - Fails if any named entity doesn't exist: the whole call is refused and nothing in it is saved, not even the observations for entities that do exist
 
 - **delete_entities**
   - Remove whole entities, with all their observations
   - Input: `entityNames` (string[])
   - Cascading deletion of every relation that points to or from a deleted entity
   - To remove a link between two entities and keep both, use `delete_relations`; to remove facts from an entity, use `delete_observations`
-  - No error if an entity doesn't exist; the response reports which names were not found
+  - No error if an entity doesn't exist; the response reports how many of the requested entities were deleted, counting a name listed more than once as one, and which names were not found
 
 - **delete_observations**
   - Remove specific observations from entities
@@ -121,11 +121,11 @@ Example:
   - No error if a relation doesn't exist; the response reports how many of the requested relations were deleted, counting a relation listed more than once as one
 
 - **read_graph**
-  - Read the entire knowledge graph
+  - Read the knowledge graph: all of it, or a filtered or shortened view with the options below
   - Optional input:
     - `entityTypes` (string[], at least one): return only entities of these types, and the relations that touch one of them
     - `observationLimit` (integer, 0 or more): see below
-  - Returns complete graph structure with all entities and relations
+  - Without options, returns every entity with all its observations, and every relation; the result grows with the graph
   - With `observationLimit`, each entity carries at most that many observations (the first ones, in the order they were added) and an `observationCount` with its total. `observationLimit: 0` returns names, types and counts only: a cheap overview of a large graph, from which `open_nodes` reads the entities you need in full
 
 - **search_nodes**
@@ -279,7 +279,7 @@ On Windows, use:
 }
 ```
 
-- `MEMORY_FILE_PATH`: Path to the memory storage JSONL file (default: `memory.jsonl` in the server directory). A leading `~` expands to your home directory; a relative path resolves against the server directory. Set it to an absolute path you own; see [Choosing where the graph is stored](#choosing-where-the-graph-is-stored).
+- `MEMORY_FILE_PATH`: Path to the memory storage JSONL file (default: `memory.jsonl` in the server directory). A leading `~/` (or, on Windows, `~\`) expands to your home directory; a relative path resolves against the server directory. Set it to an absolute path you own; see [Choosing where the graph is stored](#choosing-where-the-graph-is-stored).
 - `MEMORY_MAX_ENTITIES`: The most entities the graph may hold. Unset by default (no limit).
 - `MEMORY_MAX_RELATIONS`: The most relations the graph may hold. Unset by default (no limit).
 - `MEMORY_MAX_FILE_BYTES`: The most bytes the memory file may hold. Unset by default (no limit).
@@ -296,7 +296,7 @@ When `MEMORY_FILE_PATH` is not set and the server directory still holds a legacy
 - The directory must already exist: the server creates the memory file, not the directories above it. While it is missing, every tool, read or write, and the `memory://knowledge-graph` resource fail with an error naming the memory file and its directory, rather than reads reporting an empty graph that no write could save to. Create the directory (no restart is needed) or point `MEMORY_FILE_PATH` at one that exists. A missing memory file in an existing directory is an empty graph, and the first write creates it.
 - The default stays where it is so that existing graphs keep loading. The [Docker](#docker) setup above keeps it in a named volume mounted over `/app/dist`, so the graph there survives restarts and draws no warning.
 
-Saves are atomic. Every write tool writes the whole graph to a temporary file in the same directory and renames it over the memory file, so a server stopped or killed mid-save leaves the previous graph intact rather than a half-written file. The file's permission bits are kept across the rename. The temporary file is always newly created by the save. Writes from several processes are serialized by a lock, described next.
+Saves are atomic. Every write tool writes the whole graph to a temporary file in the same directory and renames it over the memory file, so a server stopped or killed mid-save leaves the previous graph intact rather than a half-written file. A delete call that matches nothing saves nothing: it leaves the memory file as it is, and creates none where there is none. The file's permission bits are kept across the rename. The temporary file is always newly created by the save. Writes from several processes are serialized by a lock, described next.
 
 #### Sharing one memory file between clients
 

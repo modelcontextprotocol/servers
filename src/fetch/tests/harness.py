@@ -164,7 +164,7 @@ def node_readability() -> None:
 @pytest.fixture
 def python_readability(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force the pure-Python fallback, as on a machine without Node."""
-    monkeypatch.setattr(readability_js, "node_path", lambda: None)
+    monkeypatch.setattr(readability_js, "node_path", lambda cancel=None: None)
 
 
 @pytest.fixture(autouse=True)
@@ -230,6 +230,7 @@ def in_process_worker(monkeypatch: pytest.MonkeyPatch) -> None:
         article: str | None,
         recovered: str | None = None,
         timeout: float | None = None,
+        cancel: Any = None,
     ) -> simplify.Simplified:
         return simplify.convert(html, article, recovered, simplify.OUTPUT_LIMIT_BYTES)
 

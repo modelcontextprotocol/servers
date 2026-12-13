@@ -1,11 +1,11 @@
 # The page title for the fetch server's simplified (Markdown) result (#2472).
 #
-# Readability.js removes an article heading that repeats the document title,
-# and neither extractor returns the `<title>` itself in the content the server
-# converts, so a page such as a Sphinx release note came back without the line
-# that says what it is. This module reads the title from the raw HTML and puts
-# it at the top of the Markdown as a level-one heading, unless the Markdown
-# already opens with it.
+# Readability.js removes an article heading that repeats the document title and
+# does not return the `<title>`, and the `<title>` the pure-Python extractor
+# returns is dropped (`simplify._without_titles`, #5885), so without this a page
+# such as a Sphinx release note would lack the line that says what it is. This
+# module reads the title from the raw HTML and puts it at the top of the
+# Markdown as a level-one heading, unless the Markdown already opens with it.
 #
 # It works from the raw page rather than from readabilipy's result, so it is
 # independent of how the extractor is invoked and is applied in one place,
@@ -125,18 +125,19 @@ def page_title(html: str) -> str | None:
 def _opens_with_title(content: str, title: str) -> bool:
     """Whether the Markdown's first non-empty line already carries the title.
 
-    A first line holding the whole title counts (the pure-Python extractor
-    opens with the title in a paragraph), and so does a first heading that the
-    title holds: `<title>` often adds the site name ("What's new — pandas
-    docs") to the page's own heading ("What's new").
+    A first heading counts when it holds the whole title, or when the title
+    holds it: `<title>` often adds the site name ("What's new — pandas docs")
+    to the page's own heading ("What's new"). Any other first line counts only
+    when it is the title and nothing more: a sentence that mentions the title
+    ("Rust is a language" on the page "Rust") does not name the page.
     """
     first = next((line for line in content.splitlines() if line.strip()), "")
     line, wanted = _normalized(_visible(first)), _normalized(title)
     if not line or not wanted:
         return False
-    if wanted in line:
-        return True
-    return first.lstrip().startswith("#") and line in wanted
+    if first.lstrip().startswith("#"):
+        return wanted in line or line in wanted
+    return line == wanted
 
 
 def with_page_title(html: str, content: str) -> str:

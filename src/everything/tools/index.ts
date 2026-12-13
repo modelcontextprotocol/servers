@@ -127,5 +127,5 @@ export const registerModernTools = (
   registerSimulateResearchQueryTool(server);
   registerTriggerSamplingRequestAsyncTool(server);
   registerTriggerElicitationRequestAsyncTool(server);
-  registerTriggerEventTool(server);
+  registerTriggerEventTool(server, context);
 };

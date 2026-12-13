@@ -182,6 +182,19 @@ describe("read tool options (#3953)", () => {
     });
   });
 
+  // A model picks a tool from its top-level description first, so that text
+  // must offer the options its input schema describes (#5731). What each option
+  // does is pinned by the tests around this one.
+  it("read_graph's description offers its options and warns about a full read", async () => {
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === "read_graph")?.description;
+    expect(description).toContain("Without options it returns every entity");
+    expect(description).toContain("grows with the graph");
+    expect(description).toContain("entityTypes to filter by type");
+    expect(description).toMatch(/observationLimit: 0 .*overview.*open_nodes/);
+    expect(description).not.toContain("only when you need everything");
+  });
+
   describe("read_graph entityTypes", () => {
     it("keeps entities of the given types and the relations that touch them", async () => {
       expect(
