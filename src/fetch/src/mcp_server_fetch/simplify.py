@@ -95,11 +95,13 @@ sys.exit(main(sys.argv[2:]))
 
 # A `<title>` in readabilipy's serialized tree. Its text is escaped, and so is
 # a ">" in an attribute, so the first "</title>" is the one that closes it.
-_TREE_TITLE = r"<title(?: [^>]*)?>(.*?)</title>"
-# The document's own title or titles: they come before anything else in the
-# tree, whose root is a `<div>`.
-_LEADING_TITLES = re.compile(rf"\A(<div[^>]*>)(?:{_TREE_TITLE})+", re.DOTALL)
-_ANY_TITLE = re.compile(_TREE_TITLE, re.DOTALL)
+_TREE_TITLE = r"<title(?: [^>]*)?>([^<]*(?:<(?!/title>)[^<]*)*)</title>"
+# The document's own title or titles, from its `<head>`: they open the tree,
+# whose root is a `<div>`, and only the `<body>`, if any is left, follows them.
+# With nothing in the head readabilipy unwraps the `<body>`, so a title that
+# opens such a tree and is followed by anything else is the body's.
+_HEAD_TITLES = re.compile(rf"\A(<div[^>]*>)(?:{_TREE_TITLE})+(?=<body|</div>\Z)")
+_ANY_TITLE = re.compile(_TREE_TITLE)
 
 
 def _without_titles(tree: str) -> str:
@@ -107,11 +109,11 @@ def _without_titles(tree: str) -> str:
 
     readabilipy keeps the document's title as `<title><p>…</p></title>`, whose
     content is parsed as text, so the `<p>` tags reached the Markdown. That
-    title is dropped: `with_page_title` writes the page's title. One further
-    down is a stray in the page's body; its text is kept as a paragraph, as
+    title is dropped: `with_page_title` writes the page's title. Any other is
+    a stray in the page's body; its text is kept as a paragraph, as
     Readability.js keeps it. (An inline SVG's is gone already, with the SVG.)
     """
-    return _ANY_TITLE.sub(r"\1", _LEADING_TITLES.sub(r"\1", tree))
+    return _ANY_TITLE.sub(r"\1", _HEAD_TITLES.sub(r"\1", tree))
 
 
 def _readability_content(html: str) -> str:

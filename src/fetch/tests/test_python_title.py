@@ -102,6 +102,20 @@ def page(head: str, body: str) -> str:
         ),
         pytest.param(
             page(
+                '<meta property="og:title" content="Page">',
+                f"<title>Stray</title><title>Again</title><p>{TEXT}</p>"
+                "<title>Last</title>",
+            ),
+            f"# Page\n\nStray\n\nAgain\n\n{TEXT}\n\nLast",
+            id="titles in the body keep their text when the head has none",
+        ),
+        pytest.param(
+            page("<title>Page</title>", f"<title>Stray</title><p>{TEXT}"),
+            f"# Page\n\nStray\n\n{TEXT}",
+            id="a title opening the body keeps its text",
+        ),
+        pytest.param(
+            page(
                 "<title>Page</title>",
                 f"<p>{TEXT}</p><svg><title>Icon</title></svg><p>End",
             ),
