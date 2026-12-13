@@ -164,7 +164,10 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string)
     - `head` (non-negative integer, optional): First N lines; `0` returns no lines
     - `tail` (non-negative integer, optional): Last N lines; `0` returns no lines
-  - Always treats the file as UTF-8 text regardless of extension
+  - Always decodes the file as UTF-8, whatever its extension or actual encoding.
+    Bytes that are not valid UTF-8 come back as the replacement character U+FFFD,
+    not as an error. To get the exact bytes of a binary file or a file in another
+    encoding, use `read_media_file`, which returns them as base64
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`

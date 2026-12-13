@@ -42,10 +42,17 @@ export const defaultMemoryPath = path.join(defaultMemoryDir, "memory.jsonl");
 // Expand a leading "~" to the user's home directory. MCP clients pass
 // MEMORY_FILE_PATH from JSON config, where no shell performs tilde expansion,
 // so an unexpanded "~" would otherwise be treated as a relative path and
-// joined onto the package directory. Mirrors the helper of the same name in
-// the filesystem server (src/filesystem/path-utils.ts).
+// joined onto the package directory. A bare "~" and "~/…" expand everywhere,
+// "~\…" on Windows only (#5735): on POSIX a backslash is an ordinary filename
+// character, so "~\notes" there names a file and is left as it is. Mirrors the
+// helper of the same name in the filesystem server
+// (src/filesystem/path-utils.ts).
 export function expandHome(filepath: string): string {
-  if (filepath.startsWith("~/") || filepath === "~") {
+  if (
+    filepath === "~" ||
+    filepath.startsWith("~/") ||
+    (process.platform === "win32" && filepath.startsWith("~\\"))
+  ) {
     return path.join(os.homedir(), filepath.slice(1));
   }
   return filepath;
