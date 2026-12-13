@@ -16,10 +16,11 @@ Requires MCP Python SDK 2.x (`mcp>=2.3,<3`).
 
 - `convert_time` - Convert time between timezones.
   - Required arguments:
-    - `time` (string): Time in 24-hour format (HH:MM)
+    - `time` (string): Time in 24-hour format: `HH:MM`, `HH:MM:SS` or `HH:MM:SS.ffffff` with 1 to 6 fractional digits (`07:15:42.125`). The seconds and their fraction are kept in the result; a seventh fractional digit is an error, never cut off.
   - Optional arguments:
     - `source_timezone` (string): Source IANA timezone name. Defaults to the server's local timezone.
     - `target_timezone` (string): Target IANA timezone name. Defaults to the server's local timezone.
+    - `date` (string): Calendar date of `time` in the source timezone, as `YYYY-MM-DD`. Defaults to the current date there. Give it for a time on another day, since the offset between two zones can change with daylight saving.
 
 - `get_time_ago` - Get the time a given number of days, hours, minutes and seconds ago in a specific timezone, for questions such as "what happened in the last 5 hours?".
   - Optional arguments:
@@ -37,8 +38,9 @@ The server speaks both eras of the Model Context Protocol over stdio, with nothi
 
 The server is built on the SDK's high-level `MCPServer`. Each tool declares an `outputSchema` and returns its result twice: as `structuredContent`, and as the same object in indented JSON in a text block, for a client that does not read structured output.
 
-- **A tool failure is an `isError` result** whose text the model can read and act on, prefixed `Error executing tool <name>: `. That covers an unknown or non-exact timezone (`Invalid timezone: '<name>' is not a known IANA timezone name`, a fixed message that names only the input and never the host's tz database path), an empty timezone (`Missing required argument: <argument>`), a time not in `HH:MM` 24-hour form, a wall-clock time skipped by a clock change, and an argument missing or of the wrong type (the SDK's validation message).
+- **A tool failure is an `isError` result** whose text the model can read and act on, prefixed `Error executing tool <name>: `. That covers an unknown or non-exact timezone (`Invalid timezone: '<name>' is not a known IANA timezone name`, a fixed message that names only the input and never the host's tz database path), an empty timezone (`Missing required argument: <argument>`), a time not in one of the accepted 24-hour forms (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.ffffff`), a wall-clock time skipped by a clock change, and an argument missing or of the wrong type (the SDK's validation message).
 - **An ambiguous time is reported, not guessed.** On the day a clock change repeats a wall-clock time (a DST fall-back, such as 01:30 on 2024-11-03 in `America/New_York`), `convert_time` returns its first occurrence in `source` and `target`, and the second in `later_occurrence`: a `note` saying the time occurs twice, with that occurrence's own `source`, `target` and `time_difference`. For any other time `later_occurrence` is `null`.
+- **`date` is strictly `YYYY-MM-DD`.** Any other form, or a day that is not on the calendar (`2027-02-29`), is an `isError` result, and so is a date at the very start of year 1 or end of year 9999 whose conversion would leave that range. Skipped and repeated times are judged on the given date.
 - **`is_dst` means summer time**: the ahead half of a zone's seasonal pair of offsets. It is the same whichever tz database the host has. Ireland's IST (+01:00) and Morocco's +01:00 outside Ramadan are DST and their +00:00 is not, even though the tz database's main format (Debian, so the Docker image, and the PyPI `tzdata` package) writes the +00:00 half as a negative DST. A zone whose standard offset changed once, such as `Asia/Pyongyang` in 2018, is not DST, and nor is one that kept its summer offset for good once no winter follows (`Africa/Windhoek` from late 2017).
 - **An unknown tool name is a JSON-RPC `-32602` error** (`Unknown tool: <name>`), not an `isError` result, as both protocol versions specify.
 - The server registers no prompts or resources. Their list methods answer with empty lists.
@@ -310,7 +312,39 @@ Response (`structuredContent`, and the same JSON as text):
 }
 ```
 
-3. Get a past time:
+3. Convert a time on another date. New York is on summer time by 2027-03-15 and London is not, so the difference is 4 hours rather than the usual 5:
+```json
+{
+  "name": "convert_time",
+  "arguments": {
+    "source_timezone": "America/New_York",
+    "time": "09:30",
+    "target_timezone": "Europe/London",
+    "date": "2027-03-15"
+  }
+}
+```
+Response (`structuredContent`, and the same JSON as text):
+```json
+{
+  "source": {
+    "timezone": "America/New_York",
+    "datetime": "2027-03-15T09:30:00-04:00",
+    "day_of_week": "Monday",
+    "is_dst": true
+  },
+  "target": {
+    "timezone": "Europe/London",
+    "datetime": "2027-03-15T13:30:00+00:00",
+    "day_of_week": "Monday",
+    "is_dst": false
+  },
+  "time_difference": "+4.0h",
+  "later_occurrence": null
+}
+```
+
+4. Get a past time:
 ```json
 {
   "name": "get_time_ago",
@@ -353,6 +387,7 @@ npx @modelcontextprotocol/inspector uv run mcp-server-time
 3. "When it's 4 PM in New York, what time is it in London?"
 4. "Convert 9:30 AM Tokyo time to New York time"
 5. "What time was it two and a half hours ago?"
+6. "The seminar is at 9:30 AM New York time on March 15, 2027. When is that in London?"
 
 ## Development
 
