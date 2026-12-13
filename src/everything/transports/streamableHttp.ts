@@ -52,6 +52,13 @@ import {
   sessionIdleTimeoutMillis,
   watchIdleSessions,
 } from "./idle-sessions.js";
+import {
+  parseAuthTokens,
+  principalOf,
+  requireBearerToken,
+  type TokenPrincipals,
+} from "./bearer-auth.js";
+import { WebhookSubscriptions } from "../server/webhook-subscriptions.js";
 
 /** The most bytes of a refused POST's body read to find its request id. */
 const MAX_ID_BODY_BYTES = 64 * 1024;
@@ -142,6 +149,13 @@ export type StreamableHttpAppOptions = {
    * `SESSION_IDLE_TIMEOUT_MILLIS` asks for.
    */
   sessionIdleTimeoutMillis?: number;
+  /**
+   * The tokens `/mcp` requires. Defaults to what `MCP_AUTH_TOKENS` lists;
+   * undefined there means no authentication.
+   */
+  authTokens?: TokenPrincipals;
+  /** Where webhook subscriptions are kept; a test supplies its own. */
+  webhooks?: WebhookSubscriptions;
 };
 
 /** The Streamable HTTP app, and the handler the launcher installs for SIGINT. */
@@ -183,14 +197,23 @@ export function createApp(
     }),
   );
 
+  // With tokens configured, every `/mcp` request must carry one (#5687). The
+  // principal it yields is what the 2026-07-28 side keys webhook
+  // subscriptions by. They outlive a request, so the app holds them.
+  const tokens = options.authTokens ?? parseAuthTokens();
+  if (tokens) app.use("/mcp", requireBearerToken(tokens));
+  const webhooks = options.webhooks ?? new WebhookSubscriptions();
+
   // The 2026-07-28 side: a fresh server per request, built for the modern
   // era. Its change notifications go out on the handler's subscription bus,
   // which reaches every open subscriptions/listen stream that asked for them.
   // It refuses 2025-era traffic, which the routes below never send it.
   const modern = createMcpHandler(
-    () =>
+    ({ authInfo }) =>
       createServer({
         era: "modern",
+        principal: principalOf(authInfo),
+        webhooks,
         publish: {
           toolsChanged: () => modern.notify.toolsChanged(),
           promptsChanged: () => modern.notify.promptsChanged(),
@@ -411,6 +434,9 @@ export function createApp(
 
     // End the 2026-07-28 requests and subscription streams in flight
     await modern.close();
+
+    // End webhook deliveries and their timers, now that no request can add one
+    webhooks.close();
 
     // Close all active transports to properly clean up resources
     // (a snapshot, since closing a transport removes it from the map)

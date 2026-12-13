@@ -10,7 +10,7 @@
  * same cases through the tool.
  */
 import { describe, expect, it } from "vitest";
-import { isNonPublic } from "../tools/gzip-file-as-resource.js";
+import { isNonPublic } from "../server/outbound.js";
 
 describe("gzip-file-as-resource address classification", () => {
   it.each([
