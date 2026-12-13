@@ -100,7 +100,7 @@ Example:
   - Input: `entityNames` (string[])
   - Cascading deletion of every relation that points to or from a deleted entity
   - To remove a link between two entities and keep both, use `delete_relations`; to remove facts from an entity, use `delete_observations`
-  - No error if an entity doesn't exist; the response reports which names were not found
+  - No error if an entity doesn't exist; the response reports how many of the requested entities were deleted, counting a name listed more than once as one, and which names were not found
 
 - **delete_observations**
   - Remove specific observations from entities
