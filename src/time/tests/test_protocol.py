@@ -1005,9 +1005,11 @@ async def test_convert_time_skipped_hour_to_the_microsecond(
 
 async def test_convert_time_gap_check_is_exact_on_a_far_date() -> None:
     # A float timestamp cannot hold microseconds this far from 1970, so a gap
-    # check through one reports times that exist as skipped.
+    # check through one reports times that exist as skipped. The year is not
+    # later because Windows' `fromtimestamp()`, which `frozen_at` uses, stops
+    # at the year 3000.
     async with connected() as session:
-        with frozen_at("9000-06-15 12:00:00+00:00"):
+        with frozen_at("2999-06-15 12:00:00+00:00"):
             for time in ("12:34:56.123457", "12:34:56.789013", "12:34:56.999999"):
                 result = await call_json(
                     session,
@@ -1018,7 +1020,7 @@ async def test_convert_time_gap_check_is_exact_on_a_far_date() -> None:
                         "target_timezone": "UTC",
                     },
                 )
-                assert result["source"]["datetime"] == f"9000-06-15T{time}+09:00"
+                assert result["source"]["datetime"] == f"2999-06-15T{time}+09:00"
 
 
 async def test_convert_time_anchors_to_today_in_the_source_timezone() -> None:
