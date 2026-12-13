@@ -1241,6 +1241,74 @@ async def test_convert_time_accepts_the_ends_of_the_range(date: str) -> None:
     assert result["structuredContent"]["source"]["datetime"].startswith(date)
 
 
+# A given date together with seconds and fractions (#5914 with #5929).
+
+
+@pytest.mark.parametrize(
+    "date,source,time,source_dt,target_dt",
+    [
+        (
+            "2027-03-15",
+            "America/New_York",
+            "09:30:15.125",
+            "2027-03-15T09:30:15.125-04:00",
+            "2027-03-15T13:30:15.125+00:00",
+        ),
+        # The last microsecond before the skipped hour.
+        (
+            "2027-03-14",
+            "America/New_York",
+            "01:59:59.999999",
+            "2027-03-14T01:59:59.999999-05:00",
+            "2027-03-14T06:59:59.999999+00:00",
+        ),
+        # Too far from 1970 for a float timestamp to hold the microseconds.
+        (
+            "9998-07-01",
+            "Asia/Tokyo",
+            "12:34:56.123457",
+            "9998-07-01T12:34:56.123457+09:00",
+            "9998-07-01T03:34:56.123457+00:00",
+        ),
+        # The last instant `datetime` can hold.
+        (
+            "9999-12-31",
+            "UTC",
+            "23:59:59.999999",
+            "9999-12-31T23:59:59.999999+00:00",
+            "9999-12-31T23:59:59.999999+00:00",
+        ),
+    ],
+)
+async def test_convert_time_keeps_fractions_on_a_given_date(
+    date: str, source: str, time: str, source_dt: str, target_dt: str
+) -> None:
+    result = await convert_on(date, source, time, "UTC")
+    assert result["isError"] is False, result
+    assert result["structuredContent"]["source"]["datetime"] == source_dt
+    assert result["structuredContent"]["target"]["datetime"] == target_dt
+
+
+async def test_convert_time_rejects_a_fraction_skipped_on_the_given_date() -> None:
+    result = await convert_on(
+        "2027-03-14", "America/New_York", "02:59:59.999999", "UTC"
+    )
+    assert result == tool_error(
+        "convert_time",
+        "Invalid time: 02:59:59.999999 does not exist in America/New_York on "
+        "2027-03-14 (skipped by a clock change)",
+    )
+
+
+async def test_convert_time_keeps_fractions_repeated_on_the_given_date() -> None:
+    result = await convert_on("2027-11-07", "America/New_York", "01:30:15.5", "UTC")
+    data = result["structuredContent"]
+    assert data["target"]["datetime"] == "2027-11-07T05:30:15.500+00:00"
+    later = data["later_occurrence"]
+    assert later["source"]["datetime"] == "2027-11-07T01:30:15.500-05:00"
+    assert later["target"]["datetime"] == "2027-11-07T06:30:15.500+00:00"
+
+
 async def test_convert_time_into_a_nonexistent_local_time() -> None:
     # 02:30 on 2024-03-10 does not exist in New York (clocks jump 02:00 ->
     # 03:00), so the conversion is rejected rather than reporting a
