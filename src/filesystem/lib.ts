@@ -1,3 +1,4 @@
+import { isUtf8 } from "buffer";
 import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
@@ -1477,6 +1478,27 @@ export function describeEditMismatch(
 const editsInProgress = new Map<string, Promise<unknown>>();
 
 /**
+ * The text of a file about to be edited, refusing bytes that are not valid
+ * UTF-8 (#5837). The whole file is written back from this text, and decoding
+ * turns every invalid byte into U+FFFD, so an edit to one line would destroy
+ * the others, with nothing in the diff to show it. The bytes are checked
+ * rather than the text, so a file that really contains U+FFFD still edits.
+ * A byte order mark stays in the text, so it is written back with the rest.
+ */
+function decodeForEdit(bytes: Buffer, filePath: string): string {
+  if (!isUtf8(bytes)) {
+    throw new Error(
+      `Cannot edit ${filePath}: the file is not valid UTF-8 text. ` +
+        "No changes were made. Do not rewrite the file from what " +
+        "read_text_file returns: the bytes that are not valid UTF-8 are " +
+        "already replaced with U+FFFD there. Convert the file to UTF-8 first, " +
+        "or edit it with a program that supports its encoding.",
+    );
+  }
+  return bytes.toString("utf-8");
+}
+
+/**
  * Apply `edits` to the file at `filePath` and return the diff. Calls on one
  * path in this process run one after the other, each on the file as the one
  * before left it; a write by another process between this call's read and
@@ -1517,7 +1539,7 @@ async function applyFileEditsInTurn(
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
   const rawBytes = await readFileInDirectory(filePath);
-  const rawContent = rawBytes.toString("utf-8");
+  const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);

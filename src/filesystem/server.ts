@@ -648,7 +648,8 @@ export function createServer(
         "trailing whitespace is ignored (newText then takes the file's indentation). " +
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
-        "copy oldText from. Returns a git-style diff showing the changes made. " +
+        "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
+        "and left unchanged. Returns a git-style diff showing the changes made. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(EditFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
