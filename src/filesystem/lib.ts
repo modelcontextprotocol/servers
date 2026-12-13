@@ -1888,20 +1888,21 @@ export async function searchFilesWithValidation(
 
       visit();
 
+      // Use glob matching for the search pattern. Outside the guarded block
+      // below, so a pattern minimatch refuses (too long) fails the search.
+      const matched = minimatch(relativePath, pattern, { dot: true });
+
       // Only validation is guarded: an entry refused by validatePath (outside
       // the allowed directories, a dangling link) is skipped silently. A
       // timeout still ends the whole search rather than returning partial
       // results as if they were complete.
       let validEntryPath: string;
-      let matched: boolean;
       try {
         validEntryPath = await validateListedEntry(
           validPath,
           entry,
           allowedDirectories,
         );
-        // Use glob matching for the search pattern
-        matched = minimatch(relativePath, pattern, { dot: true });
         // A file about to be named may be a link the listing did not show as
         // one, whose target decides whether it is named (#5910).
         if (

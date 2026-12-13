@@ -171,6 +171,13 @@ describe.skipIf(realPlatform === "win32")(
       expect(files).toEqual([]);
     });
 
+    it("still fails on a pattern the glob matcher refuses", async () => {
+      mountShareAs(SMB2);
+      const result = await search("a".repeat(65_537));
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("pattern is too long");
+    });
+
     it("makes no statfs call on a platform other than Linux", async () => {
       setPlatform("darwin");
       const statfs = mountShareAs(SMB2);
