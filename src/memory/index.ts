@@ -1569,7 +1569,8 @@ export class KnowledgeGraphManager {
     entityNames: string[],
   ): Promise<{ deleted: string[]; notFound: string[] }> {
     return this.withLock(async () => {
-      const { graph, unreadable, mode } = await this.loadGraphWithUnreadable();
+      const { graph, unreadable, size, mode } =
+        await this.loadGraphWithUnreadable();
       const present = new Set(graph.entities.map((e) => e.name));
       const toDelete = new Set(entityNames);
       const deleted = [...toDelete].filter((name) => present.has(name));
@@ -1578,7 +1579,15 @@ export class KnowledgeGraphManager {
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(r.from) && !toDelete.has(r.to),
       );
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // Save only a graph this call changed, so a no-op delete leaves the
+      // graph file untouched (#5865). The counts decide, not `deleted`: a name
+      // that is not found can still have had relations removed above.
+      if (
+        graph.entities.length < size.entities ||
+        graph.relations.length < size.relations
+      ) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deleted, notFound };
     });
   }
@@ -1611,7 +1620,10 @@ export class KnowledgeGraphManager {
           missingEntities.push(d.entityName);
         }
       });
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // As in deleteEntities: nothing matched, nothing to save.
+      if (deletedCount > 0) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deletedCount, missingEntities };
     });
   }
@@ -1634,7 +1646,10 @@ export class KnowledgeGraphManager {
       graph.relations = graph.relations.filter(
         (r) => !toDelete.has(relationKey(r)),
       );
-      await this.saveGraph(graph, unreadable, undefined, mode);
+      // As in deleteEntities: nothing matched, nothing to save.
+      if (deletedCount > 0) {
+        await this.saveGraph(graph, unreadable, undefined, mode);
+      }
       return { deletedCount };
     });
   }
