@@ -315,7 +315,7 @@ class TimeServer:
 
         # A wall-clock time skipped by a clock change (e.g. 02:30 on a DST
         # spring-forward day) does not survive a round trip through UTC.
-        round_trip = datetime.fromtimestamp(source_time.timestamp(), source_timezone)
+        round_trip = source_time.astimezone(ZoneInfo("UTC")).astimezone(source_timezone)
         if round_trip.replace(tzinfo=None) != source_time.replace(tzinfo=None):
             raise ToolError(
                 f"Invalid time: {time_str} does not exist in {source_tz} on "
