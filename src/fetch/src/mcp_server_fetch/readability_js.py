@@ -184,7 +184,9 @@ def _kill_group(pgid: int) -> None:
     if sys.platform != "win32":
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # No such group, or (macOS's EPERM) only exited processes in it,
+            # as when the child ends by itself just before it is killed.
             pass
 
 

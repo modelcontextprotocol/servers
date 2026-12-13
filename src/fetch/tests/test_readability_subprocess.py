@@ -597,14 +597,16 @@ def test_timeout_returns_while_a_detached_helper_holds_the_pipes(
 
 
 @posix_only
+@pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
 def test_kill_tree_tolerates_a_group_already_gone(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
 ) -> None:
+    # macOS answers EPERM for a group whose members have all exited.
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()
 
     def gone(pid: int, sig: int) -> None:
-        raise ProcessLookupError
+        raise error
 
     monkeypatch.setattr(readability_js.os, "killpg", gone)
     readability_js._kill_tree(cast("subprocess.Popen[str]", proc))
