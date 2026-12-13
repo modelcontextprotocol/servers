@@ -97,6 +97,7 @@ async def test_list_tools_names_in_order():
         "git_diff_unstaged",
         "git_diff_staged",
         "git_diff",
+        "git_diff_summary",
         "git_commit",
         "git_add",
         "git_reset",
