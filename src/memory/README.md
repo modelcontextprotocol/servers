@@ -100,7 +100,7 @@ Example:
   - Input: `entityNames` (string[])
   - Cascading deletion of every relation that points to or from a deleted entity
   - To remove a link between two entities and keep both, use `delete_relations`; to remove facts from an entity, use `delete_observations`
-  - No error if an entity doesn't exist; the response reports which names were not found
+  - No error if an entity doesn't exist; the response reports how many of the requested entities were deleted, counting a name listed more than once as one, and which names were not found
 
 - **delete_observations**
   - Remove specific observations from entities
@@ -296,7 +296,7 @@ When `MEMORY_FILE_PATH` is not set and the server directory still holds a legacy
 - The directory must already exist: the server creates the memory file, not the directories above it. While it is missing, every tool, read or write, and the `memory://knowledge-graph` resource fail with an error naming the memory file and its directory, rather than reads reporting an empty graph that no write could save to. Create the directory (no restart is needed) or point `MEMORY_FILE_PATH` at one that exists. A missing memory file in an existing directory is an empty graph, and the first write creates it.
 - The default stays where it is so that existing graphs keep loading. The [Docker](#docker) setup above keeps it in a named volume mounted over `/app/dist`, so the graph there survives restarts and draws no warning.
 
-Saves are atomic. Every write tool writes the whole graph to a temporary file in the same directory and renames it over the memory file, so a server stopped or killed mid-save leaves the previous graph intact rather than a half-written file. The file's permission bits are kept across the rename. The temporary file is always newly created by the save. Writes from several processes are serialized by a lock, described next.
+Saves are atomic. Every write tool writes the whole graph to a temporary file in the same directory and renames it over the memory file, so a server stopped or killed mid-save leaves the previous graph intact rather than a half-written file. A delete call that matches nothing saves nothing: it leaves the memory file as it is, and creates none where there is none. The file's permission bits are kept across the rename. The temporary file is always newly created by the save. Writes from several processes are serialized by a lock, described next.
 
 #### Sharing one memory file between clients
 

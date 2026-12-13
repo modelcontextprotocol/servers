@@ -117,7 +117,7 @@ def test_get_current_time_with_invalid_timezone():
             "Europe/Warsaw",
             "25:00",
             "Europe/London",
-            "Invalid time format. Expected HH:MM [24-hour format]",
+            "Invalid time format. Expected HH:MM, HH:MM:SS or HH:MM:SS.ffffff",
         ),
     ],
 )
