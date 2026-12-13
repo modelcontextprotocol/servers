@@ -61,8 +61,8 @@ def calls(monkeypatch: pytest.MonkeyPatch, in_process_worker: None) -> list[str]
     original_js = server_module.extract_article
     original_py = readabilipy.simple_json.simple_json_from_html_string
 
-    def spy_js(html: str, timeout: float | None = None) -> Any:
-        result = original_js(html, timeout)
+    def spy_js(html: str, timeout: float | None = None, cancel: Any = None) -> Any:
+        result = original_js(html, timeout, cancel)
         # None: Readability.js did not run (no Node), so nothing was extracted.
         if result is not None:
             seen.append(html)

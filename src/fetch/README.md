@@ -310,7 +310,9 @@ At most 4 pages are simplified at once, across every client the server serves. S
 a fetch (a Node.js process and a Python process, each allowed up to the page's deadline, and the Python one up to 2 GiB
 of memory), so the cap bounds what concurrent requests can take together. A page beyond it waits for a slot; the wait
 counts against its 60 second deadline, and a page that gets no slot in time fails with a tool error saying the server is
-busy. Fetches that simplify nothing (`raw`, Markdown, JSON, plain text) take no slot.
+busy. Fetches that simplify nothing (`raw`, Markdown, JSON, plain text) take no slot, and a fetch the client cancels
+gives its slot back once its work has stopped (see [Customization - HTML
+extraction](#customization---html-extraction)).
 
 Set the cap, from 1 to 64, with `--max-concurrent-extractions` in the `args` list, or with the
 `FETCH_MAX_CONCURRENT_EXTRACTIONS` environment variable when the flag is not given. An invalid value stops the server at
@@ -345,10 +347,14 @@ extractions](#customization---concurrent-extractions)), each Readability.js run,
 deadline passes, the process is stopped and the tool returns `<error>Page failed to be simplified from HTML</error>` for
 the page; it returns the same when the process fails. The deadline does not cover the download, which `timeout_ms`
 bounds (see [Customization - Timeout](#customization---timeout)), nor, on the first page after the server starts, the
-one-time npm install described below. That process is limited to 2 GiB of memory on every platform: on Linux by its
-address-space limit, on Windows by a job object, and on macOS, which refuses both, by the server checking its memory
-footprint every 50 ms and stopping it once it is over, so there the limit holds to within what it can allocate in that
-time. If Windows refuses the job object, that is written to stderr and only the deadline bounds that process's memory.
+one-time npm install described below. **When the client cancels the request**, the process working on its page is killed,
+together with anything it started, and no later stage runs. Only the one-time check for Node.js and its npm install,
+once under way, are left to finish, because later requests use their result; the request that started them keeps its
+slot until they do. The Python process is limited
+to 2 GiB of memory on every platform: on Linux by its address-space limit, on Windows by a job object, and on macOS,
+which refuses both, by the server checking its memory footprint every 50 ms and stopping it once it is over, so there
+the limit holds to within what it can allocate in that time. If Windows refuses the job object, that is written to
+stderr and only the deadline bounds that process's memory.
 The Markdown is capped at 10 MiB (twice the HTML the server reads); longer Markdown is cut there and ends with a note
 saying so. Table cells' `colspan` values are limited before conversion, so that a table's Markdown stays proportional to
 its HTML: across a page, cells may span at most as many extra columns as the page has cells, or 1000 if that is more.
