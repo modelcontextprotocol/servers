@@ -160,6 +160,8 @@ describe("events/subscribe validation", () => {
     ["arguments the type refuses", { arguments: { everyNth: 0 } }, -32602],
     ["a cursor the server never minted", { cursor: "bogus" }, -32602],
     ["a lifetime that is not an integer", { ttlMs: "1h" }, -32602],
+    ["a lifetime of nothing", { ttlMs: 0 }, -32602],
+    ["a negative lifetime", { ttlMs: -1 }, -32602],
     ["plain http", { url: "http://receiver.example/hook" }, -32602],
     ["a relative URL", { url: "/hook" }, -32602],
     ["credentials in the URL", { url: "https://a:b@receiver.example" }, -32602],
@@ -758,6 +760,19 @@ describe("custom-event deliveries", () => {
         cursor: null,
       },
     ]);
+  });
+
+  it("marks trigger-event as open-world only where it can reach a webhook", async () => {
+    for (const principal of ["alice", undefined]) {
+      const { tools } = await (await as(principal)).result("tools/list", {});
+      const tool = (tools as Json[]).find((t) => t.name === "trigger-event");
+      expect(tool!.annotations).toEqual({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: principal !== undefined,
+      });
+    }
   });
 
   it("delivers one occurrence to every principal under one eventId and different webhook-ids", async () => {

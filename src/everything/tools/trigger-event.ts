@@ -58,7 +58,6 @@ const config = {
     readOnlyHint: false,
     destructiveHint: false,
     idempotentHint: false,
-    openWorldHint: false,
   },
 };
 
@@ -72,29 +71,39 @@ export const registerTriggerEventTool = (
   server: McpServer,
   context: ServerContext,
 ) => {
-  server.registerTool(name, config, async (args): Promise<CallToolResult> => {
-    const { kind, message, severity } = TriggerEventSchema.parse(args);
-    const { streams, webhooks } = emitCustomEvent(
-      kind === "event" ? { kind, message, severity } : { kind, message },
-      context.principal,
-    );
-    const what =
-      kind === "event"
-        ? `custom-event (${severity})`
-        : kind === "error"
-          ? "notifications/events/error"
-          : "notifications/events/terminated";
-    return {
-      content: [
-        {
-          type: "text",
-          text:
-            `Sent ${what} to ${streams} open custom-event stream${streams === 1 ? "" : "s"}` +
-            (webhooks > 0
-              ? ` and ${webhooks} webhook subscription${webhooks === 1 ? "" : "s"}`
-              : ""),
-        },
-      ],
-    };
-  });
+  // Only a server with principals has webhook subscriptions, whose endpoints
+  // are outside it. Without them an event reaches this server's streams only.
+  const annotations = {
+    ...config.annotations,
+    openWorldHint: context.principal !== undefined,
+  };
+  server.registerTool(
+    name,
+    { ...config, annotations },
+    async (args): Promise<CallToolResult> => {
+      const { kind, message, severity } = TriggerEventSchema.parse(args);
+      const { streams, webhooks } = emitCustomEvent(
+        kind === "event" ? { kind, message, severity } : { kind, message },
+        context.principal,
+      );
+      const what =
+        kind === "event"
+          ? `custom-event (${severity})`
+          : kind === "error"
+            ? "notifications/events/error"
+            : "notifications/events/terminated";
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `Sent ${what} to ${streams} open custom-event stream${streams === 1 ? "" : "s"}` +
+              (webhooks > 0
+                ? ` and ${webhooks} webhook subscription${webhooks === 1 ? "" : "s"}`
+                : ""),
+          },
+        ],
+      };
+    },
+  );
 };

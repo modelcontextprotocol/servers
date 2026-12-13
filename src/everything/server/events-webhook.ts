@@ -58,6 +58,7 @@ const SubscribeParams = z.object({
   ttlMs: z
     .number()
     .int()
+    .min(1)
     .nullable()
     .optional()
     .describe("The suggested lifetime; null asks for no expiry"),
