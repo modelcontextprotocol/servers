@@ -213,6 +213,45 @@ export async function validateListedEntry(
   return entryPath;
 }
 
+// statfs `type` of a Linux SMB mount, in the kernel's linux/magic.h: SMB1, and
+// SMB2 and later.
+const CIFS_SUPER_MAGIC = 0xff534d42;
+const SMB2_SUPER_MAGIC = 0xfe534d42;
+
+/**
+ * Whether a listing of `directory` can type a symlink as a regular file, so
+ * that an entry typed as one still needs validatePath (#5910).
+ *
+ * A Linux SMB mount with the `mfsymlinks` option stores a link as a file of a
+ * special form. readdir takes its type from the server's attributes and
+ * reports a regular file; only lstat reads the file and reports a link. The
+ * mount option is not in the statfs result, so this is true on every SMB
+ * mount; without the option, full validation only costs time.
+ *
+ * Asked of the directory itself rather than once per walk, because a mount can
+ * sit anywhere below the walked directory. A directory whose type cannot be
+ * read is treated as one that hides links, except on a timeout, which rejects
+ * as every other timed-out call does.
+ */
+async function listsLinksAsFiles(directory: string): Promise<boolean> {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    const { type } = await withFsTimeout(
+      fs.statfs(directory),
+      "statfs",
+      directory,
+    );
+    return type === CIFS_SUPER_MAGIC || type === SMB2_SUPER_MAGIC;
+  } catch (error) {
+    if (error instanceof FsTimeoutError) {
+      throw error;
+    }
+    return true;
+  }
+}
+
 /**
  * A counter for a recursive walk: each call records one visited entry and
  * throws WalkLimitError once the walk has visited more than MAX_WALK_ENTRIES.
@@ -1833,6 +1872,10 @@ export async function searchFilesWithValidation(
       return true;
     }
 
+    // Whether this directory's listing can hide links (listsLinksAsFiles),
+    // asked once, and only if a file in it matches.
+    let hidesLinks: boolean | undefined;
+
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
 
@@ -1850,12 +1893,24 @@ export async function searchFilesWithValidation(
       // timeout still ends the whole search rather than returning partial
       // results as if they were complete.
       let validEntryPath: string;
+      let matched: boolean;
       try {
         validEntryPath = await validateListedEntry(
           validPath,
           entry,
           allowedDirectories,
         );
+        // Use glob matching for the search pattern
+        matched = minimatch(relativePath, pattern, { dot: true });
+        // A file about to be named may be a link the listing did not show as
+        // one, whose target decides whether it is named (#5910).
+        if (
+          matched &&
+          entry.isFile() &&
+          (hidesLinks ??= await listsLinksAsFiles(validPath))
+        ) {
+          await validatePath(validEntryPath, allowedDirectories, "read");
+        }
       } catch (error) {
         if (error instanceof FsTimeoutError) {
           throw error;
@@ -1863,8 +1918,6 @@ export async function searchFilesWithValidation(
         continue;
       }
 
-      // Use glob matching for the search pattern
-      const matched = minimatch(relativePath, pattern, { dot: true });
       if (matched) {
         results.push(fullPath);
       }
