@@ -1,0 +1,180 @@
+// Asks the user before delete_file or delete_directory removes anything
+// (#5723). The tools call confirmDelete() with the entry they have just
+// validated; it returns the question to put to the user, returns nothing when
+// the delete may go ahead, or throws the reason it may not.
+//
+// The question is a form elicitation returned with inputRequired(), so one
+// code path serves both protocol eras: a 2026-07-28 client answers by retrying
+// the call, and the SDK's legacy shim sends a 2025-era client a real
+// elicitation/create request and runs the handler again with the answer.
+//
+// Either way the handler starts over when the answer arrives, possibly on
+// another server instance (HTTP builds one per request) and after any amount of
+// time. So the question carries a requestState naming what was asked about: a
+// digest of the kind, the resolved path and the entry's identity. The tool
+// validates the path again on the retry, and the answer counts only if the
+// entry it finds now has the same digest. An answer given for one path cannot
+// be spent on another, nor on a file put there since. The state comes back
+// through the client, so it is signed and expires (the SDK rejects a tampered
+// or expired one with -32602 before the handler runs), and since the entry it
+// names is gone once deleted, it cannot be replayed to delete a second one.
+//
+// A client that cannot be asked gets a refusal, unless the operator started
+// the server with --allow-unconfirmed-delete. The flag covers only those
+// clients: one that can be asked is asked whatever the flag says.
+
+import { createHash } from "crypto";
+import {
+  acceptedContent,
+  CLIENT_CAPABILITIES_META_KEY,
+  createRequestStateCodec,
+  inputRequired,
+  inputResponse,
+  type InputRequiredResult,
+  type McpServer,
+  type ServerContext,
+} from "@modelcontextprotocol/server";
+import { z } from "zod";
+import type { DeletableEntry } from "./lib.js";
+
+/** The command-line option that lets a client that cannot be asked delete. */
+export const ALLOW_UNCONFIRMED_DELETE = "--allow-unconfirmed-delete";
+
+/** What the signed requestState holds: which entry the user was asked about. */
+interface DeleteState {
+  target: string;
+}
+
+/**
+ * Signs and verifies that state. The key is this process's own: every server
+ * instance in it must accept a state another one minted, and no other process
+ * needs to.
+ */
+export const deleteStateCodec = createRequestStateCodec<DeleteState>({
+  key: crypto.getRandomValues(new Uint8Array(32)),
+  ttlSeconds: 600,
+});
+
+const QUESTION = "confirm";
+
+const ConfirmationSchema = z.object({
+  confirm: z
+    .boolean()
+    .describe("Select to delete it. Anything else deletes nothing."),
+});
+
+/** The part of a client's declared capabilities that decides the question. */
+const ElicitationCapabilitySchema = z.object({
+  elicitation: z
+    .object({ form: z.unknown().optional(), url: z.unknown().optional() })
+    .optional(),
+});
+
+/** Where a 2026-07-28 request declares its client's capabilities. */
+const EnvelopeSchema = z.object({
+  [CLIENT_CAPABILITIES_META_KEY]: ElicitationCapabilitySchema,
+});
+
+/**
+ * Whether the client takes form elicitation, which a bare `{}` declares too.
+ * It says so on the request itself on 2026-07-28, and at initialize on a
+ * 2025-era connection. A 2025-era request over stateless HTTP says nothing,
+ * and no question could reach that client.
+ */
+export function canAskUser(
+  server: McpServer,
+  ctx: ServerContext,
+  era: "legacy" | "modern",
+): boolean {
+  const declared =
+    era === "modern"
+      ? EnvelopeSchema.safeParse(ctx.mcpReq.envelope).data?.[
+          CLIENT_CAPABILITIES_META_KEY
+        ]
+      : server.server.getClientCapabilities();
+  const elicitation = declared?.elicitation;
+  return (
+    elicitation !== undefined &&
+    (elicitation.form !== undefined || elicitation.url === undefined)
+  );
+}
+
+/** One value for the entry, different for any other path or any other entry. */
+function digestOf({ kind, path, identity }: DeletableEntry): string {
+  const { dev, ino, birthtimeNs } = identity;
+  return createHash("sha256")
+    .update(JSON.stringify([kind, path, `${dev}:${ino}:${birthtimeNs}`]))
+    .digest("base64url");
+}
+
+/**
+ * `path` quoted for the question, with the characters that would let a file's
+ * name rewrite it (line breaks, control and direction-changing characters)
+ * shown as escapes.
+ */
+function quoted(path: string): string {
+  const visible = path.replace(
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    (character) => `\\u{${character.codePointAt(0)?.toString(16)}}`,
+  );
+  return `"${visible}"`;
+}
+
+/** The question about `entry`, with the state that ties the answer to it. */
+async function ask(entry: DeletableEntry): Promise<InputRequiredResult> {
+  const what = entry.kind === "file" ? "file" : "empty directory";
+  return inputRequired({
+    inputRequests: {
+      [QUESTION]: inputRequired.elicit({
+        message: `Delete the ${what} ${quoted(entry.path)}? This cannot be undone.`,
+        requestedSchema: ConfirmationSchema,
+      }),
+    },
+    requestState: await deleteStateCodec.mint({ target: digestOf(entry) }),
+  });
+}
+
+/**
+ * Decide whether `entry`, validated for this very call, may be deleted.
+ * Returns the question to send when the user has not answered yet and
+ * undefined when they confirmed this entry (or, with `canAsk` false, when
+ * `allowUnconfirmed` is set); throws in every other case.
+ */
+export async function confirmDelete(
+  entry: DeletableEntry,
+  ctx: ServerContext,
+  canAsk: boolean,
+  allowUnconfirmed: boolean,
+): Promise<InputRequiredResult | undefined> {
+  if (!canAsk) {
+    if (allowUnconfirmed) return undefined;
+    throw new Error(
+      `Nothing was deleted: deleting ${entry.path} needs the user's confirmation, and the server cannot ask for it on this connection (the client does not support form elicitation, or is a 2025-era client over HTTP). The server's operator can allow deleting without confirmation by starting it with ${ALLOW_UNCONFIRMED_DELETE}.`,
+    );
+  }
+  const state = ctx.mcpReq.requestState<DeleteState>();
+  const answer = inputResponse(ctx.mcpReq.inputResponses, QUESTION);
+  // An answer with no state answers no question this server asked.
+  if (state === undefined || answer.kind !== "elicit") return ask(entry);
+  if (answer.action !== "accept") {
+    throw new Error(
+      `Nothing was deleted: the user ${answer.action === "decline" ? "declined" : "cancelled"} the request to delete ${entry.path}.`,
+    );
+  }
+  if (state.target !== digestOf(entry)) {
+    throw new Error(
+      `Nothing was deleted: ${entry.path} is not the entry the user was asked about. It was replaced, or the path changed, after the question; call the tool again to ask again.`,
+    );
+  }
+  const content = acceptedContent(
+    ctx.mcpReq.inputResponses,
+    QUESTION,
+    ConfirmationSchema,
+  );
+  if (content?.confirm !== true) {
+    throw new Error(
+      `Nothing was deleted: the user did not confirm deleting ${entry.path}.`,
+    );
+  }
+  return undefined;
+}

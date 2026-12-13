@@ -7,7 +7,8 @@ Published on npm as [`@modelcontextprotocol/server-filesystem`](https://www.npmj
 ## Features
 
 - Read/write files
-- Create/list/delete directories
+- Create/list directories
+- Delete files and empty directories, after the user confirms
 - Move files/directories
 - Search files
 - Get file metadata
@@ -26,7 +27,7 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>` (both below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete` (all below) and `--confine-roots` (under Method 2).
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -55,7 +56,7 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 ```
 
 - A read-only directory is an allowed directory too, so it need not also be listed on its own.
-- Every write tool (`write_file`, `append_file`, `edit_file`, `create_directory`, `move_file` and `copy_file`) stays listed, since the other directories are writable, but refuses a target inside a read-only directory with an error such as `Access denied - read-only directory: /path/to/reference/notes.md is in /path/to/reference, which the server was started with --read-only-dir`. `move_file` is refused when either its source or its destination is inside one or contains one, so a protected directory cannot be carried away by moving its parent; `copy_file` may copy out of one, never into it. `edit_file` is refused there even with `dryRun`.
+- Every write tool (`write_file`, `append_file`, `edit_file`, `create_directory`, `move_file`, `copy_file`, `delete_file` and `delete_directory`) stays listed, since the other directories are writable, but refuses a target inside a read-only directory with an error such as `Access denied - read-only directory: /path/to/reference/notes.md is in /path/to/reference, which the server was started with --read-only-dir`. `move_file` is refused when either its source or its destination is inside one or contains one, so a protected directory cannot be carried away by moving its parent; `copy_file` may copy out of one, never into it. `edit_file` is refused there even with `dryRun`.
 - The check runs on a path's resolved location, so a symlink in a writable directory cannot route a write into a read-only one, and it follows the directory itself, not only its path. A read-only directory must therefore exist when the server starts: one that cannot be resolved (missing, not a directory, or a dangling symlink) stops the server from starting, rather than leaving a path it could not pin down writable.
 - It also holds when a read-only directory is renamed into the place of a directory the server has already checked, between the check and the write: every write tool compares the directory it is about to write in, and each directory above it, with the read-only directories by identity, and refuses a match with the same error before writing anything. On Windows, where the server cannot anchor a write to the directory it checked (see the Windows limit under How It Works), this narrows the window rather than closing it.
 - The server keeps each read-only directory open while it runs, so the volume it is on cannot be unmounted until the server stops.
@@ -64,6 +65,21 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 - `list_allowed_directories` lists the read-only directories after the allowed ones, and the server logs them to stderr at startup.
 
 The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
+
+### Confirming deletions
+
+`delete_file` and `delete_directory` ask the user before they delete anything, through [elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation): the client shows a question naming the path, and only an accepted answer with `confirm` selected deletes it. Declining, cancelling or accepting without `confirm` deletes nothing, and the tool returns an error saying so.
+
+- The path is checked again after the user answers, and the answer counts only for the entry the question named. If that entry was replaced meanwhile, or the path now leads elsewhere, nothing is deleted. A question expires after 10 minutes.
+- **A client that cannot be asked cannot delete.** That is a client that does not declare form elicitation, and any 2025-era client over [Streamable HTTP](#streamable-http), where the server has no way to send it a question. The delete is refused with an error saying why.
+
+To let those clients delete without a confirmation, start the server with `--allow-unconfirmed-delete`:
+
+```bash
+mcp-server-filesystem --allow-unconfirmed-delete /path/to/dir1
+```
+
+The server logs this to stderr at startup. The flag changes nothing for a client that can be asked: its user is still asked. That includes a client that supports elicitation but has nobody to answer, such as an agent running unattended, which typically cancels the question: nothing is deleted. It does not lift any other check either, and with `--read-only` the delete tools are not served at all.
 
 ### Method 2: MCP Roots (Deprecated, 2025-era clients only)
 
@@ -289,6 +305,30 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     time instead. If the copy fails, the partial destination is removed. The
     source is never changed
 
+- **delete_file**
+  - Delete one file, permanently: there is no trash and no undo
+  - Input: `path` (string)
+  - Asks the user to confirm first (see
+    [Confirming deletions](#confirming-deletions))
+  - Deletes only a regular file. A directory is refused, and so is a symbolic
+    link: neither the link nor its target is deleted. A link higher up the
+    path is resolved, as it is for every tool, and the question names the
+    real path
+  - Removes the one name given. A file with other hard links
+    (`get_file_info` reports `hardLinks`) keeps its content under those. As
+    with any delete, it is the directory's permissions that decide whether it
+    is allowed, not the file's own
+
+- **delete_directory**
+  - Delete one empty directory, permanently
+  - Input: `path` (string)
+  - Asks the user to confirm first (see
+    [Confirming deletions](#confirming-deletions))
+  - A directory that holds anything, hidden files included, is refused: there
+    is no recursive delete
+  - An allowed directory itself is refused, and so is a symbolic link to a
+    directory
+
 - **search_files**
   - Recursively find files/directories by name (a glob over their paths), not
     by content: it never reads or searches inside files
@@ -418,6 +458,8 @@ The mapping for filesystem tools is:
 | `edit_file`                 | `false`      | `false`        | `true`          | Re‑applying edits can fail or double‑apply         |
 | `move_file`                 | `false`      | `false`        | `true`          | Deletes source file                                |
 | `copy_file`                 | `false`      | `true`         | `false`         | Never overwrites; a repeat fails, changing nothing |
+| `delete_file`               | `false`      | `true`         | `true`          | No undo; a repeat fails, changing nothing          |
+| `delete_directory`          | `false`      | `true`         | `true`          | Empty directories only; a repeat fails             |
 
 > Note: the MCP spec gives `idempotentHint` and `destructiveHint` meaning only when `readOnlyHint` is `false`, but every tool sets them anyway, so a client that reads them without checking `readOnlyHint` first still sees the truth: a read can be repeated safely and changes nothing. Every tool also sets `openWorldHint: false` — this server only accesses the local filesystem within its allowed directories, never an open or external world.
 
@@ -450,7 +492,7 @@ headers, so it serves clients that are not browser pages. Point a client at the 
 }
 ```
 
-Over HTTP each request is served by a fresh server, and a 2025-era client gets no session (GET and DELETE on `/mcp` answer `405`), so the server cannot send it requests or notifications between its own requests. That is why **over HTTP the allowed directories must be given on the command line**: the server cannot ask a client for its [Roots](#method-2-mcp-roots-deprecated-2025-era-clients-only), on either protocol era, and it refuses to start without a directory. `--read-only`, `--read-only-dir` and the other options work as they do over stdio; `--confine-roots` has nothing to confine.
+Over HTTP each request is served by a fresh server, and a 2025-era client gets no session (GET and DELETE on `/mcp` answer `405`), so the server cannot send it requests or notifications between its own requests. That is why **over HTTP the allowed directories must be given on the command line**: the server cannot ask a client for its [Roots](#method-2-mcp-roots-deprecated-2025-era-clients-only), on either protocol era, and it refuses to start without a directory. `--read-only`, `--read-only-dir` and the other options work as they do over stdio; `--confine-roots` has nothing to confine. For the same reason `delete_file` and `delete_directory` refuse a 2025-era client over HTTP, unless the server was started with `--allow-unconfirmed-delete` (see [Confirming deletions](#confirming-deletions)).
 
 ## Usage with Claude Desktop
 

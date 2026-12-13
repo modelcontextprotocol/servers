@@ -1101,6 +1101,65 @@ export async function copyFileInDirectory(
   }
 }
 
+/**
+ * What tells one entry from another across the time a user takes to answer
+ * (#5723). The creation time is part of it because a volume can give a new
+ * file the inode number of one just deleted.
+ */
+export type DeletionIdentity = Pick<
+  fs.BigIntStats,
+  "dev" | "ino" | "birthtimeNs"
+>;
+
+/**
+ * Delete the file or the empty directory at `entryPath` (#5723), relative to
+ * its anchored directory, only while it is still the entry `expected`
+ * describes and of that `kind`. Neither call follows a symlink at the name,
+ * and rmdir removes a directory only when it is empty, so whatever another
+ * process does in between, no link's target and no directory's contents can
+ * be deleted. The entry is refused when it is in a read-only directory, or is
+ * one itself. Nothing in POSIX or Node deletes by identity, so an entry put at
+ * the name between the check and the call right after it would be the one
+ * deleted.
+ */
+export function removeEntryInDirectory(
+  entryPath: string,
+  kind: "file" | "directory",
+  expected: DeletionIdentity,
+  readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
+): void {
+  const name = path.basename(entryPath);
+  inDirectory(path.dirname(entryPath), () => {
+    refuseReadOnlyAnchor(entryPath, readOnly);
+    const found = lstatIfPresent(name);
+    if (
+      found === undefined ||
+      found.dev !== expected.dev ||
+      found.ino !== expected.ino ||
+      found.birthtimeNs !== expected.birthtimeNs ||
+      !(kind === "file" ? found.isFile() : found.isDirectory())
+    ) {
+      throw new Error(
+        `Refusing to delete: ${entryPath} was removed or replaced after it was checked`,
+      );
+    }
+    const protectedDirectory =
+      found.ino === 0n ? undefined : readOnly.get(`${found.dev}:${found.ino}`);
+    if (protectedDirectory !== undefined) {
+      throw readOnlyRefusal(entryPath, "is in", protectedDirectory);
+    }
+    try {
+      if (kind === "file") {
+        fs.unlinkSync(name);
+      } else {
+        fs.rmdirSync(name);
+      }
+    } catch (error) {
+      throw namingPath(error, name, entryPath);
+    }
+  });
+}
+
 // Reads. The file is opened as the copy source above
 // is, and everything read from it is read through that one descriptor.
 
