@@ -555,7 +555,9 @@ async function anchorInAllowedDirectory(
  *
  * With `refuseLink`, a path whose own last component is a symlink is refused
  * instead of followed, wherever the link leads (#5723); links above it are
- * still resolved.
+ * still resolved. The last realpath then covers only the directory above that
+ * component, so a link put there after the walk saw a file or a directory is
+ * not followed either.
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
@@ -647,6 +649,13 @@ async function resolveUnicodeEquivalentPath(
 
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
+    if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
+      const realPath = path.join(
+        await realpathWithTimeout(path.dirname(currentPath)),
+        path.basename(currentPath),
+      );
+      return isInside(realPath) ? realPath : refuse();
+    }
     const realPath = await realpathWithTimeout(currentPath);
     if (!isInside(realPath)) refuse();
     return path.join(realPath, ...tail);

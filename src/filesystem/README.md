@@ -70,7 +70,7 @@ The option may appear anywhere among the arguments, and takes the next argument 
 
 `delete_file` and `delete_directory` ask the user before they delete anything, through [elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation): the client shows a question naming the path, and only an accepted answer with `confirm` selected deletes it. Declining, cancelling or accepting without `confirm` deletes nothing, and the tool returns an error saying so.
 
-- The path is checked again after the user answers, and the answer counts only for the entry the question named. If that entry was replaced meanwhile, or the path now leads elsewhere, nothing is deleted. A question expires after 10 minutes.
+- The path is checked again after the user answers, and the answer counts once, and only for the entry the question named. If that entry was replaced meanwhile, or the path now leads elsewhere, nothing is deleted. A question expires after 10 minutes.
 - **A client that cannot be asked cannot delete.** That is a client that does not declare form elicitation, and any 2025-era client over [Streamable HTTP](#streamable-http), where the server has no way to send it a question. The delete is refused with an error saying why.
 
 To let those clients delete without a confirmation, start the server with `--allow-unconfirmed-delete`:

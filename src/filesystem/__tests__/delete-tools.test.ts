@@ -139,6 +139,9 @@ function expectError(result: CallToolResult, message: string | RegExp): void {
   expect(textOf(result)).toMatch(message);
 }
 
+/** A path as the question shows it: backslashes doubled (Windows), quoted. */
+const shown = (p: string) => `"${p.replaceAll("\\", "\\\\")}"`;
+
 const exists = (p: string) => fsSync.lstatSync(p, { throwIfNoEntry: false });
 
 describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
@@ -150,7 +153,7 @@ describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
       content: `Successfully deleted file ${file}`,
     });
     expect(asked).toEqual([
-      `Delete the file "${file}"? This cannot be undone.`,
+      `Delete the file ${shown(file)}? This cannot be undone.`,
     ]);
     expect(await fs.readdir(dir)).toEqual(["empty"]);
   });
@@ -161,7 +164,7 @@ describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
     expect(result.isError).toBeFalsy();
     expect(textOf(result)).toBe(`Successfully deleted directory ${empty}`);
     expect(asked).toEqual([
-      `Delete the empty directory "${empty}"? This cannot be undone.`,
+      `Delete the empty directory ${shown(empty)}? This cannot be undone.`,
     ]);
     expect(await fs.readdir(dir)).toEqual(["notes.txt"]);
   });
@@ -396,7 +399,7 @@ describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
         path: path.join(dir, "link", "a.txt"),
       });
       expect(result.isError).toBeFalsy();
-      expect(asked[0]).toContain(`"${path.join(empty, "a.txt")}"`);
+      expect(asked[0]).toContain(shown(path.join(empty, "a.txt")));
       expect(await fs.readdir(empty)).toEqual([]);
     },
   );
@@ -413,17 +416,29 @@ describe.each(ERAS)("the delete tools on %s", (_label, mode) => {
   });
 
   it.skipIf(onWindows)(
-    "escapes a name that would rewrite the question",
+    "escapes a name that would rewrite the question, and shows no two alike",
     async () => {
-      const name = "a\nDelete nothing‮.txt";
-      await fs.writeFile(path.join(dir, name), "");
+      // The second name spells out what the first one's escapes look like.
+      const names = [
+        'a\nDelete "nothing"‮.txt',
+        'a\\u{a}Delete "nothing"\\u{202e}.txt',
+      ];
       const { client, asked } = await session(mode, () => ({
         action: "decline",
       }));
-      await call(client, "delete_file", { path: path.join(dir, name) });
-      expect(asked).toEqual([
-        `Delete the file "${dir}/a\\u{a}Delete nothing\\u{202e}.txt"? This cannot be undone.`,
-      ]);
+      for (const name of names) {
+        await fs.writeFile(path.join(dir, name), "");
+        await call(client, "delete_file", { path: path.join(dir, name) });
+      }
+      const inQuestion = [
+        String.raw`a\u{a}Delete \"nothing\"\u{202e}.txt`,
+        String.raw`a\\u{a}Delete \"nothing\"\\u{202e}.txt`,
+      ];
+      expect(asked).toEqual(
+        inQuestion.map(
+          (name) => `Delete the file "${dir}/${name}"? This cannot be undone.`,
+        ),
+      );
     },
   );
 
@@ -593,7 +608,11 @@ describe("over Streamable HTTP", () => {
     expect(exists(file)).toBeDefined();
   });
 
-  it("refuses a confirmation spent once already", async () => {
+  it("counts a confirmation once, even for the same file come back", async () => {
+    // Another hard link keeps the inode and its creation time, so putting it
+    // back at the path makes it the very entry the user was asked about.
+    const other = path.join(dir, "other-name.txt");
+    await fs.link(file, other);
     const url = await start();
     const first = await rawCall(url, "delete_file", file);
     const answer = {
@@ -603,11 +622,12 @@ describe("over Streamable HTTP", () => {
     expect(
       (await rawCall(url, "delete_file", file, answer)).result?.isError,
     ).toBeFalsy();
-    await fs.writeFile(file, "a new file at the same path");
+    expect(exists(file)).toBeUndefined();
+    await fs.link(other, file);
     expectError(
       (await rawCall(url, "delete_file", file, answer))
         .result as CallToolResult,
-      /is not the entry the user was asked about/,
+      /was already answered once/,
     );
     expect(exists(file)).toBeDefined();
   });
@@ -635,9 +655,62 @@ describe("over Streamable HTTP", () => {
     expect(error).toMatchObject({ code: -32602 });
     expect(exists(file)).toBeDefined();
   });
+
+  it("forgets an answered question once its state has expired", async () => {
+    const decline = { inputResponses: { confirm: { action: "decline" } } };
+    const url = await start();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = await rawCall(url, "delete_file", file);
+    const { requestState } = first.result ?? {};
+    const answer = { requestState, ...decline };
+    await rawCall(url, "delete_file", file, answer);
+    // Still remembered at the last moment the state verifies, when another
+    // answer arrives.
+    vi.setSystemTime(Date.now() + 599_000);
+    const again = await rawCall(url, "delete_file", file, answer);
+    expectError(again.result as CallToolResult, /was already answered once/);
+    // Past it, the signature check refuses the state, so nothing need be kept.
+    vi.setSystemTime(Date.now() + 5_000);
+    const late = await rawCall(url, "delete_file", file, answer);
+    expect(late.error).toMatchObject({ code: -32602 });
+    const next = await rawCall(url, "delete_file", file);
+    const { result } = await rawCall(url, "delete_file", file, {
+      requestState: next.result?.requestState,
+      ...decline,
+    });
+    expectError(result as CallToolResult, /the user declined/);
+  });
 });
 
 describe("between the check and the delete", () => {
+  it.skipIf(onWindows)(
+    "refuses a link that takes the file's place during validation",
+    async () => {
+      // Swapped right after the walk saw a regular file there.
+      const target = path.join(dir, "target.txt");
+      await fs.writeFile(target, "target");
+      const realLstat = fs.lstat.bind(fs);
+      let swapped = false;
+      vi.spyOn(fs, "lstat").mockImplementation((async (
+        p: string,
+        options?: { bigint: true },
+      ) => {
+        const stats = await realLstat(p, options);
+        if (!swapped && p === file) {
+          swapped = true;
+          fsSync.rmSync(file);
+          fsSync.symlinkSync(target, file);
+        }
+        return stats;
+      }) as typeof fs.lstat);
+      await expect(findDeletable(file, "file", [dir])).rejects.toThrow(
+        `not a regular file: ${file}`,
+      );
+      expect(swapped).toBe(true);
+      expect(exists(target)).toBeDefined();
+    },
+  );
+
   it("refuses an entry replaced, removed or turned into another kind", async () => {
     const replace: Array<() => Promise<void>> = [
       async () => {

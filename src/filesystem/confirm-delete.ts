@@ -16,14 +16,15 @@
 // entry it finds now has the same digest. An answer given for one path cannot
 // be spent on another, nor on a file put there since. The state comes back
 // through the client, so it is signed and expires (the SDK rejects a tampered
-// or expired one with -32602 before the handler runs), and since the entry it
-// names is gone once deleted, it cannot be replayed to delete a second one.
+// or expired one with -32602 before the handler runs). It also counts once:
+// the same file can come back to the same path (from another hard link, say),
+// so an answered question is remembered until its state expires.
 //
 // A client that cannot be asked gets a refusal, unless the operator started
 // the server with --allow-unconfirmed-delete. The flag covers only those
 // clients: one that can be asked is asked whatever the flag says.
 
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import {
   acceptedContent,
   CLIENT_CAPABILITIES_META_KEY,
@@ -40,10 +41,17 @@ import type { DeletableEntry } from "./lib.js";
 /** The command-line option that lets a client that cannot be asked delete. */
 export const ALLOW_UNCONFIRMED_DELETE = "--allow-unconfirmed-delete";
 
-/** What the signed requestState holds: which entry the user was asked about. */
+/**
+ * What the signed requestState holds: the question's own id, and which entry
+ * it was about.
+ */
 interface DeleteState {
+  id: string;
   target: string;
 }
+
+/** How long an answer is accepted after its question was asked. */
+const STATE_TTL_SECONDS = 600;
 
 /**
  * Signs and verifies that state. The key is this process's own: every server
@@ -52,8 +60,26 @@ interface DeleteState {
  */
 export const deleteStateCodec = createRequestStateCodec<DeleteState>({
   key: crypto.getRandomValues(new Uint8Array(32)),
-  ttlSeconds: 600,
+  ttlSeconds: STATE_TTL_SECONDS,
 });
+
+// The questions already answered, each with the time its state has expired by,
+// oldest first. Process-wide, like the key, since HTTP builds a server per
+// request. Only a state this process signed gets in, and it leaves on expiry.
+const answered = new Map<string, number>();
+
+/** Record that the question `id` was answered; false if it already was. */
+function takeAnswer(id: string): boolean {
+  const now = Date.now();
+  for (const [old, expiry] of answered) {
+    if (expiry > now) break;
+    answered.delete(old);
+  }
+  if (answered.has(id)) return false;
+  // A second more than the state lives, which is counted in whole seconds.
+  answered.set(id, now + (STATE_TTL_SECONDS + 1) * 1000);
+  return true;
+}
 
 const QUESTION = "confirm";
 
@@ -110,13 +136,16 @@ function digestOf({ kind, path, identity }: DeletableEntry): string {
 /**
  * `path` quoted for the question, with the characters that would let a file's
  * name rewrite it (line breaks, control and direction-changing characters)
- * shown as escapes.
+ * shown as escapes. A backslash and a quote are escaped too, so that no two
+ * paths read the same.
  */
 function quoted(path: string): string {
-  const visible = path.replace(
-    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
-    (character) => `\\u{${character.codePointAt(0)?.toString(16)}}`,
-  );
+  const visible = path
+    .replace(/[\\"]/g, "\\$&")
+    .replace(
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (character) => `\\u{${character.codePointAt(0)?.toString(16)}}`,
+    );
   return `"${visible}"`;
 }
 
@@ -130,7 +159,10 @@ async function ask(entry: DeletableEntry): Promise<InputRequiredResult> {
         requestedSchema: ConfirmationSchema,
       }),
     },
-    requestState: await deleteStateCodec.mint({ target: digestOf(entry) }),
+    requestState: await deleteStateCodec.mint({
+      id: randomUUID(),
+      target: digestOf(entry),
+    }),
   });
 }
 
@@ -156,6 +188,11 @@ export async function confirmDelete(
   const answer = inputResponse(ctx.mcpReq.inputResponses, QUESTION);
   // An answer with no state answers no question this server asked.
   if (state === undefined || answer.kind !== "elicit") return ask(entry);
+  if (!takeAnswer(state.id)) {
+    throw new Error(
+      `Nothing was deleted: the question this answers was already answered once. Call the tool again to ask about ${entry.path} again.`,
+    );
+  }
   if (answer.action !== "accept") {
     throw new Error(
       `Nothing was deleted: the user ${answer.action === "decline" ? "declined" : "cancelled"} the request to delete ${entry.path}.`,
