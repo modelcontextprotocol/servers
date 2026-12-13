@@ -53,6 +53,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,8 +93,30 @@ sys.exit(main(sys.argv[2:]))
 """
 
 
+# A `<title>` in readabilipy's serialized tree. Its text is escaped, and so is
+# a ">" in an attribute, so the first "</title>" is the one that closes it.
+_TREE_TITLE = r"<title(?: [^>]*)?>(.*?)</title>"
+# The document's own title or titles: they come before anything else in the
+# tree, whose root is a `<div>`.
+_LEADING_TITLES = re.compile(rf"\A(<div[^>]*>)(?:{_TREE_TITLE})+", re.DOTALL)
+_ANY_TITLE = re.compile(_TREE_TITLE, re.DOTALL)
+
+
+def _without_titles(tree: str) -> str:
+    """readabilipy's simplified ``tree`` without its `<title>` elements (#5885).
+
+    readabilipy keeps the document's title as `<title><p>…</p></title>`, whose
+    content is parsed as text, so the `<p>` tags reached the Markdown. That
+    title is dropped: `with_page_title` writes the page's title. One further
+    down is a stray in the page's body; its text is kept as a paragraph, as
+    Readability.js keeps it. (An inline SVG's is gone already, with the SVG.)
+    """
+    return _ANY_TITLE.sub(r"\1", _LEADING_TITLES.sub(r"\1", tree))
+
+
 def _readability_content(html: str) -> str:
-    """readabilipy's pure-Python simplified HTML for ``html``, or "" when it has none.
+    """readabilipy's pure-Python simplified HTML for ``html``, without its
+    `<title>`, or "" when it has none.
 
     Readability.js is not run through readabilipy (see `readability_js`), so
     this only ever asks it for its pure-Python extractor, which starts no process.
@@ -110,7 +133,7 @@ def _readability_content(html: str) -> str:
         # Under beautifulsoup4 <= 4.12 the same page comes back as an empty
         # tree, reported by the caller as this same failure.
         return ""
-    return ret["content"] or ""
+    return _without_titles(ret["content"] or "")
 
 
 def _hiding_declaration(declaration: str) -> bool:
