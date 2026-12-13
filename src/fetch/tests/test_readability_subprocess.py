@@ -375,7 +375,9 @@ def test_children_run_under_the_stretched_test_budgets(
     monkeypatch.setattr(readability_js, "find_on_path", lambda name: f"/x/{name}")
     timeouts: list[float] = []
 
-    def run(argv: list[str], timeout: float, cwd: Path | None = None) -> Any:
+    def run(
+        argv: list[str], timeout: float, cwd: Path | None = None, cancel: Any = None
+    ) -> Any:
         timeouts.append(timeout)
         if argv[1] == "install":
             install(jsdir)

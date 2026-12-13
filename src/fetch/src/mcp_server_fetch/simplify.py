@@ -28,7 +28,9 @@
 #   worker is killed when the deadline passes, and the page is reported as
 #   failing to simplify. A Readability.js run takes at most half of what is
 #   left (and never more than its own 30 s), so that the worker always has
-#   time to fall back on the pure-Python extractor.
+#   time to fall back on the pure-Python extractor. A request the client
+#   cancels stops sooner: the worker is killed then, and no later stage starts
+#   (#5838; see `readability_js`).
 # - Output: the Markdown is cut at OUTPUT_LIMIT_BYTES (twice the HTML the
 #   server reads), with a note saying so, and the server reads no more than
 #   the worker may write.
@@ -54,6 +56,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -370,10 +373,13 @@ def run_worker(
     article: str | None,
     recovered: str | None = None,
     timeout: float | None = None,
+    cancel: threading.Event | None = None,
 ) -> Simplified | None:
     """Run the worker on the page for at most ``timeout`` seconds (default
     DEADLINE_SECONDS), or None when it failed or was stopped (the reason is
-    logged to stderr)."""
+    logged to stderr). Once ``cancel`` is set the worker is killed, or not
+    started, and `readability_js.ExtractionCancelled` is raised."""
+    readability_js.raise_if_cancelled(cancel)
     if timeout is None:
         timeout = DEADLINE_SECONDS
     if timeout <= 0:
@@ -397,6 +403,7 @@ def run_worker(
         # The Markdown with its truncation note, and the unhidden page, each
         # within the limit, in UTF-8; a frame cut short is rejected below.
         output_limit=2 * OUTPUT_LIMIT_BYTES + 4096,
+        cancel=cancel,
     )
     if done is None:
         readability_js._log("simplifying the page was stopped")
