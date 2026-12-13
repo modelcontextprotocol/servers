@@ -336,6 +336,12 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     read. For a pattern with no `**`, which only matches at one depth, it also
     suggests the `**/` form that matches at any depth
   - Bounded: see [Slow and very large trees](#slow-and-very-large-trees)
+  - A symlink whose target is outside the allowed directories, or missing, is
+    left out. On a Linux SMB/CIFS mount a symlink can be listed as a regular
+    file (the `mfsymlinks` mount option), so there each matching file is
+    resolved before it is returned, which makes a search with many matches
+    slower. On macOS, a symlink on an SMB share can be listed as a regular file
+    too, and is returned by name whatever its target; its target is never read
   - A subdirectory that cannot be read (no permission, say) is skipped, and the
     result says so: after the matches, a note that the search is incomplete
     lists each unreadable directory with its error code. Paths outside the
