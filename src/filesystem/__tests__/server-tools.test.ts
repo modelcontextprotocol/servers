@@ -39,6 +39,8 @@ const TOOL_NAMES = [
   "directory_tree",
   "move_file",
   "copy_file",
+  "delete_file",
+  "delete_directory",
   "search_files",
   "get_file_info",
   "list_allowed_directories",
@@ -162,6 +164,20 @@ describe("server identity and tool list", () => {
         readOnlyHint: false,
         idempotentHint: true,
         destructiveHint: false,
+        openWorldHint: false,
+      },
+      delete_file: {
+        title: "Delete File",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      delete_directory: {
+        title: "Delete Directory",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
         openWorldHint: false,
       },
       search_files: { title: "Search Files", ...readOnly },
@@ -948,12 +964,18 @@ describe("edit_file", () => {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
     });
-    expect(textOf(result)).toBe(
+    // Whether the ---/+++ names are quoted depends on the temporary directory's
+    // path (#5877), so they are masked here; lib.test.ts pins the quoting.
+    const text = textOf(result).replace(
+      /^(---|\+\+\+) .*code\.ts"?\t/gm,
+      "$1 NAME\t",
+    );
+    expect(text).toBe(
       "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
-        `--- ${file}\toriginal\n` +
-        `+++ ${file}\tmodified\n` +
+        "--- NAME\toriginal\n" +
+        "+++ NAME\tmodified\n" +
         "@@ -1,4 +1,4 @@\n" +
         " function greet() {\n" +
         "   console.log('hi');\n" +
@@ -963,6 +985,21 @@ describe("edit_file", () => {
         "```\n\n",
     );
     expect(await fs.readFile(file, "utf-8")).toContain("return 2;");
+  });
+
+  it("C-quotes a non-ASCII file name in the diff's ---/+++ lines", async () => {
+    const named = path.join(dir, "\u00e9.txt");
+    await fs.writeFile(named, "a\n");
+    const text = textOf(
+      await call(client, "edit_file", {
+        path: named,
+        edits: [{ oldText: "a", newText: "b" }],
+      }),
+    );
+    expect(text).toContain(`Index: ${named}\n`);
+    expect(text).toMatch(/^--- ".*\\303\\251\.txt"\toriginal$/m);
+    expect(text).toMatch(/^\+\+\+ ".*\\303\\251\.txt"\tmodified$/m);
+    expect(await fs.readFile(named, "utf-8")).toBe("b\n");
   });
 
   it("leaves the file alone on a dry run", async () => {

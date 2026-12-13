@@ -121,11 +121,11 @@ Example:
   - No error if a relation doesn't exist; the response reports how many of the requested relations were deleted, counting a relation listed more than once as one
 
 - **read_graph**
-  - Read the entire knowledge graph
+  - Read the knowledge graph: all of it, or a filtered or shortened view with the options below
   - Optional input:
     - `entityTypes` (string[], at least one): return only entities of these types, and the relations that touch one of them
     - `observationLimit` (integer, 0 or more): see below
-  - Returns complete graph structure with all entities and relations
+  - Without options, returns every entity with all its observations, and every relation; the result grows with the graph
   - With `observationLimit`, each entity carries at most that many observations (the first ones, in the order they were added) and an `observationCount` with its total. `observationLimit: 0` returns names, types and counts only: a cheap overview of a large graph, from which `open_nodes` reads the entities you need in full
 
 - **search_nodes**

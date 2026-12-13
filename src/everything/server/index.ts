@@ -35,6 +35,7 @@ import {
 import { registerResources, readInstructions } from "../resources/index.js";
 import { registerPrompts } from "../prompts/index.js";
 import { EVENTS_EXTENSION, registerEventsExtension } from "./events.js";
+import { registerWebhookMethods } from "./events-webhook.js";
 import {
   guardTaskTools,
   registerTasksExtension,
@@ -49,6 +50,7 @@ import {
 } from "./context.js";
 import { SERVER_VERSION } from "../version.js";
 import { SERVER_ICONS } from "./icons.js";
+import type { WebhookSubscriptions } from "./webhook-subscriptions.js";
 
 /** What the factory is asked to build. */
 export type ServerOptions = {
@@ -60,6 +62,10 @@ export type ServerOptions = {
    * passes its handler's subscription bus.
    */
   publish?: ChangePublisher;
+  /** Who the request this instance serves was authenticated as, if it was. */
+  principal?: string;
+  /** Where that principal's webhook subscriptions live. */
+  webhooks?: WebhookSubscriptions;
 };
 
 // Server Factory response
@@ -178,6 +184,11 @@ export const createServer = (
         era === "modern" ? true : subscribed.has(uri),
       ),
     onCleanup: (fn) => cleanups.push(fn),
+    // Webhook delivery needs both, so a request without a principal has none.
+    ...(options.principal !== undefined && {
+      principal: options.principal,
+      webhooks: options.webhooks,
+    }),
   };
 
   // A task tool refuses, with -32021, a client that has not declared what it
@@ -196,6 +207,7 @@ export const createServer = (
     registerModernTools(server, context);
     registerTasksExtension(server);
     registerEventsExtension(server, context);
+    registerWebhookMethods(server, context);
   } else {
     registerLegacyTools(server, context);
     setSubscriptionHandlers(server, context.subscribed);

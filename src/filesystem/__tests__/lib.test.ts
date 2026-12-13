@@ -289,6 +289,26 @@ describe("Lib Functions", () => {
         expect(diff).toContain("--- custom.txt");
         expect(diff).toContain("+++ custom.txt");
       });
+
+      // The header names are client-visible, so a diff upgrade that changes
+      // them has to change this table (#5877).
+      it.each([
+        ["/a b's.txt", "/a b's.txt"],
+        ["C:\\dir\\f.txt", '"C:\\\\dir\\\\f.txt"'],
+        ['/a"b.txt', '"/a\\"b.txt"'],
+        ["/a\nb.txt", '"/a\\nb.txt"'],
+        ["/\u00e9.txt", '"/\\303\\251.txt"'],
+      ])("writes the file name %j in the headers as %s", (name, header) => {
+        expect(createUnifiedDiff("old\n", "new\n", name)).toBe(
+          `Index: ${name}\n` +
+            "===================================================================\n" +
+            `--- ${header}\toriginal\n` +
+            `+++ ${header}\tmodified\n` +
+            "@@ -1,1 +1,1 @@\n" +
+            "-old\n" +
+            "+new\n",
+        );
+      });
     });
   });
 
