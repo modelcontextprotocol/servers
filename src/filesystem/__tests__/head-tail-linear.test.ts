@@ -100,7 +100,9 @@ describe("read_text_file head and tail read in linear time", () => {
   afterEach(async () => {
     await conn.close();
     stderr.mockRestore();
-    openFileForReading.mockClear();
+    // Reset, not clear: a test that fails before its file is opened would
+    // otherwise leave its queued wrapper for the next test's open.
+    openFileForReading.mockReset();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
