@@ -1,5 +1,17 @@
 # @modelcontextprotocol/server-everything
 
+## 2.5.0
+
+### Minor Changes
+
+- [#5966](https://github.com/modelcontextprotocol/servers/pull/5966) [`5a564d9`](https://github.com/modelcontextprotocol/servers/commit/5a564d9aa75340bd72be0d31f562457d6c77d259) [@cliffhall](https://github.com/cliffhall) - Serve webhook delivery for the Events extension. With the new `MCP_AUTH_TOKENS` variable, the Streamable HTTP transport requires a bearer token and knows which principal is calling; `events/subscribe` and `events/unsubscribe` then work, and `clock-tick` and `custom-event` advertise `webhook`. Deliveries are signed (Standard Webhooks), retried, and sent to `https` URLs on public addresses only; `EVENTS_WEBHOOK_ALLOWED_ORIGINS` admits a local receiver. Without tokens the server serves everyone as before, and the two methods answer `Forbidden` (-32024) instead of -32601. ([#5687](https://github.com/modelcontextprotocol/servers/issues/5687))
+
+### Patch Changes
+
+- [#5938](https://github.com/modelcontextprotocol/servers/pull/5938) [`d939209`](https://github.com/modelcontextprotocol/servers/commit/d939209664180cab4c70537c471034815f4b4f50) [@cliffhall](https://github.com/cliffhall) - `resource-prompt` answers a `resourceType` or `resourceId` value it does not accept with `-32602` (Invalid params) rather than `-32603` (Internal error). The messages are unchanged ([#5855](https://github.com/modelcontextprotocol/servers/issues/5855)).
+
+- [#5952](https://github.com/modelcontextprotocol/servers/pull/5952) [`22c25f4`](https://github.com/modelcontextprotocol/servers/commit/22c25f404efb75eead230acb452de77ae857859c) [@cliffhall](https://github.com/cliffhall) - A 2025-era Streamable HTTP session is no longer ended as idle while a request it accepted is still running and the client's connection has dropped. The idle clock now starts when the request is answered or cancelled, so the client can resume the stream with `Last-Event-ID` and collect the result.
+
 ## 2.4.1
 
 ### Patch Changes

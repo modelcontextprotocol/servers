@@ -1,5 +1,11 @@
 # @modelcontextprotocol/server-sequential-thinking
 
+## 2.2.2
+
+### Patch Changes
+
+- [#5947](https://github.com/modelcontextprotocol/servers/pull/5947) [`7da9f46`](https://github.com/modelcontextprotocol/servers/commit/7da9f46fcee5c1f490ce3beb4756149b44b0c59f) [@cliffhall](https://github.com/cliffhall) - Update `chalk`, which colours the thoughts the server logs to stderr, to version 6. The logged output is unchanged ([#5879](https://github.com/modelcontextprotocol/servers/issues/5879)).
+
 ## 2.2.1
 
 ### Patch Changes

@@ -41,6 +41,7 @@ import {
   resolveReadOnlyDirectories,
   type ReadOnlyDirectories,
 } from "./read-only-directories.js";
+import { ALLOW_UNCONFIRMED_DELETE } from "./confirm-delete.js";
 
 /**
  * Resolve the allowed directories given on the command line, warning about and
@@ -134,6 +135,11 @@ export interface ParsedArgs {
    * listed twice.
    */
   readOnlyDirectories: string[];
+  /**
+   * `--allow-unconfirmed-delete`: the delete tools may delete when the client
+   * cannot ask the user to confirm (#5723).
+   */
+  allowUnconfirmedDelete: boolean;
   /** `--transport <name>`: how the server is reached (#576). */
   transport: TransportName;
 }
@@ -170,6 +176,7 @@ export function parseArgs(args: string[]): ParsedArgs {
     readOnly: false,
     confineRoots: false,
     readOnlyDirectories: [],
+    allowUnconfirmedDelete: false,
     transport: "stdio",
   };
   let options = true;
@@ -181,6 +188,8 @@ export function parseArgs(args: string[]): ParsedArgs {
       parsed.readOnly = true;
     } else if (options && arg === "--confine-roots") {
       parsed.confineRoots = true;
+    } else if (options && arg === ALLOW_UNCONFIRMED_DELETE) {
+      parsed.allowUnconfirmedDelete = true;
     } else if (options && arg === "--read-only-dir") {
       index++;
       if (index >= args.length) {
@@ -226,6 +235,7 @@ export async function main(
     readOnly,
     confineRoots,
     readOnlyDirectories,
+    allowUnconfirmedDelete,
     transport,
   } = parseArgs(args);
   if (transport === "streamable-http") {
@@ -247,13 +257,18 @@ export async function main(
           readOnly,
           confineRoots,
           readOnlyDirectories: resolvedReadOnlyDirectories,
+          allowUnconfirmedDelete,
         }),
       httpEndpoint(),
     );
     console.error(
       `Secure MCP Filesystem Server running on Streamable HTTP at ${running.url}`,
     );
-    announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
+    announceOptions(
+      readOnly,
+      resolvedReadOnlyDirectories.directories,
+      allowUnconfirmedDelete,
+    );
     console.error(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
     );
@@ -261,7 +276,7 @@ export async function main(
   }
   if (directories.length === 0 && readOnlyDirectories.length === 0) {
     console.error(
-      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [allowed-directory] [additional-directories...]",
+      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
     );
     console.error("Note: Allowed directories can be provided via:");
     console.error("  1. Command-line arguments (shown above)");
@@ -292,6 +307,7 @@ export async function main(
         readOnly,
         confineRoots,
         readOnlyDirectories: resolvedReadOnlyDirectories,
+        allowUnconfirmedDelete,
         onCannotOperate: () => process.exit(1),
       }),
     {
@@ -306,7 +322,11 @@ export async function main(
     },
   );
   console.error("Secure MCP Filesystem Server running on stdio");
-  announceOptions(readOnly, resolvedReadOnlyDirectories.directories);
+  announceOptions(
+    readOnly,
+    resolvedReadOnlyDirectories.directories,
+    allowUnconfirmedDelete,
+  );
   if (confineRoots && allowedDirectories.length === 0) {
     console.error(
       "Warning: --confine-roots has no effect without command-line directories; a client's Roots will set the allowed directories",
@@ -345,10 +365,11 @@ function releasingOnClose<T extends { close(): Promise<void> }>(
   return running;
 }
 
-/** Announce the options that narrow what the server may do, on stderr. */
+/** Announce the options that narrow or widen what the server may do, on stderr. */
 function announceOptions(
   readOnly: boolean,
   readOnlyDirectories: readonly string[],
+  allowUnconfirmedDelete: boolean,
 ): void {
   if (readOnly) {
     console.error(
@@ -357,6 +378,12 @@ function announceOptions(
   }
   if (readOnlyDirectories.length > 0) {
     console.error(describeReadOnlyDirectories(readOnlyDirectories));
+  }
+  // Read-only mode withholds the delete tools, so there the flag does nothing.
+  if (allowUnconfirmedDelete && !readOnly) {
+    console.error(
+      "Unconfirmed deletion allowed: a client that cannot ask the user to confirm can delete files and empty directories",
+    );
   }
 }
 

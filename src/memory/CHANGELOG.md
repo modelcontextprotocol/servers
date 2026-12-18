@@ -1,5 +1,19 @@
 # @modelcontextprotocol/server-memory
 
+## 2.2.4
+
+### Patch Changes
+
+- [#5946](https://github.com/modelcontextprotocol/servers/pull/5946) [`0fff3e1`](https://github.com/modelcontextprotocol/servers/commit/0fff3e1dd3af682f2319e9ab0b5d3c1900f60fbe) [@cliffhall](https://github.com/cliffhall) - `read_graph`'s description no longer says to use the tool only when you need everything, which contradicted its own options ([#5731](https://github.com/modelcontextprotocol/servers/issues/5731)). It still warns that a call without options returns the whole graph, and now says that `entityTypes` filters by type and `observationLimit: 0` gives a cheap overview to follow with `open_nodes`.
+
+- [#5942](https://github.com/modelcontextprotocol/servers/pull/5942) [`df87956`](https://github.com/modelcontextprotocol/servers/commit/df87956b30200023dee8e0f84b3633f54ed14c19) [@cliffhall](https://github.com/cliffhall) - Expand a leading `~\` in `MEMORY_FILE_PATH` to the home directory on Windows, as `~/` already is, instead of resolving it under the server's own directory. On POSIX a backslash is a filename character, so `~\name` there still names a literal file.
+
+- [#5939](https://github.com/modelcontextprotocol/servers/pull/5939) [`63eeddf`](https://github.com/modelcontextprotocol/servers/commit/63eeddf57f08d36f487caf8e70737cd83bf24af9) [@cliffhall](https://github.com/cliffhall) - `delete_entities` counts a name listed more than once in a request as one. Asking for `["A", "A", "Z"]` with only `A` stored now reports `Deleted 1 of 2 entities. Not found: Z`, where it used to report `Deleted 2 of 3 entities`, and a repeated missing name is listed once.
+
+- [#5945](https://github.com/modelcontextprotocol/servers/pull/5945) [`394989f`](https://github.com/modelcontextprotocol/servers/commit/394989f8050eb944341cf5b0b333a70fc98698ca) [@cliffhall](https://github.com/cliffhall) - The `add_observations` description now says that the call is all-or-nothing: if any entity it names does not exist, the whole call fails and nothing in it is saved. The behavior is unchanged.
+
+- [#5949](https://github.com/modelcontextprotocol/servers/pull/5949) [`f52d13e`](https://github.com/modelcontextprotocol/servers/commit/f52d13ee3e3d1743ced2cecb87a2881a14b6b7dc) [@cliffhall](https://github.com/cliffhall) - `delete_entities`, `delete_observations` and `delete_relations` no longer write the memory file when they match nothing: a no-op delete creates no empty file, and leaves an existing one untouched instead of rewriting it
+
 ## 2.2.3
 
 ### Patch Changes

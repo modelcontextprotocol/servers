@@ -44,7 +44,29 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
    - Returns: Diff output comparing the working tree with target, or the two endpoints of a range with each other
 
-5. `git_commit`
+5. `git_diff_summary`
+   - Lists the changed files with their added and deleted line counts, and none of their content: which files changed, and by how much, without the patch
+   - Inputs:
+     - `repo_path` (string): Path to Git repository
+     - `scope` (string): What to summarize: `unstaged` (the changes `git_diff_unstaged` shows), `staged` (those `git_diff_staged` shows) or `revision` (those `git_diff` shows for `target`)
+     - `target` (string, optional): The revision or revision range to compare with, as for `git_diff`. Required with scope `revision`; an error with any other scope, rather than ignored
+   - Returns: Structured content that follows the tool's `outputSchema`, with the same JSON in the text block:
+
+     ```json
+     {
+       "files": [
+         { "path": "src/example.py", "added": 4, "deleted": 2 },
+         { "path": "image.bin", "added": null, "deleted": null },
+         { "path": "new-name.txt", "added": 0, "deleted": 0, "old_path": "old-name.txt" }
+       ]
+     }
+     ```
+
+   - The counts are those of `git diff --numstat`. They are `null` for a binary file, and `old_path` is present only for a file Git reports as renamed or copied. Every changed file is listed, with no filtering or truncation; `files` is empty when nothing changed. As in the other diff tools, untracked files are not included and a submodule is one entry, for its commit
+   - A path is given as it is, relative to the repository root, with no quoting, so it can contain a tab or a newline. Each byte sequence in it that is not valid UTF-8 is shown as U+FFFD (`�`), as in the other tools' output, so such a path cannot be passed back to `git_add`
+   - While a merge has conflicts, a conflicted file is listed with counts of 0 (Git marks it as unmerged), and with scope `unstaged` it is listed a second time with the counts of its working-tree content against the current branch's version
+
+6. `git_commit`
    - Records changes to the repository
    - Inputs:
      - `repo_path` (string): Path to Git repository
@@ -52,20 +74,20 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Returns: Confirmation with new commit hash; an error if nothing is staged (as `git commit` without `--allow-empty`), except while a merge is in progress (`MERGE_HEAD` present), where git also allows an empty commit. While a merge is in progress the commit concludes it: its parents are `HEAD` and every `MERGE_HEAD` commit, and the merge state is cleared
    - Refuses to conclude a merge that has an autostash (`.git/MERGE_AUTOSTASH`, left by `git merge --autostash`), and changes nothing: it does not reapply the stashed changes, so conclude that merge with `git commit`, which does
 
-6. `git_add`
+7. `git_add`
    - Adds file contents to the staging area
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `files` (string[]): Non-empty array of file paths to stage; `["."]` stages everything
    - Returns: Confirmation of staged files, or a message saying nothing was staged when the call left the index unchanged
 
-7. `git_reset`
+8. `git_reset`
    - Unstages all staged changes
    - Input:
      - `repo_path` (string): Path to Git repository
    - Returns: Confirmation of reset operation
 
-8. `git_log`
+9. `git_log`
    - Shows the commit log, newest commit first. With only `repo_path` it returns the latest commits; the two timestamps are optional filters for a date range
    - Inputs:
      - `repo_path` (string): Path to Git repository
@@ -74,21 +96,21 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `end_timestamp` (string, optional): Only show commits at or before this time; omit for no upper bound. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
    - Returns: `Commit history:` followed by one entry per commit (hash, author, date and message), newest first. When a timestamp filter matches no commits, the text says so and suggests omitting both timestamps, rather than returning an empty history
 
-9. `git_create_branch`
-   - Creates a new branch
-   - Inputs:
-     - `repo_path` (string): Path to Git repository
-     - `branch_name` (string): Name of the new branch
-     - `base_branch` (string, optional): Branch, tag or commit SHA to create from (defaults to the current branch, or to the current commit when HEAD is detached)
-   - Returns: Confirmation of branch creation, naming the base branch, or the short SHA when the base is a commit
-10. `git_checkout`
+10. `git_create_branch`
+    - Creates a new branch
+    - Inputs:
+      - `repo_path` (string): Path to Git repository
+      - `branch_name` (string): Name of the new branch
+      - `base_branch` (string, optional): Branch, tag or commit SHA to create from (defaults to the current branch, or to the current commit when HEAD is detached)
+    - Returns: Confirmation of branch creation, naming the base branch, or the short SHA when the base is a commit
+11. `git_checkout`
    - Switches branches
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `branch_name` (string): Name of branch to checkout
    - Returns: Confirmation of branch switch, or `HEAD is now detached at <short sha>` when `branch_name` is not a branch (a sha, tag or other revision)
    - Behaves as `git checkout` does: it overwrites an ignored file the target tracks, and a target that has a file where a checked-out submodule is deletes the submodule's directory, with any edited, untracked or ignored files in it. A path Git refuses to write is reported as Git's error, with nothing changed
-11. `git_merge`
+12. `git_merge`
    - Merges a branch into the current branch, or changes nothing
    - Inputs:
      - `repo_path` (string): Path to Git repository
@@ -97,14 +119,14 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Returns: `Fast-forwarded`, `Merged ... with merge commit <short sha>`, or `Already up to date`
    - Refuses a detached HEAD, a working tree with uncommitted changes and a merge already in progress. A merge that stops on conflicts is aborted (`git merge --abort`) and the error names the conflicting files, so HEAD and the tracked files are left as they were (as with `git merge --abort`, an ignored file the merge overwrote before stopping, or a replaced submodule's files, are not restored); a merge Git refuses outright (an untracked file in the way, a path Git refuses to write) is reported as Git's error, with nothing changed
    - Otherwise behaves as `git merge` does. A fast-forward does not overwrite an ignored local file the source tracks (`--no-overwrite-ignore`), but a merge commit does, as Git does; and a source that has a file where a checked-out submodule is deletes the submodule's directory, with any edited, untracked or ignored files in it. Move such files, or save that work and run `git submodule deinit <path>`, first
-12. `git_show`
+13. `git_show`
    - Shows the contents of a commit, or of a file or directory at a revision
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show. A path is read as `git show` reads it: a directory may end in `/`, as the tool's own directory listing prints it (`HEAD:src/`), and a path starting with `./` is taken from the repository root (`HEAD:./`, `HEAD:./README.md`)
    - Returns: Contents of the specified commit, file content, or directory listing
 
-13. `git_branch`
+14. `git_branch`
    - List Git branches
    - Inputs:
      - `repo_path` (string): Path to the Git repository.
@@ -113,12 +135,12 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `not_contains` (string, optional): The commit sha that branch should NOT contain. Do not pass anything to this param if no commit sha is specified
    - Returns: One branch name per line, with none of `git branch`'s markers, colors or detached-HEAD entry, so each can be passed as is to `git_checkout`, `git_diff`, `git_show` or `git_merge`. Local branches are bare (`main`); remote ones are `origin/main` for 'remote' and `remotes/origin/main` for 'all'. A remote's default-branch pointer is listed as `origin/HEAD`
 
-14. `git_remote`
+15. `git_remote`
    - Lists the repository's remotes with their fetch and push URLs, like `git remote -v`
    - Inputs:
      - `repo_path` (string): Path to the Git repository.
    - Returns: One line per remote and direction, `<name>\t<url> (fetch)` or `(push)` (a partial clone's fetch line ends with its filter, such as ` [blob:none]`), or `No remotes configured`
-   - A credential embedded in a URL is never returned: the whole userinfo of a URL such as `https://user:token@host/...` or `https://token@host/...` is shown as `<redacted>`, and so is every query value (`?private_token=<redacted>`, keeping the parameter names) and a non-empty fragment (`#<redacted>`). An SSH username (`ssh://git@host/...`) is kept, since it names an account rather than authenticating one; a password after it is redacted. A remote-helper address (`https::https://user:token@host/...`) has its inner URL redacted the same way. A URL where a `?` or `#` comes before the userinfo's `@` (`https://host?t=a@b`) cannot be split safely, so it is shown as `https://<redacted>`. A token carried as a path segment (`https://host/token/SECRET/r.git`) is not redacted, since it cannot be told apart from a repository name. A value that holds a URL anywhere but at its start (` https://user:token@host/...`, with leading whitespace) cannot be split safely, so it is shown as `<redacted>`; a remote name holding a tab is matched against the configured names, so the URL after it is still redacted. scp-style addresses (`git@host:path`) and local paths are shown as configured, and a `file://` URL keeps its `?` and `#` parts, which belong to a local file name. A line that cannot be parsed is shown as `<redacted>`, and if a configured remote URL (or `insteadOf` rewrite) contains a newline, which git itself refuses, the tool returns an error instead of a listing.
+   - A credential embedded in a URL is never returned: the whole userinfo of a URL such as `https://user:token@host/...` or `https://token@host/...` is shown as `<redacted>`, and so is every query value (`?private_token=<redacted>`, keeping the parameter names) and a non-empty fragment (`#<redacted>`). An SSH username (`ssh://git@host/...`) is kept, since it names an account rather than authenticating one; a password after it is redacted. A remote-helper address (`https::https://user:token@host/...`) has its inner URL redacted the same way; an address after `<transport>::` that is not a URL, such as the command line of an `ext::` remote, is shown as `<transport>::<redacted>`. A scheme-relative address (`//user:token@host/...`) is redacted like a URL: its userinfo, query values and fragment are shown as `<redacted>`, and it is shown as `//<redacted>` when a `?` or `#` comes before the userinfo's `@`. A URL where a `?` or `#` comes before the userinfo's `@` (`https://host?t=a@b`) cannot be split safely, so it is shown as `https://<redacted>`. A token carried as a path segment (`https://host/token/SECRET/r.git`) is not redacted, since it cannot be told apart from a repository name. A value that holds a URL anywhere but at its start (` https://user:token@host/...`, with leading whitespace) cannot be split safely, so it is shown as `<redacted>`; a remote name holding a tab is matched against the configured names, so the URL after it is still redacted. scp-style addresses (`git@host:path`) and local paths are shown as configured, and a `file://` URL keeps its `?` and `#` parts, which belong to a local file name. A line that cannot be parsed is shown as `<redacted>`, and if a configured remote URL (or `insteadOf` rewrite) contains a newline, which git itself refuses, the tool returns an error instead of a listing.
 
 ### Protocol versions
 
@@ -200,7 +222,7 @@ The root itself is fixed when the server starts, as the directory its path resol
 The server runs Git in a repository the way you would run it yourself (see [Security model](#security-model)): the hooks, filter and merge drivers, Git LFS settings, signing settings and `core.fsmonitor` that a repository's configuration names run as they would under Git itself. What the server still sets, on every Git command it runs, keeps the tools' output and behavior predictable for the model; it is a correctness choice, not a security boundary:
 
 - Diffs pass `--no-ext-diff` and `--no-textconv`, so a diff is Git's own patch of the stored content, not what `diff.external`, `diff.<driver>.command` or a `diff.<driver>.textconv` filter would print.
-- `git_status`, `git_diff_unstaged` and `git_diff` pass `--ignore-submodules=dirty`, and `status.submoduleSummary` is `false` and `diff.submodule` is `short` (through `GIT_CONFIG_COUNT`), so a submodule is reported by its commit alone: one whose checked-out commit moved is still reported, as a `Subproject commit` line in a diff, but changes inside one are not, so run the tool on the submodule's path to see them.
+- `git_status`, `git_diff_unstaged`, `git_diff` and `git_diff_summary` (except with scope `staged`) pass `--ignore-submodules=dirty`, and `status.submoduleSummary` is `false` and `diff.submodule` is `short` (through `GIT_CONFIG_COUNT`), so a submodule is reported by its commit alone: one whose checked-out commit moved is still reported, as a `Subproject commit` line in a diff, but changes inside one are not, so run the tool on the submodule's path to see them.
 - `core.pager` is `cat`; `submodule.recurse` and `merge.autoStash` are `false`, so `git_checkout` and `git_merge` do not carry into submodules or stash local changes behind the tool's back; `git_merge` also empties the target branch's `branch.<name>.mergeOptions`, so it cannot add a strategy of its own. `git_merge` also passes `--no-gpg-sign`, `--no-verify-signatures` and `--no-log`, so a merge never waits on a signing prompt the model cannot answer and its message is the one line the tool writes.
 - `git_commit` skips the hooks GitPython would run itself (`pre-commit`, `commit-msg`, `post-commit`), as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
 

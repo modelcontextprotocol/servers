@@ -41,7 +41,7 @@ from enum import Enum
 from functools import wraps
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated, Any, ParamSpec
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 import git
 from git.exc import BadName
@@ -51,7 +51,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from .transport import run
 
@@ -95,6 +95,7 @@ class GitTools(str, Enum):
     DIFF_UNSTAGED = "git_diff_unstaged"
     DIFF_STAGED = "git_diff_staged"
     DIFF = "git_diff"
+    DIFF_SUMMARY = "git_diff_summary"
     COMMIT = "git_commit"
     ADD = "git_add"
     RESET = "git_reset"
@@ -111,7 +112,7 @@ class GitTools(str, Enum):
 def _git_text(repo: git.Repo, command: str, *args: str) -> str:
     """Run `git <command> <args>` for a tool that hands git's output to the client.
 
-    Two things about that output are fixed here, for git_status and the three
+    Two things about that output are fixed here, for git_status and the
     diff tools alike:
 
     - Paths (#5129). Under git's default `core.quotepath=true`, every byte of a
@@ -229,8 +230,9 @@ def git_diff_staged(repo: git.Repo, context_lines: int = DEFAULT_CONTEXT_LINES) 
 
 
 def _validate_diff_target(repo: git.Repo, target: str) -> None:
-    """Check that git_diff's target is one revision, or a range of two (#5194).
+    """Check that a diff target is one revision, or a range of two (#5194).
 
+    Shared by git_diff and git_diff_summary, so both accept the same targets.
     `rev_parse` resolves a single revision, so it rejects `main..feature` and
     `main...feature` as a whole although `git diff` accepts them. The target is
     tried whole first, because one revision may itself contain `..` (the
@@ -239,6 +241,10 @@ def _validate_diff_target(repo: git.Repo, target: str) -> None:
     rules: no leading '-', and it must resolve. An empty endpoint means HEAD,
     as in git; both empty (`..`) is not a range.
     """
+    # Defense in depth: reject targets starting with '-' to prevent flag injection,
+    # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
+    if target.startswith("-"):
+        raise FlagInjectionError(f"Invalid target: '{target}' - cannot start with '-'")
     try:
         repo.rev_parse(target)
         return
@@ -250,7 +256,7 @@ def _validate_diff_target(repo: git.Repo, target: str) -> None:
             raise
     end = start + 3 if target.startswith("...", start) else start + 2
     for endpoint in (target[:start], target[end:]):
-        # The same flag-injection guard the whole target gets in git_diff.
+        # The same flag-injection guard the whole target gets above.
         if endpoint.startswith("-"):
             raise FlagInjectionError(
                 f"Invalid target: '{target}' - range endpoint '{endpoint}' "
@@ -262,11 +268,8 @@ def _validate_diff_target(repo: git.Repo, target: str) -> None:
 def git_diff(
     repo: git.Repo, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
 ) -> str:
-    # Defense in depth: reject targets starting with '-' to prevent flag injection,
-    # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
-    if target.startswith("-"):
-        raise FlagInjectionError(f"Invalid target: '{target}' - cannot start with '-'")
-    # Validates target is a real revision or range, throws BadName if not
+    # Validates target is a real revision or range: FlagInjectionError for a
+    # leading '-', BadName for a name that does not resolve
     _validate_diff_target(repo, target)
     return _git_text(
         repo,
@@ -280,6 +283,96 @@ def git_diff(
         # names a path in the working tree as ambiguous (#5745).
         "--",
     )
+
+
+# git_diff_summary's result (#5835). The models' docstrings and descriptions
+# go into the tool's output schema, so they are written for the client.
+class FileChange(BaseModel):
+    """One changed file and its line counts."""
+
+    path: str = Field(
+        description=(
+            "The file's path, relative to the repository root. A byte that is "
+            "not valid UTF-8 is shown as U+FFFD"
+        )
+    )
+    added: int | None = Field(description="Lines added; null for a binary file")
+    deleted: int | None = Field(description="Lines deleted; null for a binary file")
+    # Left out of the result, rather than sent as null, for every other file.
+    old_path: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Present only for a file Git reports as renamed or copied: the "
+            "path it came from"
+        ),
+    )
+
+
+class DiffSummary(BaseModel):
+    """The files that changed."""
+
+    # The list is a property of an object, because a client from before
+    # 2026-07-28 expects `structuredContent` to be an object.
+    files: list[FileChange] = Field(
+        description="The changed files, in Git's order; empty when nothing changed"
+    )
+
+
+# What git_diff_summary compares, matching the three diff tools in turn.
+DiffScope = Literal["unstaged", "staged", "revision"]
+
+
+def _parse_numstat(output: str) -> list[FileChange]:
+    """The records of `git diff --numstat -z`.
+
+    Each is `<added>\\t<deleted>\\t<path>\\0`, or for a rename or a copy
+    `<added>\\t<deleted>\\t\\0<old path>\\0<new path>\\0`, with `-` for both
+    counts of a binary file. Under `-z` a path is written as it is, never
+    quoted, so it may itself hold a tab or a newline: only the first two tabs
+    of a record separate fields, and only a NUL ends one.
+    """
+    files = []
+    fields = iter(output.split("\0")[:-1])  # every field ends in a NUL
+    for record in fields:
+        added, deleted, path = record.split("\t", 2)
+        old_path = None
+        if not path:
+            old_path, path = next(fields), next(fields)
+        files.append(
+            FileChange(
+                path=path,
+                added=None if added == "-" else int(added),
+                deleted=None if deleted == "-" else int(deleted),
+                old_path=old_path,
+            )
+        )
+    return files
+
+
+def git_diff_summary(repo: git.Repo, scope: DiffScope, target: str = "") -> DiffSummary:
+    """The files git_diff_unstaged, git_diff_staged or git_diff would show, with
+    their line counts and none of their content (#5835).
+
+    Each scope passes git the options of the tool it matches, so the two agree
+    on submodules, targets and errors. A `target` the scope would ignore, or
+    one that is missing, is refused rather than resolved to either reading.
+    """
+    if scope == "revision":
+        if not target:
+            raise ValueError("scope 'revision' needs a target: a revision or a range")
+        _validate_diff_target(repo, target)
+        # "--" ends the revisions, as in git_diff (#5745).
+        compared = [_NO_SUBMODULE_STATUS, target, "--"]
+    else:
+        if target:
+            raise ValueError(
+                f"target '{target}' cannot be used with scope '{scope}': "
+                "pass scope 'revision' to compare with it, or omit target"
+            )
+        compared = ["--cached"] if scope == "staged" else [_NO_SUBMODULE_STATUS]
+    output = _git_text(repo, "diff", *_DIFF_FLAGS, "--numstat", "-z", *compared)
+    return DiffSummary(files=_parse_numstat(output))
 
 
 def _has_staged_changes(repo: git.Repo) -> bool:
@@ -912,17 +1005,25 @@ def git_branch(
 # address, a local path) is not a URL and carries no userinfo or query.
 _URL_SCHEME = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://")
 
-# A URL with an authority part: `scheme://[userinfo@]host...`. The userinfo is
+# The userinfo of a URL's authority (what follows `scheme://` or `//`):
 # everything up to the last '@' before the first '/', which is where git itself
-# stops reading it.
-_URL_USERINFO = re.compile(
-    r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/]*)@"
-)
+# stops reading it. Used with `.match(url, pos)`, which anchors at `pos`, so
+# the pattern has no `^` (which would anchor at the start of the string).
+_USERINFO = re.compile(r"(?P<userinfo>[^/]*)@")
 
 # An explicit remote-helper address, `<transport>::<address>`
 # (`https::https://user:token@host/...`, gitremote-helpers(7)). The address
-# after the `::` is a URL of its own, and is redacted as one.
-_REMOTE_HELPER = re.compile(r"^(?P<transport>[A-Za-z][A-Za-z0-9+.-]*)::")
+# after the `::` is whatever the helper reads: a URL for most, but a command
+# line for `ext::` and anything at all for a third-party helper, so only an
+# address that is a URL (or another helper address) can be redacted in part.
+# The transport is matched as git's `transport_get` reads it (through
+# `is_urlschemechar`): `[A-Za-z0-9][A-Za-z0-9+.-]*`, looser than a URL scheme,
+# or empty (`::<address>` runs `git-remote-`).
+_REMOTE_HELPER = re.compile(r"^(?P<transport>(?:[A-Za-z0-9][A-Za-z0-9+.-]*)?)::")
+
+# A scheme-relative address, `//[userinfo@]host...`. git reads it as a local
+# path, but it reads like a URL with no scheme, and is redacted like one.
+_SCHEME_RELATIVE = "//"
 
 # A scheme followed by `://` anywhere in a value. A value holding one that
 # `_URL_SCHEME` does not find at its start (after a space or a tab, say) holds
@@ -984,34 +1085,52 @@ def redact_url(url: str) -> str:
     where '?' and '#' are characters of a local file name. A path segment is
     kept: a token there cannot be told apart from a repository name. A URL
     whose userinfo would hold a '?' or '#' cannot be split safely and is
-    shown as `scheme://<redacted>`. A remote-helper address (`<transport>::<url>`) has its inner URL redacted.
-    A value holding `scheme://` anywhere but at its start (` https://...`)
-    cannot be split safely either, and is withheld whole. An scp-like address
+    shown as `scheme://<redacted>`. A remote-helper address
+    (`<transport>::<address>`) has its address redacted as a URL when it is
+    one (`scheme://...` with no whitespace) or as a helper address when it is
+    one; any other address, such as the command line of `ext::sh -c '...'`
+    or a local path, may carry a credential in a form no rule can find, so it
+    is withheld whole as `<transport>::<redacted>`. A value holding `scheme://`
+    anywhere but at its start (` https://...`) cannot be split safely either,
+    and is withheld whole. A scheme-relative address (`//user:token@host/...`)
+    is redacted like a URL with no scheme (`//<redacted>@host/...`, query
+    values and fragment too, `//<redacted>` when ambiguous). An scp-like address
     (`git@host:path`) or a local path is not a URL and is returned as is.
     """
     helper = _REMOTE_HELPER.match(url)
     if helper is not None:
-        return url[: helper.end()] + redact_url(url[helper.end() :])
+        address = url[helper.end() :]
+        if _REMOTE_HELPER.match(address) is not None or (
+            _URL_SCHEME.match(address) is not None
+            and not any(c.isspace() for c in address)
+        ):
+            return url[: helper.end()] + redact_url(address)
+        return url[: helper.end()] + (REDACTED if address else "")
     authority = _URL_SCHEME.match(url)
-    if authority is None:
-        return REDACTED if _EMBEDDED_URL.search(url) else url
-    scheme = authority["scheme"]
-    match = _URL_USERINFO.match(url)
+    if authority is not None:
+        scheme, prefix = authority["scheme"], url[: authority.end()]
+    elif _EMBEDDED_URL.search(url):
+        return REDACTED
+    elif url.startswith(_SCHEME_RELATIVE):
+        scheme, prefix = "", _SCHEME_RELATIVE
+    else:
+        return url
+    match = _USERINFO.match(url, len(prefix))
     if match is None:
-        head, rest = url[: authority.end()], url[authority.end() :]
+        head, rest = prefix, url[len(prefix) :]
     else:
         userinfo = match["userinfo"]
         if "?" in userinfo or "#" in userinfo:
             # Ambiguous: the '?' or '#' may be in a password or may start a
             # query or fragment holding an '@' (`https://host?t=a@SECRET`), so
             # no split of it is safe. Only the scheme is shown.
-            return f"{scheme}://{REDACTED}"
+            return f"{prefix}{REDACTED}"
         if scheme.lower() in _SSH_SCHEMES:
             user, has_password, _ = userinfo.partition(":")
             kept = f"{user}:{REDACTED}" if has_password else user
         else:
             kept = REDACTED
-        head, rest = f"{scheme}://{kept}@", url[match.end() :]
+        head, rest = f"{prefix}{kept}@", url[match.end() :]
     if scheme.lower() == "file":
         return head + rest
     return head + _redact_query_and_fragment(rest)
@@ -1114,6 +1233,7 @@ def reported_to_model() -> Iterator[None]:
 
 
 _P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 # `MCPServer` runs a synchronous tool in a worker thread, so two calls can
@@ -1131,16 +1251,16 @@ _GIT_LOCK = threading.Lock()
 _OPENED: ContextVar[list[git.Repo] | None] = ContextVar("_OPENED", default=None)
 
 
-def reports_failures(fn: Callable[_P, str]) -> Callable[_P, str]:
+def reports_failures(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     """Run a tool function alone, inside `reported_to_model()`, and close the
     repositories it opened when it returns.
 
     `wraps` keeps the signature, which is what `MCPServer` reads to build the
-    tool's input schema.
+    tool's input schema, and its output schema when it returns a model.
     """
 
     @wraps(fn)
-    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> str:
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         opened: list[git.Repo] = []
         token = _OPENED.set(opened)
         try:
@@ -1470,6 +1590,47 @@ def create_server(repository: Path | None) -> MCPServer:
     ) -> str:
         result = git_diff(open_repo(repo_path), target, context_lines)
         return f"Diff with {target}:\n{result}"
+
+    # The one tool with a typed result: the SDK derives an output schema from
+    # `DiffSummary`, and sends the same JSON as structured content and as text.
+    @server.tool(
+        name=GitTools.DIFF_SUMMARY.value,
+        description=(
+            "Lists the changed files with their added and deleted line counts, "
+            "without any file content, for unstaged changes, staged changes, "
+            "or a revision or revision range. Untracked files are not listed"
+        ),
+        annotations=READ_ONLY,
+    )
+    @reports_failures
+    def diff_summary(
+        repo_path: RepoPath,
+        scope: Annotated[
+            DiffScope,
+            Field(
+                description=(
+                    "What to summarize: 'unstaged' (what git_diff_unstaged "
+                    "shows), 'staged' (what git_diff_staged shows), or "
+                    "'revision' (what git_diff shows for target)"
+                )
+            ),
+        ],
+        # A plain `str`, not `str | None`: the SDK JSON-decodes a string
+        # argument of any other type, so a branch named `null` would arrive as
+        # None (#5176). Empty is not a revision, so it can only mean "omitted".
+        target: Annotated[
+            str,
+            Field(
+                description=(
+                    "Required with scope 'revision', and refused with any "
+                    "other: a branch, tag, commit SHA or relative revision "
+                    "(HEAD~1) to compare the working tree with, or a revision "
+                    "range (main..feature, main...feature)"
+                )
+            ),
+        ] = "",
+    ) -> DiffSummary:
+        return git_diff_summary(open_repo(repo_path), scope, target)
 
     @server.tool(
         name=GitTools.COMMIT.value,

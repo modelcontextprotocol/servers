@@ -19,11 +19,12 @@
 //   it on a process-wide bus, so a stream served by one instance sees an event
 //   raised through another. It has no history, so its cursor is always null.
 //
-// Webhook delivery (`events/subscribe`, `events/unsubscribe`) is not offered:
-// the extension requires an authenticated principal for it, and this server
-// has none, so those methods are left unregistered and answer -32601. The
-// extension is served on 2026-07-28 only; a 2025-era client gets -32601 for
-// every `events/*` method.
+// Webhook delivery (`events/subscribe`, `events/unsubscribe`) is in
+// `events-webhook.ts`, built on what this module exports. It needs an
+// authenticated principal, which only the Streamable HTTP transport's optional
+// bearer authentication supplies (#5687), so `events/list` advertises it only
+// to a request that has one. The extension is served on 2026-07-28 only; a
+// 2025-era client gets -32601 for every `events/*` method.
 
 import { randomUUID } from "node:crypto";
 import {
@@ -48,6 +49,7 @@ export const EventsErrorCode = {
   Forbidden: -32024,
   ResourceExhausted: -32025,
   Unsupported: -32026,
+  CallbackEndpointError: -32027,
 } as const;
 
 /** How often `clock-tick` fires. */
@@ -76,6 +78,8 @@ const MIN_POLL_INTERVAL_MS = 1_000;
  */
 export const MAX_STREAMS = 100;
 
+type Json = Record<string, unknown>;
+
 const Severity = z.enum(["info", "warning", "error"]);
 type Severity = z.infer<typeof Severity>;
 const SEVERITY_RANK: Record<Severity, number> = {
@@ -84,7 +88,7 @@ const SEVERITY_RANK: Record<Severity, number> = {
   error: 2,
 };
 
-const ClockTickArguments = z.strictObject({
+export const ClockTickArguments = z.strictObject({
   everyNth: z
     .number()
     .int()
@@ -104,7 +108,7 @@ const ClockTickPayload = z.object({
   label: z.string().optional().describe("The subscription's `label` argument"),
 });
 
-const CustomEventArguments = z.strictObject({
+export const CustomEventArguments = z.strictObject({
   minSeverity: Severity.default("info").describe(
     "A filter: deliver only events at this severity or above",
   ),
@@ -115,12 +119,13 @@ const CustomEventPayload = z.object({
   severity: Severity.describe("The severity passed to trigger-event"),
 });
 
-type Delivery = "poll" | "push";
+type Delivery = "poll" | "push" | "webhook";
 
 /** One event type this server offers. */
 type EventType = {
   name: string;
   description: string;
+  /** How it can be delivered; webhook only to an authenticated principal. */
   delivery: Delivery[];
   arguments: z.ZodType;
   payload: z.ZodType;
@@ -130,7 +135,7 @@ const EVENT_TYPES: EventType[] = [
   {
     name: "clock-tick",
     description: `Fires every ${TICK_PERIOD_MS / 1000} seconds. Replayable: a cursor can resume up to ${RETAINED_TICKS} ticks back.`,
-    delivery: ["poll", "push"],
+    delivery: ["poll", "push", "webhook"],
     arguments: ClockTickArguments,
     payload: ClockTickPayload,
   },
@@ -138,7 +143,7 @@ const EVENT_TYPES: EventType[] = [
     name: "custom-event",
     description:
       "Fires when the trigger-event tool is called. Emit-only: it has no history, so its cursor is always null.",
-    delivery: ["push"],
+    delivery: ["push", "webhook"],
     arguments: CustomEventArguments,
     payload: CustomEventPayload,
   },
@@ -153,19 +158,19 @@ function jsonSchema(
   return rest;
 }
 
-/** The descriptors `events/list` returns. */
-function descriptors(): Record<string, unknown>[] {
+/** The descriptors `events/list` returns, with webhook delivery or without. */
+function descriptors(webhook: boolean): Record<string, unknown>[] {
   return EVENT_TYPES.map((type) => ({
     name: type.name,
     description: type.description,
-    delivery: type.delivery,
+    delivery: type.delivery.filter((mode) => webhook || mode !== "webhook"),
     inputSchema: jsonSchema(type.arguments, "input"),
     payloadSchema: jsonSchema(type.payload, "output"),
   }));
 }
 
 /** The event type named `name`, or NotFound. */
-function findType(name: string): EventType {
+export function findType(name: string): EventType {
   const type = EVENT_TYPES.find((t) => t.name === name);
   if (!type) {
     throw new ProtocolError(
@@ -178,7 +183,7 @@ function findType(name: string): EventType {
 }
 
 /** Refuse a delivery mode the event type does not offer. */
-function requireDelivery(type: EventType, mode: Delivery): void {
+export function requireDelivery(type: EventType, mode: Delivery): void {
   if (!type.delivery.includes(mode)) {
     throw new ProtocolError(
       EventsErrorCode.Unsupported,
@@ -189,7 +194,7 @@ function requireDelivery(type: EventType, mode: Delivery): void {
 }
 
 /** Parse a subscription's arguments against the type's schema. */
-function parseArguments<T extends z.ZodType>(
+export function parseArguments<T extends z.ZodType>(
   schema: T,
   name: string,
   args: unknown,
@@ -215,7 +220,7 @@ function headAt(now: number): number {
   return Math.floor(now / TICK_PERIOD_MS);
 }
 
-function formatCursor(tick: number): string {
+export function formatCursor(tick: number): string {
   return `${CURSOR_PREFIX}${tick}`;
 }
 
@@ -241,7 +246,7 @@ function parseCursor(cursor: string, head: number): number {
  * earlier than `now - maxAgeMs` or the oldest retained tick, and moving past
  * the cursor for either reason is reported as `truncated`.
  */
-function startFor(
+export function startFor(
   cursor: string | null | undefined,
   maxAgeMs: number | undefined,
   now: number,
@@ -259,13 +264,14 @@ function startFor(
 }
 
 type ClockTickArgs = z.infer<typeof ClockTickArguments>;
+type CustomEventArgs = z.infer<typeof CustomEventArguments>;
 
 function tickMatches(tick: number, args: ClockTickArgs): boolean {
   return tick % args.everyNth === 0;
 }
 
 /** One `clock-tick` occurrence, without its cursor. */
-function tickOccurrence(
+export function tickOccurrence(
   tick: number,
   args: ClockTickArgs,
 ): Record<string, unknown> {
@@ -277,18 +283,55 @@ function tickOccurrence(
   };
 }
 
+/**
+ * Follow the clock for one subscription: call `onTick` for every tick up to
+ * now that has not been checked yet and matches `args` (the replayed backlog,
+ * at once), then for each one as it happens. `position.checked` is kept at the
+ * last tick checked. Returns what stops it.
+ *
+ * `onGap` is called when ticks were skipped, with the position already moved
+ * past them: a timer that fires late (the process was suspended, or the clock
+ * jumped forward) replays no more than a new subscription would.
+ */
+export function followTicks(
+  args: ClockTickArgs,
+  position: { checked: number },
+  onTick: (tick: number) => void,
+  onGap: () => void,
+): () => void {
+  let timer: NodeJS.Timeout | undefined;
+  const catchUp = () => {
+    const head = headAt(Date.now());
+    const oldest = head - RETAINED_TICKS + 1;
+    if (position.checked + 1 < oldest) {
+      position.checked = oldest - 1;
+      onGap();
+    }
+    for (let tick = position.checked + 1; tick <= head; tick++) {
+      position.checked = tick;
+      if (tickMatches(tick, args)) onTick(tick);
+    }
+    timer = setTimeout(
+      catchUp,
+      (position.checked + 1) * TICK_PERIOD_MS - Date.now(),
+    );
+  };
+  catchUp();
+  return () => clearTimeout(timer);
+}
+
 // ---------------------------------------------------------------------------
 // custom-event: the process-wide bus
 // ---------------------------------------------------------------------------
 
-/** What `trigger-event` asks the open `custom-event` streams to do. */
+/** What `trigger-event` asks the `custom-event` subscriptions to do. */
 export type CustomEventSignal =
   | { kind: "event"; message: string; severity: Severity }
   | { kind: "error"; message: string }
   | { kind: "terminate"; message: string };
 
 /**
- * A signal as the bus hands it to each stream: an event carries the identity
+ * A signal as the bus hands it to each subscription: an event carries the identity
  * and time minted once for it, so every subscription it matches receives the
  * same `eventId` and `timestamp`, as the extension requires of one occurrence.
  */
@@ -299,14 +342,37 @@ type BusMessage =
     })
   | Exclude<CustomEventSignal, { kind: "event" }>;
 
-/** Every open `custom-event` stream, across every server instance. */
-const customListeners = new Set<(message: BusMessage) => void>();
+/** One `custom-event` subscription on the bus. */
+type CustomListener = {
+  mode: "push" | "webhook";
+  /** Who holds it, when the server authenticates its clients. */
+  principal: string | undefined;
+  hear: (message: BusMessage) => void;
+};
+
+/** Every `custom-event` subscription, across every server instance. */
+const customListeners = new Set<CustomListener>();
+
+/** Put a subscription on the bus; returns what takes it off. */
+export function listenForCustomEvents(listener: CustomListener): () => void {
+  customListeners.add(listener);
+  return () => customListeners.delete(listener);
+}
 
 /**
- * Hand a signal to every open `custom-event` stream, and return how many there
- * were. Each stream applies its own `minSeverity` filter to an event.
+ * Hand a signal to the `custom-event` subscriptions, and return how many heard
+ * it, by delivery mode. Each applies its own `minSeverity` filter to an event.
+ *
+ * An event is something that happened, so every subscription hears of it. An
+ * `error` or `terminate` acts on the subscriptions themselves, so it reaches
+ * only those of the `principal` that raised it: one authenticated client
+ * cannot end another's. Without authentication no subscription has a
+ * principal, and they are all the caller's to act on.
  */
-export function emitCustomEvent(signal: CustomEventSignal): number {
+export function emitCustomEvent(
+  signal: CustomEventSignal,
+  principal?: string,
+): { streams: number; webhooks: number } {
   const message: BusMessage =
     signal.kind === "event"
       ? {
@@ -315,10 +381,44 @@ export function emitCustomEvent(signal: CustomEventSignal): number {
           timestamp: new Date().toISOString(),
         }
       : signal;
-  // Copied first: a terminate closes each stream, which removes its listener.
-  const listeners = [...customListeners];
-  for (const listener of listeners) listener(message);
-  return listeners.length;
+  // Copied first: a terminate ends each subscription, which removes its
+  // listener. A webhook has no message for a recoverable error.
+  const listeners = [...customListeners].filter(
+    (listener) =>
+      (signal.kind === "event" || listener.principal === principal) &&
+      (signal.kind !== "error" || listener.mode === "push"),
+  );
+  for (const listener of listeners) listener.hear(message);
+  const streams = listeners.filter((l) => l.mode === "push").length;
+  return { streams, webhooks: listeners.length - streams };
+}
+
+/**
+ * The occurrence a bus event is for a subscription with `args`, without its
+ * cursor, or undefined when the subscription's `minSeverity` filters it out.
+ */
+export function customOccurrence(
+  event: Extract<BusMessage, { kind: "event" }>,
+  args: CustomEventArgs,
+): Json | undefined {
+  if (SEVERITY_RANK[event.severity] < SEVERITY_RANK[args.minSeverity]) {
+    return undefined;
+  }
+  return {
+    eventId: event.eventId,
+    name: "custom-event",
+    timestamp: event.timestamp,
+    data: { message: event.message, severity: event.severity },
+  };
+}
+
+/** The `error` of a subscription that `trigger-event` terminated. */
+export function terminationError(reason: string): Json {
+  return {
+    code: EventsErrorCode.Forbidden,
+    message: "Forbidden",
+    data: { reason },
+  };
 }
 
 /** How many push streams are open in the process. */
@@ -333,8 +433,6 @@ export function resetEvents(): void {
 // ---------------------------------------------------------------------------
 // Push streams
 // ---------------------------------------------------------------------------
-
-type Json = Record<string, unknown>;
 
 /** What a push stream needs of the `events/stream` request it serves. */
 type StreamRequest = Pick<RequestContext["mcpReq"], "id" | "notify">;
@@ -438,71 +536,51 @@ function runClockTick(
   heartbeatMs: number,
   position: { checked: number },
 ): void {
-  stream.send("notifications/events/active", {
-    cursor: formatCursor(position.checked),
-    truncated: start.truncated,
-    heartbeatMs,
-  });
-
-  let timer: NodeJS.Timeout | undefined;
-  // Deliver every tick up to now that has not been checked yet (the replayed
-  // backlog, on the first call), then wait for the next one.
-  const catchUp = () => {
-    const head = headAt(Date.now());
-    // A timer that fires late (the process was suspended, or the clock jumped
-    // forward) replays no more than a new stream would, and reports the gap
-    // as the extension asks: a fresh `active` with `truncated: true`.
-    const oldest = head - RETAINED_TICKS + 1;
-    if (position.checked + 1 < oldest) {
-      position.checked = oldest - 1;
-      stream.send("notifications/events/active", {
-        cursor: formatCursor(position.checked),
-        truncated: true,
-        heartbeatMs,
-      });
-    }
-    for (let tick = position.checked + 1; tick <= head; tick++) {
-      position.checked = tick;
-      if (tickMatches(tick, args)) {
-        stream.send("notifications/events/event", {
-          ...tickOccurrence(tick, args),
-          cursor: formatCursor(tick),
-        });
-      }
-    }
-    timer = setTimeout(
-      catchUp,
-      (position.checked + 1) * TICK_PERIOD_MS - Date.now(),
-    );
-  };
-  stream.onClose(() => clearTimeout(timer));
-  catchUp();
+  const active = (truncated: boolean) =>
+    stream.send("notifications/events/active", {
+      cursor: formatCursor(position.checked),
+      truncated,
+      heartbeatMs,
+    });
+  active(start.truncated);
+  const stop = followTicks(
+    args,
+    position,
+    (tick) =>
+      stream.send("notifications/events/event", {
+        ...tickOccurrence(tick, args),
+        cursor: formatCursor(tick),
+      }),
+    // A gap mid-stream is a fresh `active` with `truncated: true`.
+    () => active(true),
+  );
+  stream.onClose(stop);
 }
 
 /** Run a `custom-event` subscription on `stream` until it closes. */
 function runCustomEvent(
   stream: PushStream,
-  args: z.infer<typeof CustomEventArguments>,
+  args: CustomEventArgs,
   heartbeatMs: number,
+  principal: string | undefined,
 ): void {
   stream.send("notifications/events/active", {
     cursor: null,
     truncated: false,
     heartbeatMs,
   });
-  const listener = (signal: BusMessage) => {
+  const hear = (signal: BusMessage) => {
     switch (signal.kind) {
-      case "event":
-        if (SEVERITY_RANK[signal.severity] >= SEVERITY_RANK[args.minSeverity]) {
+      case "event": {
+        const occurrence = customOccurrence(signal, args);
+        if (occurrence) {
           stream.send("notifications/events/event", {
-            eventId: signal.eventId,
-            name: "custom-event",
-            timestamp: signal.timestamp,
-            data: { message: signal.message, severity: signal.severity },
+            ...occurrence,
             cursor: null,
           });
         }
         break;
+      }
       case "error":
         stream.send("notifications/events/error", {
           error: {
@@ -514,18 +592,13 @@ function runCustomEvent(
         break;
       case "terminate":
         stream.send("notifications/events/terminated", {
-          error: {
-            code: EventsErrorCode.Forbidden,
-            message: "Forbidden",
-            data: { reason: signal.message },
-          },
+          error: terminationError(signal.message),
         });
         stream.close();
         break;
     }
   };
-  customListeners.add(listener);
-  stream.onClose(() => customListeners.delete(listener));
+  stream.onClose(listenForCustomEvents({ mode: "push", principal, hear }));
 }
 
 // ---------------------------------------------------------------------------
@@ -538,7 +611,8 @@ const ListParams = z.object({
   cursor: z.string().optional().describe("A pagination cursor"),
 });
 
-const SubscriptionParams = {
+/** The params every way of subscribing takes. */
+export const SubscriptionParams = {
   name: z.string().describe("The event type to subscribe to"),
   arguments: z
     .record(z.string(), z.unknown())
@@ -603,7 +677,7 @@ export function registerEventsExtension(
           `Invalid cursor for events/list: ${cursor}`,
         );
       }
-      return { events: descriptors() };
+      return { events: descriptors(context.webhooks !== undefined) };
     },
   );
 
@@ -684,7 +758,8 @@ export function registerEventsExtension(
           params.arguments,
         );
         cursor = () => null;
-        run = (stream) => runCustomEvent(stream, args, heartbeatMs);
+        run = (stream) =>
+          runCustomEvent(stream, args, heartbeatMs, context.principal);
       }
       if (openStreams >= MAX_STREAMS) {
         throw new ProtocolError(

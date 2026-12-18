@@ -39,7 +39,7 @@ import type {
   ServerNotification,
 } from "@modelcontextprotocol/client";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { createServer } from "../server/index.js";
+import { createServer, type ServerOptions } from "../server/index.js";
 
 /** Options for one in-process session. */
 export type ConnectOptions = {
@@ -221,14 +221,18 @@ export type RawSession = {
 
 /**
  * Connect a raw JSON-RPC peer to a server served by `serveStdio`, declaring
- * `capabilities` in the envelope of every request it sends.
+ * `capabilities` in the envelope of every request it sends. `options` is what
+ * a transport would tell the factory, such as an authenticated principal.
  */
-export async function connectRaw(capabilities: Json): Promise<RawSession> {
+export async function connectRaw(
+  capabilities: Json,
+  options: Omit<ServerOptions, "era"> = {},
+): Promise<RawSession> {
   const [peer, serverTransport] = InMemoryTransport.createLinkedPair();
   const cleanups: Array<() => void> = [];
   const handle = serveStdio(
     ({ era }) => {
-      const { server, cleanup } = createServer({ era });
+      const { server, cleanup } = createServer({ ...options, era });
       cleanups.push(cleanup);
       return server;
     },

@@ -732,7 +732,7 @@ wheels = [
 
 [[package]]
 name = "mcp-server-git"
-version = "2026.12.11"
+version = "2026.12.18"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -755,7 +755,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1.7" },
     { name = "gitpython", specifier = ">=3.1.60" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic", specifier = ">=2.12.0" },
 ]
 
 [package.metadata.requires-dev]

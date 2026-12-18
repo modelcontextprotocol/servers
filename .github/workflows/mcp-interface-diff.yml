@@ -114,7 +114,7 @@ jobs:
       servers: ${{ steps.list.outputs.servers }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # The base is found in history, so all of it is needed, tags
           # included (the release base is the previous Release's tag).
@@ -208,7 +208,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.servers) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # The base is built from history.
           fetch-depth: 0
@@ -228,7 +228,7 @@ jobs:
 
       - name: Install uv
         if: matrix.language == 'py'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       # The diff probes a Python head with `uv run --no-sync`, so its
       # environment is synced here, as the gate's `validate:py` does.

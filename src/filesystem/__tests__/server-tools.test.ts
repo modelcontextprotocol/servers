@@ -39,6 +39,8 @@ const TOOL_NAMES = [
   "directory_tree",
   "move_file",
   "copy_file",
+  "delete_file",
+  "delete_directory",
   "search_files",
   "get_file_info",
   "list_allowed_directories",
@@ -162,6 +164,20 @@ describe("server identity and tool list", () => {
         readOnlyHint: false,
         idempotentHint: true,
         destructiveHint: false,
+        openWorldHint: false,
+      },
+      delete_file: {
+        title: "Delete File",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      delete_directory: {
+        title: "Delete Directory",
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
         openWorldHint: false,
       },
       search_files: { title: "Search Files", ...readOnly },
@@ -396,6 +412,42 @@ describe("read_text_file and read_file", () => {
     expect(legacy).toEqual(current);
   });
 
+  // The description promises UTF-8 only, and points at read_media_file for
+  // anything else (#5746). Each claim is checked against what the tools return.
+  it("decodes any file as UTF-8, as its description says (#5746)", async () => {
+    const { tools } = await client.listTools();
+    const described = (name: string) =>
+      tools.find((t) => t.name === name)?.description ?? "";
+    expect(described("read_text_file")).toContain(
+      "Always decodes the file as UTF-8",
+    );
+    expect(described("read_text_file")).toContain("use read_media_file");
+    expect(described("read_text_file")).not.toContain("various text encodings");
+    expect(described("read_file")).toContain("as UTF-8 text");
+
+    // "é" in Latin-1 is the single byte 0xe9, which is not valid UTF-8.
+    const latin1 = path.join(dir, "latin1.txt");
+    const bytes = Buffer.from("caf\u00e9\n", "latin1");
+    await fs.writeFile(latin1, bytes);
+    for (const tool of ["read_text_file", "read_file"]) {
+      for (const [args, newline] of [
+        [{}, "\n"],
+        [{ head: 1 }, ""],
+        [{ tail: 1 }, ""],
+      ] as const) {
+        const result = await call(client, tool, { path: latin1, ...args });
+        expect(result.isError).toBeFalsy();
+        expect(textOf(result)).toBe(`caf\ufffd${newline}`);
+      }
+    }
+
+    const media = await call(client, "read_media_file", { path: latin1 });
+    expect(media.content[0]).toMatchObject({
+      type: "resource",
+      resource: { blob: bytes.toString("base64") },
+    });
+  });
+
   it("returns the first N lines with head", async () => {
     const result = await call(client, "read_text_file", {
       path: file,
@@ -433,9 +485,10 @@ describe("read_text_file and read_file", () => {
       expect(await head("a\r\nb\r\nc", 5)).toBe("a\nb\nc");
     });
 
-    // headFile reads 1 KB chunks from the start. Here the first chunk ends
-    // on the "\r" of a "\r\n" pair whose "\n" opens the second chunk.
-    it("joins a CRLF pair split across a chunk boundary", async () => {
+    // A CRLF pair after a 1 KiB line. headFile reads 64 KiB chunks, so this
+    // pair no longer straddles a read; head-tail-linear.test.ts covers pairs
+    // split across a chunk boundary and across short reads.
+    it("joins the CRLF pair after a 1 KiB line", async () => {
       const content = "C".repeat(1023) + "\r\nnext\r\n";
       expect(await head(content, 2)).toBe("C".repeat(1023) + "\nnext");
     });
@@ -470,10 +523,12 @@ describe("read_text_file and read_file", () => {
       expect(await tail("a\nb\n", 5)).toBe("a\nb");
     });
 
-    // tailFile reads 1 KB chunks from the end. Here the last chunk holds both
-    // remaining newlines but starts partway through the first wanted line, so
-    // the read loop must not count the final newline as a line break it needs.
-    it("reads back past a chunk boundary for the first wanted line (LF)", async () => {
+    // The read loop must not count the final newline as a line break it
+    // needs, or it stops before the start of the first wanted line. tailFile
+    // reads 64 KiB chunks, so this file now fits in one;
+    // head-tail-linear.test.ts covers a first wanted line that starts before
+    // the last chunk.
+    it("returns the whole first wanted line when the file ends in a newline (LF)", async () => {
       const content =
         "head\n" + "A".repeat(611) + "\n" + "B".repeat(511) + "\n";
       expect(await tail(content, 2)).toBe(
@@ -481,7 +536,7 @@ describe("read_text_file and read_file", () => {
       );
     });
 
-    it("reads back past a chunk boundary for the first wanted line (CRLF)", async () => {
+    it("returns the whole first wanted line when the file ends in a newline (CRLF)", async () => {
       const content =
         "head\r\n" + "A".repeat(611) + "\r\n" + "B".repeat(510) + "\r\n";
       expect(await tail(content, 2)).toBe(
@@ -489,8 +544,9 @@ describe("read_text_file and read_file", () => {
       );
     });
 
-    it("joins a CRLF pair split across a chunk boundary", async () => {
-      // The last 1024 bytes start with the "\n" of the "\r\n" after "x".
+    it("joins the CRLF pair before a 1 KiB last line", async () => {
+      // The file fits in one 64 KiB chunk; head-tail-linear.test.ts covers a
+      // pair split across the chunk boundary.
       const content = "x\r\n" + "C".repeat(1021) + "\r\n";
       expect(await tail(content, 2)).toBe("x\n" + "C".repeat(1021));
     });
@@ -912,12 +968,18 @@ describe("edit_file", () => {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
     });
-    expect(textOf(result)).toBe(
+    // Whether the ---/+++ names are quoted depends on the temporary directory's
+    // path (#5877), so they are masked here; lib.test.ts pins the quoting.
+    const text = textOf(result).replace(
+      /^(---|\+\+\+) .*code\.ts"?\t/gm,
+      "$1 NAME\t",
+    );
+    expect(text).toBe(
       "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
-        `--- ${file}\toriginal\n` +
-        `+++ ${file}\tmodified\n` +
+        "--- NAME\toriginal\n" +
+        "+++ NAME\tmodified\n" +
         "@@ -1,4 +1,4 @@\n" +
         " function greet() {\n" +
         "   console.log('hi');\n" +
@@ -927,6 +989,21 @@ describe("edit_file", () => {
         "```\n\n",
     );
     expect(await fs.readFile(file, "utf-8")).toContain("return 2;");
+  });
+
+  it("C-quotes a non-ASCII file name in the diff's ---/+++ lines", async () => {
+    const named = path.join(dir, "\u00e9.txt");
+    await fs.writeFile(named, "a\n");
+    const text = textOf(
+      await call(client, "edit_file", {
+        path: named,
+        edits: [{ oldText: "a", newText: "b" }],
+      }),
+    );
+    expect(text).toContain(`Index: ${named}\n`);
+    expect(text).toMatch(/^--- ".*\\303\\251\.txt"\toriginal$/m);
+    expect(text).toMatch(/^\+\+\+ ".*\\303\\251\.txt"\tmodified$/m);
+    expect(await fs.readFile(named, "utf-8")).toBe("b\n");
   });
 
   it("leaves the file alone on a dry run", async () => {

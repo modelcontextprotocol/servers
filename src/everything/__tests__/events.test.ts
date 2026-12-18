@@ -161,14 +161,14 @@ describe("discovery", () => {
     ).rejects.toMatchObject({ code: -32601 });
   });
 
-  it("offers no webhook delivery: events/subscribe and events/unsubscribe are not served", async () => {
+  it("offers no webhook delivery without a principal: events/subscribe and events/unsubscribe are Forbidden", async () => {
     const session = await raw();
     const params = { name: "clock-tick", arguments: {} };
     expect(await errorOf(session, "events/subscribe", params)).toMatchObject({
-      code: -32601,
+      code: -32024,
     });
     expect(await errorOf(session, "events/unsubscribe", params)).toMatchObject({
-      code: -32601,
+      code: -32024,
     });
   });
 });

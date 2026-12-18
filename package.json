@@ -68,7 +68,7 @@
     "mcp-server-diff": "3.0.0",
     "prettier": "3.8.4",
     "proper-lockfile": "^4.1.2",
-    "semver": "^7.8.4",
+    "semver": "^7.8.6",
     "typescript-eslint": "^8.71.0",
     "yaml": "^2.9.0"
   },
@@ -84,6 +84,7 @@
     "source-map-js": "^1.2.2",
     "minimatch": "^11.0.8",
     "cross-spawn@^6": "^6.0.8",
-    "cross-spawn@^7": "^7.1.1"
+    "cross-spawn@^7": "^7.1.1",
+    "semver@^5": "^5.7.3"
   }
 }

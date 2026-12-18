@@ -236,7 +236,10 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                     "time": {
                         "type": "string",
                         "title": "Time",
-                        "description": "Time to convert in 24-hour format (HH:MM)",
+                        "description": (
+                            "Time to convert in 24-hour format: HH:MM, HH:MM:SS "
+                            "or HH:MM:SS.ffffff (1 to 6 fractional digits)"
+                        ),
                     },
                     "target_timezone": {
                         "type": "string",
@@ -247,6 +250,18 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                             f"server's local timezone, '{local_tz}', when omitted."
                         ),
                         "default": local_tz,
+                    },
+                    "date": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "title": "Date",
+                        "description": (
+                            "Calendar date of the time in the source timezone, "
+                            "as YYYY-MM-DD (e.g., '2027-03-15'). Optional: "
+                            "defaults to the current date in the source timezone "
+                            "when omitted. Set it when the time is on another "
+                            "day, since UTC offsets change with daylight saving."
+                        ),
+                        "default": None,
                     },
                 },
                 "required": ["time"],
@@ -892,6 +907,134 @@ async def test_convert_time_offsets(
     assert result["time_difference"] == difference
 
 
+@pytest.mark.parametrize(
+    "time,source_dt,target_dt",
+    [
+        # Unchanged: HH:MM, and whole seconds, carry no fraction.
+        ("07:15", "2027-03-15T07:15:00+00:00", "2027-03-15T16:15:00+09:00"),
+        ("07:15:42", "2027-03-15T07:15:42+00:00", "2027-03-15T16:15:42+09:00"),
+        ("07:15:42.000", "2027-03-15T07:15:42+00:00", "2027-03-15T16:15:42+09:00"),
+        # Milliseconds when that is exact, however many digits were given.
+        (
+            "07:15:42.125",
+            "2027-03-15T07:15:42.125+00:00",
+            "2027-03-15T16:15:42.125+09:00",
+        ),
+        (
+            "07:15:42.5",
+            "2027-03-15T07:15:42.500+00:00",
+            "2027-03-15T16:15:42.500+09:00",
+        ),
+        # Microseconds otherwise.
+        (
+            "07:15:42.125001",
+            "2027-03-15T07:15:42.125001+00:00",
+            "2027-03-15T16:15:42.125001+09:00",
+        ),
+        # Past midnight, the target is on the day after the source date.
+        ("20:15", "2027-03-15T20:15:00+00:00", "2027-03-16T05:15:00+09:00"),
+        ("20:15:42", "2027-03-15T20:15:42+00:00", "2027-03-16T05:15:42+09:00"),
+        (
+            "20:15:42.125",
+            "2027-03-15T20:15:42.125+00:00",
+            "2027-03-16T05:15:42.125+09:00",
+        ),
+    ],
+)
+async def test_convert_time_keeps_seconds_and_fractions(
+    time: str, source_dt: str, target_dt: str
+) -> None:
+    # #5929
+    async with connected() as session:
+        with frozen_at("2027-03-15 12:00:00+00:00"):
+            result = await call_json(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": "UTC",
+                    "time": time,
+                    "target_timezone": "Asia/Tokyo",
+                },
+            )
+    assert result["source"]["datetime"] == source_dt
+    assert result["target"]["datetime"] == target_dt
+
+
+async def test_convert_time_keeps_fractions_in_both_occurrences() -> None:
+    async with connected() as session:
+        with frozen_at("2024-11-03 12:00:00+00:00"):
+            result = await call_json(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": "America/New_York",
+                    "time": "01:30:42.125",
+                    "target_timezone": "UTC",
+                },
+            )
+    assert result["source"]["datetime"] == "2024-11-03T01:30:42.125-04:00"
+    assert result["target"]["datetime"] == "2024-11-03T05:30:42.125+00:00"
+    later = result["later_occurrence"]
+    assert later["source"]["datetime"] == "2024-11-03T01:30:42.125-05:00"
+    assert later["target"]["datetime"] == "2024-11-03T06:30:42.125+00:00"
+    assert "first at 2024-11-03T01:30:42.125-04:00" in later["note"]
+
+
+@pytest.mark.parametrize(
+    "time,exists",
+    [
+        ("01:59:59.999999", True),
+        ("02:00:00.000001", False),
+        ("02:59:59.999999", False),
+        ("03:00:00.000001", True),
+    ],
+)
+async def test_convert_time_skipped_hour_to_the_microsecond(
+    time: str, exists: bool
+) -> None:
+    # 02:00 to 03:00 is skipped in New York on 2024-03-10.
+    async with connected() as session:
+        with frozen_at("2024-03-10 12:00:00+00:00"):
+            result = await call(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": "America/New_York",
+                    "time": time,
+                    "target_timezone": "UTC",
+                },
+            )
+    if exists:
+        source = result["structuredContent"]["source"]["datetime"]
+        assert source.startswith(f"2024-03-10T{time}-0")
+    else:
+        assert result == tool_error(
+            "convert_time",
+            f"Invalid time: {time} does not exist in America/New_York on "
+            "2024-03-10 (skipped by a clock change)",
+        )
+
+
+async def test_convert_time_gap_check_is_exact_on_a_far_date() -> None:
+    # A float timestamp cannot hold microseconds this far from 1970, so a gap
+    # check through one reports times that exist as skipped. The year is not
+    # later because Windows' `fromtimestamp()`, which `frozen_at` uses, stops
+    # at the year 3000.
+    async with connected() as session:
+        with frozen_at("2999-06-15 12:00:00+00:00"):
+            for time in ("12:34:56.123457", "12:34:56.789013", "12:34:56.999999"):
+                result = await call_json(
+                    session,
+                    "convert_time",
+                    {
+                        "source_timezone": "Asia/Tokyo",
+                        "time": time,
+                        "target_timezone": "UTC",
+                    },
+                )
+                assert result["source"]["datetime"] == f"2999-06-15T{time}+09:00"
+
+
 async def test_convert_time_anchors_to_today_in_the_source_timezone() -> None:
     # The date is "now" in the SOURCE timezone, not in UTC or the local zone.
     # At 2024-01-01 20:00 UTC it is already Jan 2 in Tokyo.
@@ -909,6 +1052,261 @@ async def test_convert_time_anchors_to_today_in_the_source_timezone() -> None:
     assert result["source"]["datetime"] == "2024-01-02T09:00:00+09:00"
     assert result["source"]["day_of_week"] == "Tuesday"
     assert result["target"]["datetime"] == "2024-01-02T00:00:00+00:00"
+
+
+# The optional source date (#5914). Time stays frozen on 2024-01-01 in each of
+# these, so a date that was ignored would show up as 2024-01-01 in the result.
+
+
+async def convert_on(date: str | None, source: str, time: str, target: str) -> Any:
+    """Call convert_time with a `date`, with today frozen at 2024-01-01."""
+    async with connected() as session:
+        with frozen_at("2024-01-01 12:00:00+00:00"):
+            return await call(
+                session,
+                "convert_time",
+                {
+                    "source_timezone": source,
+                    "time": time,
+                    "target_timezone": target,
+                    "date": date,
+                },
+            )
+
+
+@pytest.mark.parametrize(
+    "date,source_dt,source_dst,target_dt,difference",
+    [
+        # New York has changed to summer time and London has not yet.
+        (
+            "2027-03-15",
+            "2027-03-15T09:30:00-04:00",
+            True,
+            "2027-03-15T13:30:00+00:00",
+            "+4.0h",
+        ),
+        # The control, two days earlier: neither has changed.
+        (
+            "2027-03-13",
+            "2027-03-13T09:30:00-05:00",
+            False,
+            "2027-03-13T14:30:00+00:00",
+            "+5.0h",
+        ),
+        # An explicit null is the same as leaving the argument out: today.
+        (
+            None,
+            "2024-01-01T09:30:00-05:00",
+            False,
+            "2024-01-01T14:30:00+00:00",
+            "+5.0h",
+        ),
+    ],
+)
+async def test_convert_time_uses_the_offsets_of_the_given_date(
+    date: str | None,
+    source_dt: str,
+    source_dst: bool,
+    target_dt: str,
+    difference: str,
+) -> None:
+    result = await convert_on(date, "America/New_York", "09:30", "Europe/London")
+    assert result["isError"] is False, result
+    data = result["structuredContent"]
+    assert data["source"]["datetime"] == source_dt
+    assert data["source"]["is_dst"] is source_dst
+    assert data["target"]["datetime"] == target_dt
+    assert data["target"]["is_dst"] is False
+    assert data["time_difference"] == difference
+
+
+async def test_convert_time_date_is_the_source_calendar_date() -> None:
+    # 09:00 on the 15th in Tokyo is still the 14th in New York.
+    result = await convert_on("2027-03-15", "Asia/Tokyo", "09:00", "America/New_York")
+    data = result["structuredContent"]
+    assert data["source"]["datetime"] == "2027-03-15T09:00:00+09:00"
+    assert data["source"]["day_of_week"] == "Monday"
+    assert data["target"]["datetime"] == "2027-03-14T20:00:00-04:00"
+    assert data["target"]["day_of_week"] == "Sunday"
+
+
+@pytest.mark.parametrize(
+    "date,source,time",
+    [
+        ("2027-03-14", "America/New_York", "02:30"),
+        # Samoa skipped the whole of 2011-12-30 by crossing the date line.
+        ("2011-12-30", "Pacific/Apia", "12:00"),
+    ],
+)
+async def test_convert_time_rejects_a_time_skipped_on_the_given_date(
+    date: str, source: str, time: str
+) -> None:
+    assert await convert_on(date, source, time, "UTC") == tool_error(
+        "convert_time",
+        f"Invalid time: {time} does not exist in {source} on {date} "
+        "(skipped by a clock change)",
+    )
+
+
+async def test_convert_time_reports_a_time_repeated_on_the_given_date() -> None:
+    result = await convert_on("2027-11-07", "America/New_York", "01:30", "UTC")
+    data = result["structuredContent"]
+    assert data["source"]["datetime"] == "2027-11-07T01:30:00-04:00"
+    assert data["target"]["datetime"] == "2027-11-07T05:30:00+00:00"
+    later = data["later_occurrence"]
+    assert later["source"]["datetime"] == "2027-11-07T01:30:00-05:00"
+    assert later["target"]["datetime"] == "2027-11-07T06:30:00+00:00"
+    assert "occurs twice in America/New_York on 2027-11-07" in later["note"]
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "",
+        "tomorrow",
+        "03/15/2027",
+        # Forms strptime or a newer date.fromisoformat would accept.
+        "2027-3-15",
+        "20270315",
+        "2027-W11-1",
+        "2027-03-15T00:00:00",
+        " 2027-03-15",
+        "2027-03-15\n",
+        "\uff12\uff10\uff12\uff17-03-15",
+        # The right shape, but not on the calendar.
+        "2027-02-29",
+        "2027-13-01",
+        "0000-01-01",
+    ],
+)
+async def test_convert_time_rejects_bad_dates(date: str) -> None:
+    assert await convert_on(date, "UTC", "12:00", "UTC") == tool_error(
+        "convert_time",
+        f"Invalid date: {date!r} is not a calendar date. Expected YYYY-MM-DD",
+    )
+
+
+async def test_convert_time_accepts_a_leap_day() -> None:
+    result = await convert_on("2028-02-29", "UTC", "12:00", "UTC")
+    assert (
+        result["structuredContent"]["source"]["datetime"] == "2028-02-29T12:00:00+00:00"
+    )
+
+
+async def test_convert_time_rejects_a_date_that_is_not_a_string() -> None:
+    async with connected() as session:
+        result = await call(
+            session, "convert_time", {"time": "12:00", "date": 20270315}
+        )
+    assert_validation_error(
+        result, "convert_time", "date\n  Input should be a valid string"
+    )
+
+
+async def test_convert_time_checks_zones_then_time_then_date() -> None:
+    result = await convert_on("nope", "Bad/Zone", "nope", "UTC")
+    assert "Invalid timezone: 'Bad/Zone'" in result["content"][0]["text"]
+    result = await convert_on("nope", "UTC", "nope", "UTC")
+    assert "Invalid time format" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    "date,source,time,target",
+    [
+        # The instant is outside datetime's range in UTC.
+        ("0001-01-01", "Asia/Tokyo", "00:00", "UTC"),
+        ("9999-12-31", "America/New_York", "23:59", "UTC"),
+        # It is in range in UTC, and outside it in the target zone.
+        ("0001-01-01", "UTC", "00:00", "America/New_York"),
+        ("9999-12-31", "UTC", "23:59", "Asia/Tokyo"),
+        # Converting to the same zone still goes through UTC.
+        ("9999-12-31", "America/New_York", "23:59", "America/New_York"),
+    ],
+)
+async def test_convert_time_rejects_a_date_converting_out_of_range(
+    date: str, source: str, time: str, target: str
+) -> None:
+    assert await convert_on(date, source, time, target) == tool_error(
+        "convert_time",
+        f"Invalid date: {time} on {date} in {source} cannot be converted to "
+        f"{target} (years 1 to 9999 are supported)",
+    )
+
+
+@pytest.mark.parametrize("date", ["0001-01-01", "9999-12-31"])
+async def test_convert_time_accepts_the_ends_of_the_range(date: str) -> None:
+    # is_dst looks for the neighbouring periods past either end of the range.
+    result = await convert_on(date, "Europe/London", "12:00", "Europe/Dublin")
+    assert result["isError"] is False, result
+    assert result["structuredContent"]["source"]["datetime"].startswith(date)
+
+
+# A given date together with seconds and fractions (#5914 with #5929).
+
+
+@pytest.mark.parametrize(
+    "date,source,time,source_dt,target_dt",
+    [
+        (
+            "2027-03-15",
+            "America/New_York",
+            "09:30:15.125",
+            "2027-03-15T09:30:15.125-04:00",
+            "2027-03-15T13:30:15.125+00:00",
+        ),
+        # The last microsecond before the skipped hour.
+        (
+            "2027-03-14",
+            "America/New_York",
+            "01:59:59.999999",
+            "2027-03-14T01:59:59.999999-05:00",
+            "2027-03-14T06:59:59.999999+00:00",
+        ),
+        # Too far from 1970 for a float timestamp to hold the microseconds.
+        (
+            "9998-07-01",
+            "Asia/Tokyo",
+            "12:34:56.123457",
+            "9998-07-01T12:34:56.123457+09:00",
+            "9998-07-01T03:34:56.123457+00:00",
+        ),
+        # The last instant `datetime` can hold.
+        (
+            "9999-12-31",
+            "UTC",
+            "23:59:59.999999",
+            "9999-12-31T23:59:59.999999+00:00",
+            "9999-12-31T23:59:59.999999+00:00",
+        ),
+    ],
+)
+async def test_convert_time_keeps_fractions_on_a_given_date(
+    date: str, source: str, time: str, source_dt: str, target_dt: str
+) -> None:
+    result = await convert_on(date, source, time, "UTC")
+    assert result["isError"] is False, result
+    assert result["structuredContent"]["source"]["datetime"] == source_dt
+    assert result["structuredContent"]["target"]["datetime"] == target_dt
+
+
+async def test_convert_time_rejects_a_fraction_skipped_on_the_given_date() -> None:
+    result = await convert_on(
+        "2027-03-14", "America/New_York", "02:59:59.999999", "UTC"
+    )
+    assert result == tool_error(
+        "convert_time",
+        "Invalid time: 02:59:59.999999 does not exist in America/New_York on "
+        "2027-03-14 (skipped by a clock change)",
+    )
+
+
+async def test_convert_time_keeps_fractions_repeated_on_the_given_date() -> None:
+    result = await convert_on("2027-11-07", "America/New_York", "01:30:15.5", "UTC")
+    data = result["structuredContent"]
+    assert data["target"]["datetime"] == "2027-11-07T05:30:15.500+00:00"
+    later = data["later_occurrence"]
+    assert later["source"]["datetime"] == "2027-11-07T01:30:15.500-05:00"
+    assert later["target"]["datetime"] == "2027-11-07T06:30:15.500+00:00"
 
 
 async def test_convert_time_into_a_nonexistent_local_time() -> None:
@@ -1191,7 +1589,25 @@ async def test_convert_time_argument_errors(
 
 @pytest.mark.parametrize(
     "time",
-    ["25:00", "12:60", "24:00", "", "noon", "12", "12:00:00", "12:00 PM", "-1:00"],
+    [
+        "25:00",
+        "12:60",
+        "24:00",
+        "",
+        "noon",
+        "12",
+        "12:00 PM",
+        "-1:00",
+        # Seconds and fractions (#5929). A seventh digit is refused rather than
+        # silently cut, and so is a leap second, which `datetime` cannot hold.
+        "12:00:60",
+        "12:00:",
+        "12:00:00.",
+        "12:00:00.1234567",
+        "12:00:00,125",
+        "12:00.5",
+        "12:00:00Z",
+    ],
 )
 async def test_convert_time_rejects_bad_time_strings(time: str) -> None:
     async with connected() as session:
@@ -1201,7 +1617,9 @@ async def test_convert_time_rejects_bad_time_strings(time: str) -> None:
             {"source_timezone": "UTC", "time": time, "target_timezone": "UTC"},
         )
     assert result == tool_error(
-        "convert_time", "Invalid time format. Expected HH:MM [24-hour format]"
+        "convert_time",
+        "Invalid time format. Expected HH:MM, HH:MM:SS or HH:MM:SS.ffffff "
+        "(1 to 6 fractional digits) [24-hour format]",
     )
 
 

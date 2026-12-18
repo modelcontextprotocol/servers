@@ -1,6 +1,6 @@
 {
   "name": "@modelcontextprotocol/server-memory",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "description": "MCP server for enabling memory for Claude through a knowledge graph",
   "license": "SEE LICENSE IN LICENSE",
   "mcpName": "io.github.modelcontextprotocol/server-memory",
@@ -42,9 +42,9 @@
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.3.1",
     "@types/node": "^24",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@vitest/coverage-v8": "^5.1.2",
     "shx": "^0.4.0",
     "typescript": "^5.8.2",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }

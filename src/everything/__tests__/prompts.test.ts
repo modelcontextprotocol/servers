@@ -5,6 +5,7 @@
  * `{resourceId}` variable.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ProtocolErrorCode } from "@modelcontextprotocol/server";
 import { connect, connectModern, textOf, type Session } from "./harness.js";
 import {
   RESOURCE_TYPE_BLOB,
@@ -116,27 +117,52 @@ describe("resource-prompt", () => {
       },
     });
   });
+});
 
-  it("rejects an unknown resource type", async () => {
+/**
+ * A value the handler itself rejects is the client's mistake, so it is
+ * answered with -32602 (Invalid params), as an unknown prompt and a missing
+ * argument are, and not with the -32603 a plain Error becomes (#5855). Checked
+ * in both eras, since each is served by its own code path.
+ */
+describe.each([
+  ["2025-era", connect],
+  ["2026-07-28", connectModern],
+])("resource-prompt argument errors (%s)", (_era, open) => {
+  let opened: Session;
+
+  beforeEach(async () => {
+    opened = await open();
+  });
+
+  afterEach(async () => {
+    await opened.close();
+  });
+
+  it("rejects an unknown resource type as invalid params", async () => {
     await expect(
-      session.client.getPrompt({
+      opened.client.getPrompt({
         name: "resource-prompt",
         arguments: { resourceType: "Video", resourceId: "1" },
       }),
-    ).rejects.toThrow("Invalid resourceType: Video. Must be Text or Blob.");
+    ).rejects.toMatchObject({
+      code: ProtocolErrorCode.InvalidParams,
+      message: "Invalid resourceType: Video. Must be Text or Blob.",
+    });
   });
 
   it.each(["0", "-3", "1.5", "abc"])(
-    "rejects resource id %s",
+    "rejects resource id %s as invalid params",
     async (resourceId) => {
       await expect(
-        session.client.getPrompt({
+        opened.client.getPrompt({
           name: "resource-prompt",
           arguments: { resourceType: "Text", resourceId },
         }),
-      ).rejects.toThrow(
-        `Invalid resourceId: ${resourceId}. Must be a finite positive integer.`,
-      );
+      ).rejects.toMatchObject({
+        code: ProtocolErrorCode.InvalidParams,
+        message: `Invalid resourceId: ${resourceId}. Must be a finite positive integer.`,
+      });
     },
   );
 });

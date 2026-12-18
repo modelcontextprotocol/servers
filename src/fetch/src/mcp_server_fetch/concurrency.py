@@ -9,7 +9,9 @@
 # waits for a slot, and the wait counts against the page's deadline
 # (`simplify.DEADLINE_SECONDS`), so a page that gets no slot in time fails
 # with a tool error saying the server is busy. Fetches that simplify nothing
-# (raw, Markdown, JSON, plain text) take no slot.
+# (raw, Markdown, JSON, plain text) take no slot. A cancelled fetch gives its
+# slot back once its thread has ended (#5838): when its process has been
+# killed, or the one-time Node.js probe it was running is done.
 #
 # It is configured as the timeout is (`timeout.py`): the
 # `FETCH_MAX_CONCURRENT_EXTRACTIONS` environment variable, which

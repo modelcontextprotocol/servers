@@ -5,7 +5,12 @@
 // transport (#4854), and holding the allow-list in this closure rather than in
 // a module global lets two instances coexist in one process.
 import { McpServer } from "@modelcontextprotocol/server";
-import type { Root } from "@modelcontextprotocol/server";
+import type {
+  CallToolResult,
+  InputRequiredResult,
+  Root,
+  ServerContext,
+} from "@modelcontextprotocol/server";
 import path from "path";
 import { pathToFileURL } from "url";
 import { z } from "zod";
@@ -24,16 +29,24 @@ import {
   createDirectory,
   moveFile,
   copyFile,
+  findDeletable,
+  deleteEntry,
   searchFilesWithValidation,
   isExcludedPath,
   applyFileEdits,
   tailFile,
   headFile,
   listValidatedDirectory,
-  validateListedEntry,
+  statListedEntry,
   createEntryBudget,
 } from "./lib.js";
 import { registerFileResources } from "./file-resources.js";
+import {
+  canAskUser,
+  confirmDelete,
+  deleteStateCodec,
+  takeAnswer,
+} from "./confirm-delete.js";
 import {
   describeReadOnlyDirectories,
   NO_READ_ONLY_DIRECTORIES,
@@ -83,6 +96,67 @@ const ReadTextFileArgsSchema = z.object({
     .optional()
     .describe("If provided, returns only the first N lines of the file"),
 });
+
+/**
+ * The MIME types read_media_file reports, by lowercase extension. The contents
+ * are never sniffed: any other extension is application/octet-stream. image/*
+ * and audio/* types become image/audio content blocks, the rest embedded
+ * resources. A type is the registered one, or the de facto one where that is
+ * what clients recognize. Extensions that file-resources.ts also lists have the
+ * same type there.
+ */
+const MEDIA_FILE_MIME_TYPES: Readonly<Record<string, string>> = {
+  // Images
+  ".apng": "image/apng",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".jxl": "image/jxl",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".webp": "image/webp",
+  // Audio
+  ".aac": "audio/aac",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
+  ".mid": "audio/midi",
+  ".midi": "audio/midi",
+  ".mp3": "audio/mpeg",
+  ".oga": "audio/ogg",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg", // Opus in an Ogg container (RFC 7845)
+  ".wav": "audio/wav",
+  // Video, which has no content block type of its own
+  ".mov": "video/quicktime",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  // Documents and archives
+  ".docx":
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".gz": "application/gzip",
+  ".pdf": "application/pdf",
+  ".pptx":
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".zip": "application/zip",
+  // Text
+  ".csv": "text/csv",
+  ".htm": "text/html",
+  ".html": "text/html",
+  ".json": "application/json",
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".xml": "application/xml",
+};
 
 const ReadMediaFileArgsSchema = z.object({
   path: pathArg("The image, audio or other file to read as base64"),
@@ -197,6 +271,14 @@ const CopyFileArgsSchema = z.object({
     .describe("Where to create the copy; nothing may exist there yet"),
 });
 
+const DeleteFileArgsSchema = z.object({
+  path: pathArg("The file to delete"),
+});
+
+const DeleteDirectoryArgsSchema = z.object({
+  path: pathArg("The empty directory to delete"),
+});
+
 const SearchFilesArgsSchema = z.object({
   path: pathArg("The directory to search under"),
   pattern: z
@@ -272,6 +354,12 @@ export interface ServerOptions {
    * since the other directories are writable.
    */
   readOnlyDirectories?: ReadOnlyDirectories;
+  /**
+   * Let the delete tools delete without asking when the client cannot be
+   * asked (`--allow-unconfirmed-delete`, #5723). Without it such a delete is
+   * refused. A client that supports form elicitation is asked either way.
+   */
+  allowUnconfirmedDelete?: boolean;
 }
 
 /**
@@ -298,10 +386,14 @@ export function createServer(
   // stale answer cannot undo a newer update, such as a revocation (#5097).
   let rootsGeneration = 0;
 
-  const server = new McpServer({
-    name: "secure-filesystem-server",
-    version: SERVER_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: "secure-filesystem-server",
+      version: SERVER_VERSION,
+    },
+    // Only the delete tools return a requestState (confirm-delete.ts).
+    { requestState: { verify: deleteStateCodec.verify } },
+  );
 
   // The barrier every tool call waits on, so a call that arrives while roots are
   // being fetched is checked against the roots that come back rather than the
@@ -403,7 +495,7 @@ export function createServer(
     {
       title: "Read File (Deprecated)",
       description:
-        "Read the complete contents of a file as text. DEPRECATED: Use read_text_file instead.",
+        "Read the complete contents of a file as UTF-8 text. DEPRECATED: Use read_text_file instead.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -422,11 +514,14 @@ export function createServer(
       title: "Read Text File",
       description:
         "Read the complete contents of a file from the file system as text. " +
-        "Handles various text encodings and provides detailed error messages " +
-        "if the file cannot be read. Use this tool when you need to examine " +
+        "Always decodes the file as UTF-8, whatever its extension or actual encoding: " +
+        "bytes that are not valid UTF-8 come back as the replacement character U+FFFD, " +
+        "not as an error. To get the exact bytes of a binary file or a file in another " +
+        "encoding, use read_media_file, which returns them as base64. " +
+        "Use this tool when you need to examine " +
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
-        "the last N lines of a file. Operates on the file as text regardless of extension. " +
+        "the last N lines of a file. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
@@ -445,9 +540,13 @@ export function createServer(
     {
       title: "Read Media File",
       description:
-        "Read a file and return it as a base64-encoded content block with its MIME type. " +
-        "Image and audio files are returned as image/audio content; any other file type is " +
-        "returned as an embedded resource. Only works within allowed directories.",
+        "Read a file and return its bytes as a base64-encoded content block with a MIME type. " +
+        "The type comes from the file extension alone; the contents are not inspected. " +
+        "Files with a common image or audio extension are returned as image/audio content. " +
+        "Any other file is returned as an embedded resource, as application/octet-stream " +
+        "when its extension is missing or not recognized. " +
+        "To read a UTF-8 text file as text, use read_text_file. " +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMediaFileArgsSchema.shape),
       outputSchema: jsonSchema2020({
         content: z.array(
@@ -483,20 +582,8 @@ export function createServer(
         "read",
       );
       const extension = path.extname(validPath).toLowerCase();
-      const mimeTypes: Record<string, string> = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".bmp": "image/bmp",
-        ".svg": "image/svg+xml",
-        ".mp3": "audio/mpeg",
-        ".wav": "audio/wav",
-        ".ogg": "audio/ogg",
-        ".flac": "audio/flac",
-      };
-      const mimeType = mimeTypes[extension] || "application/octet-stream";
+      const mimeType =
+        MEDIA_FILE_MIME_TYPES[extension] ?? "application/octet-stream";
       // Read through the anchored descriptor, as every read is (lib.ts).
       const data = await readFileContent(validPath, "base64");
 
@@ -648,7 +735,8 @@ export function createServer(
         "trailing whitespace is ignored (newText then takes the file's indentation). " +
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
-        "copy oldText from. Returns a git-style diff showing the changes made. " +
+        "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
+        "and left unchanged. Returns a git-style diff showing the changes made. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(EditFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
@@ -721,8 +809,9 @@ export function createServer(
         "List the files and directories directly inside a path, each marked [FILE] or [DIR]. " +
         "Use it to see what a directory contains; when you also need each entry's size or " +
         "want entries sorted by size, use list_directory_with_sizes instead, and for a " +
-        "recursive view use directory_tree. Returns one line per entry. Only works within " +
-        "allowed directories.",
+        "recursive view use directory_tree. Returns one line per entry. A symlink is marked " +
+        "[DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. " +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ListDirectoryArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -739,12 +828,20 @@ export function createServer(
         "read",
       );
       const entries = await listValidatedDirectory(validPath, false);
-      const formatted = entries
-        .map(
-          (entry) =>
-            `${entry.isDirectory() ? "[DIR]" : "[FILE]"} ${entry.name}`,
-        )
-        .join("\n");
+      // The listing types a link as a link, so only a link is resolved here, to
+      // label one that leads to an allowed directory [DIR] (#5743). Any other
+      // entry is labelled from the listing, with no filesystem call.
+      const lines = await Promise.all(
+        entries.map(async (entry) => {
+          const isDirectory =
+            entry.isDirectory() ||
+            (entry.isSymbolicLink() &&
+              (await statListedEntry(validPath, entry, allowedDirectories))
+                ?.isDirectory === true);
+          return `${isDirectory ? "[DIR]" : "[FILE]"} ${entry.name}`;
+        }),
+      );
+      const formatted = lines.join("\n");
       return {
         content: [{ type: "text" as const, text: formatted }],
         structuredContent: { content: formatted },
@@ -761,7 +858,8 @@ export function createServer(
         "marked [FILE] or [DIR], sorted by name or by size, largest first (sortBy). Use it " +
         "when sizes matter, such as finding the largest files; for names only, use " +
         "list_directory, which returns less text. Returns one line per entry, followed by " +
-        "the totals. Only works within allowed directories.",
+        "the totals. A symlink is marked [DIR] when it leads to a directory within the " +
+        "allowed directories, [FILE] otherwise. Only works within allowed directories.",
       inputSchema: jsonSchema2020(ListDirectoryWithSizesArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -788,34 +886,28 @@ export function createServer(
       };
       const detailedEntries = await Promise.all(
         entries.map(async (entry): Promise<SizedEntry> => {
-          try {
-            // Validate each entry, so a symlink whose target is outside the
-            // allowed directories is listed with no size rather than the
-            // target's; the size is then read from the resolved entry,
-            // anchored to its directory (lib.ts). An entry that is not a
-            // link is validated from the listing itself (#5825).
-            const validEntryPath = await validateListedEntry(
-              validPath,
-              entry,
-              allowedDirectories,
-            );
-            const stats = await getFileStats(validEntryPath);
-            return {
-              name: entry.name,
-              isDirectory: entry.isDirectory(),
-              size: stats.size,
-            };
-          } catch {
-            // The entry could not be stat'd (unreadable, a dangling symlink,
-            // removed since readdir, or outside the allowed directories).
-            // Its size is unknown, not 0: inventing one would list it as an
-            // empty file and count it in the total (#5190).
-            return {
-              name: entry.name,
-              isDirectory: entry.isDirectory(),
-              size: undefined,
-            };
-          }
+          // Each entry is validated, so a symlink whose target is outside the
+          // allowed directories is listed with no size rather than the
+          // target's; the size is then read from the resolved entry, anchored
+          // to its directory (lib.ts). An entry that is not a link is
+          // validated from the listing itself (#5825).
+          const stats = await statListedEntry(
+            validPath,
+            entry,
+            allowedDirectories,
+          );
+          return {
+            name: entry.name,
+            // A link that resolved is what it leads to, so one to an allowed
+            // directory is a directory (#5743). One that did not is [FILE],
+            // whatever its target is.
+            isDirectory: entry.isDirectory() || stats?.isDirectory === true,
+            // Undefined when the entry could not be stat'd (unreadable, a
+            // dangling symlink, removed since readdir, or outside the allowed
+            // directories). Its size is unknown, not 0: inventing one would
+            // list it as an empty file and count it in the total (#5190).
+            size: stats?.size,
+          };
         }),
       );
 
@@ -1040,6 +1132,83 @@ export function createServer(
         structuredContent: { content: text },
       };
     },
+  );
+
+  // delete_file and delete_directory (#5723). With a client that can be asked,
+  // the handler runs at least twice: once to return the question, and again
+  // when the answer arrives. Each run validates the path from scratch, so what
+  // is deleted was checked after the user answered, and confirmDelete accepts
+  // the answer only for the entry the user was asked about.
+  const deleteHandler =
+    (kind: "file" | "directory") =>
+    async (
+      args: { path: string },
+      ctx: ServerContext,
+    ): Promise<CallToolResult | InputRequiredResult> => {
+      const answer = takeAnswer(ctx);
+      const entry = await findDeletable(
+        args.path,
+        kind,
+        allowedDirectories,
+        readOnlyDirectories,
+      );
+      const question = await confirmDelete(
+        entry,
+        answer,
+        canAskUser(server, ctx, options.era ?? "legacy"),
+        options.allowUnconfirmedDelete === true,
+      );
+      if (question !== undefined) return question;
+      await deleteEntry(entry, readOnlyDirectories);
+      const text = `Successfully deleted ${kind} ${args.path}`;
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: { content: text },
+      };
+    };
+
+  server.registerTool(
+    "delete_file",
+    {
+      title: "Delete File",
+      description:
+        "Permanently delete one file; there is no trash and no undo. The user is asked to " +
+        "confirm first, and anything but a confirmation deletes nothing. If the client " +
+        "cannot ask the user, the delete is refused unless the server was started to allow it. " +
+        "Refuses a directory (use delete_directory) and a symbolic link, whose target is never " +
+        "deleted. Only works within allowed directories.",
+      inputSchema: jsonSchema2020(DeleteFileArgsSchema.shape),
+      outputSchema: jsonSchema2020({ content: z.string() }),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    },
+    deleteHandler("file"),
+  );
+
+  server.registerTool(
+    "delete_directory",
+    {
+      title: "Delete Directory",
+      description:
+        "Permanently delete one empty directory. A directory that holds anything, hidden files " +
+        "included, is refused: there is no recursive delete. The user is asked to confirm " +
+        "first, and anything but a confirmation deletes nothing. If the client cannot ask the " +
+        "user, the delete is refused unless the server was started to allow it. An allowed " +
+        "directory itself and a symbolic link are refused. Only works within allowed directories.",
+      inputSchema: jsonSchema2020(DeleteDirectoryArgsSchema.shape),
+      outputSchema: jsonSchema2020({ content: z.string() }),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: true,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    },
+    deleteHandler("directory"),
   );
 
   server.registerTool(

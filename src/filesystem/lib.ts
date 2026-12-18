@@ -1,3 +1,4 @@
+import { isUtf8 } from "buffer";
 import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
@@ -25,8 +26,10 @@ import {
   overwriteFileInDirectory,
   readDirectoryInPlace,
   readFileInDirectory,
+  removeEntryInDirectory,
   renameIntoDirectory,
   statInDirectory,
+  type DeletionIdentity,
 } from "./pinned-directory.js";
 
 // Type definitions
@@ -211,6 +214,45 @@ export async function validateListedEntry(
     throw new OutsideAllowedDirectoriesError(entryPath, allowedDirectories);
   }
   return entryPath;
+}
+
+// statfs `type` of a Linux SMB mount, in the kernel's linux/magic.h: SMB1, and
+// SMB2 and later.
+const CIFS_SUPER_MAGIC = 0xff534d42;
+const SMB2_SUPER_MAGIC = 0xfe534d42;
+
+/**
+ * Whether a listing of `directory` can type a symlink as a regular file, so
+ * that an entry typed as one still needs validatePath (#5910).
+ *
+ * A Linux SMB mount with the `mfsymlinks` option stores a link as a file of a
+ * special form. readdir takes its type from the server's attributes and
+ * reports a regular file; only lstat reads the file and reports a link. The
+ * mount option is not in the statfs result, so this is true on every SMB
+ * mount; without the option, full validation only costs time.
+ *
+ * Asked of the directory itself rather than once per walk, because a mount can
+ * sit anywhere below the walked directory. A directory whose type cannot be
+ * read is treated as one that hides links, except on a timeout, which rejects
+ * as every other timed-out call does.
+ */
+async function listsLinksAsFiles(directory: string): Promise<boolean> {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    const { type } = await withFsTimeout(
+      fs.statfs(directory),
+      "statfs",
+      directory,
+    );
+    return type === CIFS_SUPER_MAGIC || type === SMB2_SUPER_MAGIC;
+  } catch (error) {
+    if (error instanceof FsTimeoutError) {
+      throw error;
+    }
+    return true;
+  }
 }
 
 /**
@@ -550,10 +592,18 @@ async function anchorInAllowedDirectory(
  * path, so create_directory can mkdir -p it; a symlink whose target is
  * missing is named as broken (#5191); and a chain of symlinks too long to
  * follow is reported as a loop.
+ *
+ * With `refuseLink`, a path whose own last component is a symlink is refused
+ * instead of followed, wherever the link leads (#5723); links above it are
+ * still resolved. The last realpath then only supplies the on-disk spelling of
+ * that component, and only where it names the same entry of the same directory,
+ * so a link put there after the walk saw a file or a directory is not followed
+ * either.
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
+  refuseLink: boolean,
 ): Promise<string> {
   const anchor = await anchorInAllowedDirectory(
     absolutePath,
@@ -640,6 +690,22 @@ async function resolveUnicodeEquivalentPath(
 
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
+    if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
+      const directory = await realpathWithTimeout(path.dirname(currentPath));
+      const name = path.basename(currentPath);
+      const asWalked = path.join(directory, name);
+      if (!isInside(asWalked)) refuse();
+      // Differs from asWalked for another spelling of the entry (its letter
+      // case, or its normalization), or for a link that took its place.
+      const real = await realpathWithTimeout(asWalked).catch(() => asWalked);
+      const onDisk = path.basename(real);
+      return real !== asWalked &&
+        path.dirname(real) === directory &&
+        caseMatchKey(onDisk) === caseMatchKey(name) &&
+        (await namesOneEntry(directory, name, onDisk))
+        ? real
+        : asWalked;
+    }
     const realPath = await realpathWithTimeout(currentPath);
     if (!isInside(realPath)) refuse();
     return path.join(realPath, ...tail);
@@ -726,6 +792,11 @@ async function resolveUnicodeEquivalentPath(
       continue;
     }
 
+    if (refuseLink && part.via === undefined && pending.length === 0) {
+      throw new Error(
+        `Cannot delete: ${absolutePath} is a symbolic link. Neither the link nor its target was deleted`,
+      );
+    }
     hops += 1;
     if (hops > MAX_SYMLINK_HOPS) {
       throw Object.assign(
@@ -818,7 +889,10 @@ async function resolveUnicodeEquivalentPath(
 // the read-only directories, and is refused when the resolved path falls in
 // one, so a write tool cannot skip the check: the mode is required, and the
 // "write" overload does not compile without the list. A "move" (move_file's
-// two ends) is a write that is also refused when the path contains one.
+// two ends) is a write that is also refused when the path contains one. A
+// "delete" (#5723) is checked as a move is, and is also refused when the path
+// is itself a symlink: every other mode resolves one to its target, which is
+// the one thing a delete must never act on.
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
@@ -827,22 +901,30 @@ export async function validatePath(
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "write" | "move",
+  access: "write" | "move" | "delete",
   readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "read" | "write" | "move",
+  access: "read" | "write" | "move" | "delete",
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   // A path that is not valid UTF-8 text may name a different entry from the
   // one meant, as requested or once realpath has decoded it: refuse both.
   assertRepresentableRequestPath(requestedPath);
-  const resolved = await resolveAllowedPath(requestedPath, allowedDirectories);
+  const resolved = await resolveAllowedPath(
+    requestedPath,
+    allowedDirectories,
+    access === "delete",
+  );
   assertRepresentableRequestPath(resolved);
   if (access !== "read") {
-    await assertWritable(resolved, readOnlyDirectories, access);
+    await assertWritable(
+      resolved,
+      readOnlyDirectories,
+      access === "write" ? "write" : "move",
+    );
   }
   return resolved;
 }
@@ -852,6 +934,7 @@ export async function validatePath(
 async function resolveAllowedPath(
   requestedPath: string,
   allowedDirectories: readonly string[],
+  refuseLink: boolean,
 ): Promise<string> {
   const expandedPath = expandHome(requestedPath);
   // Do not silently reinterpret a Windows drive path as a relative POSIX path.
@@ -910,7 +993,11 @@ async function resolveAllowedPath(
   // and refuses one that leaves, so a symlink inside an allowed directory
   // cannot reach outside it (see resolveUnicodeEquivalentPath).
   try {
-    return await resolveUnicodeEquivalentPath(absolute, allowedDirectories);
+    return await resolveUnicodeEquivalentPath(
+      absolute,
+      allowedDirectories,
+      refuseLink,
+    );
   } catch (error) {
     // The allowed directory itself is gone, so no parent of the path exists.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -943,6 +1030,28 @@ export async function getFileStats(filePath: string): Promise<FileInfo> {
     // outside the allowed directories, that a write here also changes.
     hardLinks: stats.nlink,
   };
+}
+
+/**
+ * The metadata of an `entry` listed by listValidatedDirectory(validDirectory),
+ * following it when it is a link; undefined when the entry cannot be resolved
+ * or stat'd (a dangling link, one whose target is outside the allowed
+ * directories, an unreadable entry, one removed since the listing). The
+ * reasons are deliberately not told apart: which one it was would describe a
+ * link's target outside the allowed directories (#5743).
+ */
+export async function statListedEntry(
+  validDirectory: string,
+  entry: Dirent,
+  allowedDirectories: readonly string[],
+): Promise<FileInfo | undefined> {
+  try {
+    return await getFileStats(
+      await validateListedEntry(validDirectory, entry, allowedDirectories),
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function readFileContent(
@@ -1001,8 +1110,11 @@ export async function writeFileContent(
  *   the lstat and the open. Once the handle is verified, every write goes
  *   through it.
  *
- * The trade-off is crash-atomicity: a crash mid-write leaves a partly written
- * file, where the rename left either the old content or the new.
+ * The trade-off is atomicity: a crash mid-write leaves a file holding parts of
+ * the old and the new content, where the rename left one or the other. A write
+ * that fails without a crash, on a full disk say, is undone, and its error says
+ * whether the file still holds its original content (#5905; replaceContent in
+ * pinned-directory.ts).
  */
 async function overwriteInPlace(
   filePath: string,
@@ -1140,6 +1252,128 @@ export async function copyFile(
     throw error;
   }
   throw new Error(`Destination already exists: ${destinationPath}`);
+}
+
+/** An entry findDeletable has checked, as deleteEntry must still find it. */
+export interface DeletableEntry {
+  /** Where the entry really is, as validatePath resolved it. */
+  readonly path: string;
+  readonly kind: "file" | "directory";
+  readonly identity: DeletionIdentity;
+}
+
+/**
+ * Whether the directory at `directoryPath` is one of the allowed directories,
+ * by spelling or by identity, so another spelling of one (a different case, a
+ * symlink to it) counts too.
+ */
+async function isAllowedDirectory(
+  directoryPath: string,
+  identity: DeletionIdentity,
+  allowedDirectories: readonly string[],
+): Promise<boolean> {
+  for (const allowed of allowedDirectories) {
+    if (normalizePathFormat(allowed) === normalizePathFormat(directoryPath)) {
+      return true;
+    }
+    try {
+      const stats = await withFsTimeout(
+        fs.stat(allowed, { bigint: true }),
+        "stat",
+        allowed,
+      );
+      if (
+        stats.ino !== 0n &&
+        stats.dev === identity.dev &&
+        stats.ino === identity.ino
+      ) {
+        return true;
+      }
+    } catch (error) {
+      // One that is gone is not this directory. Any other failure leaves the
+      // question open, so the delete is refused.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return false;
+}
+
+/**
+ * Check everything about a delete that can be checked before the user is asked
+ * (#5723): `requestedPath` is inside the allowed directories and writable, is
+ * not itself a symlink, and is a regular file or, for `kind` "directory", an
+ * empty directory that is not an allowed one. Nothing is changed. The entry
+ * returned is what deleteEntry is to delete, or to refuse if it changed.
+ */
+export async function findDeletable(
+  requestedPath: string,
+  kind: DeletableEntry["kind"],
+  allowedDirectories: readonly string[],
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<DeletableEntry> {
+  const entryPath = await validatePath(
+    requestedPath,
+    allowedDirectories,
+    "delete",
+    readOnlyDirectories,
+  );
+  const stats = await withFsTimeout(
+    fs.lstat(entryPath, { bigint: true }),
+    "lstat",
+    entryPath,
+  );
+  const { dev, ino, birthtimeNs } = stats;
+  const entry = { path: entryPath, kind, identity: { dev, ino, birthtimeNs } };
+  if (kind === "file") {
+    if (stats.isDirectory()) {
+      throw new Error(
+        `Cannot delete: ${entryPath} is a directory. delete_file deletes one file; delete_directory deletes an empty directory`,
+      );
+    }
+    if (!stats.isFile()) {
+      throw new Error(`Cannot delete: not a regular file: ${entryPath}`);
+    }
+    return entry;
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`Cannot delete: not a directory: ${entryPath}`);
+  }
+  if (await isAllowedDirectory(entryPath, entry.identity, allowedDirectories)) {
+    throw new Error(
+      `Cannot delete: ${entryPath} is an allowed directory of this server`,
+    );
+  }
+  const entries = await listValidatedDirectory(entryPath, false);
+  if (entries.length > 0) throw notEmptyError(entryPath);
+  return entry;
+}
+
+function notEmptyError(directoryPath: string): Error {
+  return new Error(
+    `Cannot delete: directory is not empty: ${directoryPath}. delete_directory deletes only an empty directory; list_directory shows what it holds`,
+  );
+}
+
+/** Delete the entry findDeletable returned (see pinned-directory.ts). */
+export async function deleteEntry(
+  entry: DeletableEntry,
+  readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
+): Promise<void> {
+  try {
+    removeEntryInDirectory(
+      entry.path,
+      entry.kind,
+      entry.identity,
+      readOnlyDirectories.identities,
+    );
+  } catch (error) {
+    // Filled since it was checked. POSIX allows either code.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOTEMPTY" || code === "EEXIST") {
+      throw notEmptyError(entry.path);
+    }
+    throw error;
+  }
 }
 
 // File Editing Functions
@@ -1477,6 +1711,27 @@ export function describeEditMismatch(
 const editsInProgress = new Map<string, Promise<unknown>>();
 
 /**
+ * The text of a file about to be edited, refusing bytes that are not valid
+ * UTF-8 (#5837). The whole file is written back from this text, and decoding
+ * turns every invalid byte into U+FFFD, so an edit to one line would destroy
+ * the others, with nothing in the diff to show it. The bytes are checked
+ * rather than the text, so a file that really contains U+FFFD still edits.
+ * A byte order mark stays in the text, so it is written back with the rest.
+ */
+function decodeForEdit(bytes: Buffer, filePath: string): string {
+  if (!isUtf8(bytes)) {
+    throw new Error(
+      `Cannot edit ${filePath}: the file is not valid UTF-8 text. ` +
+        "No changes were made. Do not rewrite the file from what " +
+        "read_text_file returns: the bytes that are not valid UTF-8 are " +
+        "already replaced with U+FFFD there. Convert the file to UTF-8 first, " +
+        "or edit it with a program that supports its encoding.",
+    );
+  }
+  return bytes.toString("utf-8");
+}
+
+/**
  * Apply `edits` to the file at `filePath` and return the diff. Calls on one
  * path in this process run one after the other, each on the file as the one
  * before left it; a write by another process between this call's read and
@@ -1517,7 +1772,7 @@ async function applyFileEditsInTurn(
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
   const rawBytes = await readFileInDirectory(filePath);
-  const rawContent = rawBytes.toString("utf-8");
+  const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
   const content = normalizeLineEndings(rawContent);
@@ -1645,12 +1900,18 @@ async function applyFileEditsInTurn(
   return formattedDiff;
 }
 
-// Memory-efficient implementation to get the last N lines of a file
+// How many bytes headFile and tailFile read per call. Both do work linear in
+// the bytes they read: each pass looks only at the bytes that call returned,
+// never back over what came before, so a file with long lines (or none at
+// all) costs time proportional to its size rather than to its square.
+const LINE_READ_CHUNK_SIZE = 64 * 1024;
+
+// The last N lines of a file, read backwards from its end in chunks until the
+// start of the first of those lines is in hand.
 export async function tailFile(
   filePath: string,
   numLines: number,
 ): Promise<string> {
-  const CHUNK_SIZE = 1024; // Read 1KB at a time
   // Open file for reading; its size is the opened file's.
   const fileHandle = await openFileForReading(filePath);
   try {
@@ -1658,9 +1919,12 @@ export async function tailFile(
     // Zero lines is an empty result; slice(-0) below would return every line.
     if (fileSize === 0 || numLines === 0) return "";
 
+    // Collected last chunk first and reversed once at the end: inserting each
+    // chunk at the front instead would move every chunk already held, which
+    // is quadratic in the number of chunks.
     const chunks: Buffer[] = [];
     let position = fileSize;
-    const chunk = Buffer.alloc(CHUNK_SIZE);
+    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     let newlinesFound = 0;
     // A final newline ends the last line rather than starting an empty one,
     // so it is not one of the N line breaks the loop needs to see. Set from
@@ -1670,7 +1934,7 @@ export async function tailFile(
     // Read chunks from the end of the file until the start of the first of
     // the last N lines is in hand
     while (position > 0 && newlinesFound < newlinesNeeded) {
-      const size = Math.min(CHUNK_SIZE, position);
+      const size = Math.min(LINE_READ_CHUNK_SIZE, position);
       const atEnd = position === fileSize;
       position -= size;
 
@@ -1679,11 +1943,17 @@ export async function tailFile(
 
       const readData = Buffer.from(chunk.subarray(0, bytesRead));
       if (atEnd && readData[bytesRead - 1] === 0x0a) newlinesNeeded++;
-      chunks.unshift(readData);
-      for (const byte of readData) {
-        if (byte === 0x0a) newlinesFound++;
+      chunks.push(readData);
+      // Count the line breaks in this chunk only.
+      for (
+        let at = readData.indexOf(0x0a);
+        at !== -1;
+        at = readData.indexOf(0x0a, at + 1)
+      ) {
+        newlinesFound++;
       }
     }
+    chunks.reverse();
 
     // Drop one trailing newline so it does not count as an empty last line,
     // and so the result ends the way headFile's does: without one.
@@ -1696,7 +1966,8 @@ export async function tailFile(
   }
 }
 
-// New function to get the first N lines of a file
+// The first N lines of a file, read forwards in chunks until N lines are in
+// hand or the file ends.
 export async function headFile(
   filePath: string,
   numLines: number,
@@ -1704,9 +1975,12 @@ export async function headFile(
   const fileHandle = await openFileForReading(filePath);
   try {
     const lines: string[] = [];
-    let buffer = "";
+    // The start of a line whose "\n" has not been read yet. Each chunk's text
+    // is appended to it, and only that chunk's text is searched for a line
+    // break, so a line that spans many chunks is never rescanned.
+    let partial = "";
     let bytesRead = 0;
-    const chunk = Buffer.alloc(1024); // 1KB buffer
+    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     const decoder = new StringDecoder("utf-8");
 
     // Read chunks and count lines until we have enough or reach EOF
@@ -1714,28 +1988,30 @@ export async function headFile(
       const result = await fileHandle.read(chunk, 0, chunk.length, bytesRead);
       if (result.bytesRead === 0) break; // End of file
       bytesRead += result.bytesRead;
-      buffer += decoder.write(chunk.subarray(0, result.bytesRead));
+      const text = decoder.write(chunk.subarray(0, result.bytesRead));
 
-      const newLineIndex = buffer.lastIndexOf("\n");
-      if (newLineIndex !== -1) {
-        const completeLines = buffer.slice(0, newLineIndex).split("\n");
-        buffer = buffer.slice(newLineIndex + 1);
-        for (const line of completeLines) {
-          // Each of these lines ended in "\n"; drop the "\r" of a CRLF ending
-          // so head normalizes line endings the way tailFile does. A "\r"
-          // whose "\n" is still in the next chunk stays in the buffer until
-          // that "\n" arrives, so a pair split across chunks is handled too.
-          lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
-          if (lines.length >= numLines) break;
-        }
+      let lineStart = 0;
+      let newLineIndex = text.indexOf("\n");
+      while (newLineIndex !== -1) {
+        const line = partial + text.slice(lineStart, newLineIndex);
+        partial = "";
+        // Each of these lines ended in "\n"; drop the "\r" of a CRLF ending
+        // so head normalizes line endings the way tailFile does. A "\r"
+        // whose "\n" is still in the next chunk stays in `partial` until
+        // that "\n" arrives, so a pair split across chunks is handled too.
+        lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
+        if (lines.length >= numLines) break;
+        lineStart = newLineIndex + 1;
+        newLineIndex = text.indexOf("\n", lineStart);
       }
+      if (newLineIndex === -1) partial += text.slice(lineStart);
     }
 
-    buffer += decoder.end();
+    partial += decoder.end();
 
     // If there is leftover content and we still need lines, add it
-    if (buffer.length > 0 && lines.length < numLines) {
-      lines.push(buffer);
+    if (partial.length > 0 && lines.length < numLines) {
+      lines.push(partial);
     }
 
     return lines.join("\n");
@@ -1833,6 +2109,10 @@ export async function searchFilesWithValidation(
       return true;
     }
 
+    // Whether this directory's listing can hide links (listsLinksAsFiles),
+    // asked once, and only if a file in it matches.
+    let hidesLinks: boolean | undefined;
+
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
 
@@ -1845,6 +2125,10 @@ export async function searchFilesWithValidation(
 
       visit();
 
+      // Use glob matching for the search pattern. Outside the guarded block
+      // below, so a pattern minimatch refuses (too long) fails the search.
+      const matched = minimatch(relativePath, pattern, { dot: true });
+
       // Only validation is guarded: an entry refused by validatePath (outside
       // the allowed directories, a dangling link) is skipped silently. A
       // timeout still ends the whole search rather than returning partial
@@ -1856,6 +2140,15 @@ export async function searchFilesWithValidation(
           entry,
           allowedDirectories,
         );
+        // A file about to be named may be a link the listing did not show as
+        // one, whose target decides whether it is named (#5910).
+        if (
+          matched &&
+          entry.isFile() &&
+          (hidesLinks ??= await listsLinksAsFiles(validPath))
+        ) {
+          await validatePath(validEntryPath, allowedDirectories, "read");
+        }
       } catch (error) {
         if (error instanceof FsTimeoutError) {
           throw error;
@@ -1863,8 +2156,6 @@ export async function searchFilesWithValidation(
         continue;
       }
 
-      // Use glob matching for the search pattern
-      const matched = minimatch(relativePath, pattern, { dot: true });
       if (matched) {
         results.push(fullPath);
       }

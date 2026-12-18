@@ -33,7 +33,7 @@ jobs:
     steps:
       # The base branch (`main`), which `pull_request_target` checks out by
       # default; never the PR's ref.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

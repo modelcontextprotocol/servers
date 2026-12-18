@@ -57,7 +57,7 @@ jobs:
 
       # Full history: the script finds each package's last version bump with
       # `git log`, and a shallow clone would make every package look new.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -67,7 +67,7 @@ jobs:
 
       # The script runs `uv lock` in each package it stamps.
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Stamp CalVer versions
         run: node scripts/prepare-python-release.mjs > "$RUNNER_TEMP/stamped.txt"

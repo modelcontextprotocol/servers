@@ -179,6 +179,61 @@ async def test_not_a_repository(tmp_path: Path):
         ("d\thttps://alice:token@example.com/r.git", "<redacted>"),
         ("x https://example.com/r.git", "<redacted>"),
         ("https:: https://alice:token@example.com/r", "https::<redacted>"),
+        # A remote-helper address that is not a URL (the command line of
+        # `ext::`, a local path, any other helper's own syntax) can carry a
+        # credential no rule finds, so the whole address is withheld.
+        (
+            "ext::sh -c 'git-upload-pack --token ghp_SECRET %S'",
+            "ext::<redacted>",
+        ),
+        ("ext::ssh -i /keys/SECRET example.com %S 'r.git'", "ext::<redacted>"),
+        ("fd::7,8", "fd::<redacted>"),
+        ("foo::/srv/SECRET/r.git", "foo::<redacted>"),
+        ("foo::git@example.com:SECRET.git", "foo::<redacted>"),
+        ("foo:://u:SECRET@example.com/r", "foo::<redacted>"),
+        ("ext::", "ext::"),
+        # git reads a transport as `[A-Za-z0-9][A-Za-z0-9+.-]*` or empty
+        # (`transport_get`), so these run `git-remote-9ext` and `git-remote-`.
+        ("9ext::sh -c 'git-upload-pack --token SECRET %S'", "9ext::<redacted>"),
+        ("::sh -c 'git-upload-pack --token SECRET %S'", "::<redacted>"),
+        ("::", "::"),
+        (
+            "9ext::https://u:SECRET@example.com/r",
+            "9ext::https://<redacted>@example.com/r",
+        ),
+        # A command line that starts with something URL-shaped is still a
+        # command line: an address holding whitespace is withheld.
+        ("ext::https://example.com/r --token SECRET", "ext::<redacted>"),
+        ("ext::https://example.com/r\tSECRET", "ext::<redacted>"),
+        # Nested helper addresses: each level by the same rule.
+        (
+            "foo::ext::sh -c 'git-upload-pack --token SECRET %S'",
+            "foo::ext::<redacted>",
+        ),
+        (
+            "foo::https::https://u:SECRET@example.com/r",
+            "foo::https::https://<redacted>@example.com/r",
+        ),
+        # A scheme-relative address: its userinfo is redacted like a URL's.
+        ("//user:SECRET@example.com/r.git", "//<redacted>@example.com/r.git"),
+        ("//SECRET@example.com/r.git", "//<redacted>@example.com/r.git"),
+        ("//a@b:SECRET@example.com", "//<redacted>@example.com"),
+        ("//example.com/r.git", "//example.com/r.git"),
+        ("//example.com/path@x/r.git", "//example.com/path@x/r.git"),
+        # ... and so are its query values and fragment, and a '?' or '#' before
+        # the userinfo's '@' leaves nothing after `//` safe to show.
+        (
+            "//u:SECRET@example.com/r?t=SECRET#SECRET",
+            "//<redacted>@example.com/r?t=<redacted>#<redacted>",
+        ),
+        (
+            "//example.com/r?private_token=SECRET",
+            "//example.com/r?private_token=<redacted>",
+        ),
+        ("//example.com/r#SECRET", "//example.com/r#<redacted>"),
+        ("//example.com?t=a@SECRET/r.git", "//<redacted>"),
+        ("//u:p#SECRET@example.com/r", "//<redacted>"),
+        ("//u@example.com/r https://a:SECRET@example.com", "<redacted>"),
     ],
 )
 def test_redact_url(url: str, expected: str):
@@ -256,6 +311,34 @@ async def test_remote_helper_url_is_redacted(repo: git.Repo):
         "origin\thttps::https://<redacted>@example.com/r.git (fetch)\n"
         "origin\thttps::https://<redacted>@example.com/r.git (push)"
     )
+
+
+async def test_ext_command_line_is_withheld(repo: git.Repo):
+    # `ext::` runs a command line, not a URL, so a credential passed as one of
+    # its arguments is caught by no URL rule; the whole command is withheld.
+    # Listing remotes runs no helper, so the remote is added without
+    # `protocol.ext.allow`.
+    repo.git.remote("add", "helper", "ext::sh -c 'git-upload-pack --token S1 %S'")
+    repo.git.remote(
+        "set-url", "--push", "helper", "ext::ssh://git:S2@example.com/r.git"
+    )
+    repo.git.remote("add", "relative", "//user:S3@example.com/r.git?t=S4")
+    repo.git.remote("add", "numeric", "9ext::sh -c 'git-upload-pack --token S5 %S'")
+    repo.git.remote("add", "unnamed", "::sh -c 'git-upload-pack --token S6 %S'")
+    result = await call_remote(None, repo)
+    assert result == text_result(
+        "helper\text::<redacted> (fetch)\n"
+        "helper\text::ssh://git:<redacted>@example.com/r.git (push)\n"
+        "numeric\t9ext::<redacted> (fetch)\n"
+        "numeric\t9ext::<redacted> (push)\n"
+        "relative\t//<redacted>@example.com/r.git?t=<redacted> (fetch)\n"
+        "relative\t//<redacted>@example.com/r.git?t=<redacted> (push)\n"
+        "unnamed\t::<redacted> (fetch)\n"
+        "unnamed\t::<redacted> (push)"
+    )
+    text = result["content"][0]["text"]
+    for secret in ("S1", "S2", "S3", "S4", "S5", "S6", "git-upload-pack"):
+        assert secret not in text
 
 
 async def test_query_and_fragment_credentials_are_redacted_over_the_wire(

@@ -7,7 +7,8 @@ Published on npm as [`@modelcontextprotocol/server-filesystem`](https://www.npmj
 ## Features
 
 - Read/write files
-- Create/list/delete directories
+- Create/list directories
+- Delete files and empty directories, after the user confirms
 - Move files/directories
 - Search files
 - Get file metadata
@@ -26,7 +27,7 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>` (both below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete` (all below) and `--confine-roots` (under Method 2).
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -55,7 +56,7 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 ```
 
 - A read-only directory is an allowed directory too, so it need not also be listed on its own.
-- Every write tool (`write_file`, `append_file`, `edit_file`, `create_directory`, `move_file` and `copy_file`) stays listed, since the other directories are writable, but refuses a target inside a read-only directory with an error such as `Access denied - read-only directory: /path/to/reference/notes.md is in /path/to/reference, which the server was started with --read-only-dir`. `move_file` is refused when either its source or its destination is inside one or contains one, so a protected directory cannot be carried away by moving its parent; `copy_file` may copy out of one, never into it. `edit_file` is refused there even with `dryRun`.
+- Every write tool (`write_file`, `append_file`, `edit_file`, `create_directory`, `move_file`, `copy_file`, `delete_file` and `delete_directory`) stays listed, since the other directories are writable, but refuses a target inside a read-only directory with an error such as `Access denied - read-only directory: /path/to/reference/notes.md is in /path/to/reference, which the server was started with --read-only-dir`. `move_file` is refused when either its source or its destination is inside one or contains one, so a protected directory cannot be carried away by moving its parent; `copy_file` may copy out of one, never into it. `edit_file` is refused there even with `dryRun`.
 - The check runs on a path's resolved location, so a symlink in a writable directory cannot route a write into a read-only one, and it follows the directory itself, not only its path. A read-only directory must therefore exist when the server starts: one that cannot be resolved (missing, not a directory, or a dangling symlink) stops the server from starting, rather than leaving a path it could not pin down writable.
 - It also holds when a read-only directory is renamed into the place of a directory the server has already checked, between the check and the write: every write tool compares the directory it is about to write in, and each directory above it, with the read-only directories by identity, and refuses a match with the same error before writing anything. On Windows, where the server cannot anchor a write to the directory it checked (see the Windows limit under How It Works), this narrows the window rather than closing it.
 - The server keeps each read-only directory open while it runs, so the volume it is on cannot be unmounted until the server stops.
@@ -64,6 +65,21 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 - `list_allowed_directories` lists the read-only directories after the allowed ones, and the server logs them to stderr at startup.
 
 The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
+
+### Confirming deletions
+
+`delete_file` and `delete_directory` ask the user before they delete anything, through [elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation): the client shows a question naming the path, and only an accepted answer with `confirm` selected deletes it. Declining, cancelling or accepting without `confirm` deletes nothing, and the tool returns an error saying so.
+
+- The path is checked again after the user answers, and the answer counts once, and only for the entry the question named. If that entry was replaced meanwhile, or the path now leads elsewhere, nothing is deleted. A question expires after 10 minutes.
+- **A client that cannot be asked cannot delete.** That is a client that does not declare form elicitation, and any 2025-era client over [Streamable HTTP](#streamable-http), where the server has no way to send it a question. The delete is refused with an error saying why.
+
+To let those clients delete without a confirmation, start the server with `--allow-unconfirmed-delete`:
+
+```bash
+mcp-server-filesystem --allow-unconfirmed-delete /path/to/dir1
+```
+
+The server logs this to stderr at startup. The flag changes nothing for a client that can be asked: its user is still asked. That includes a client that supports elicitation but has nobody to answer, such as an agent running unattended, which typically cancels the question: nothing is deleted. It does not lift any other check either, and with `--read-only` the delete tools are not served at all.
 
 ### Method 2: MCP Roots (Deprecated, 2025-era clients only)
 
@@ -164,18 +180,29 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string)
     - `head` (non-negative integer, optional): First N lines; `0` returns no lines
     - `tail` (non-negative integer, optional): Last N lines; `0` returns no lines
-  - Always treats the file as UTF-8 text regardless of extension
+  - Always decodes the file as UTF-8, whatever its extension or actual encoding.
+    Bytes that are not valid UTF-8 come back as the replacement character U+FFFD,
+    not as an error. To get the exact bytes of a binary file or a file in another
+    encoding, use `read_media_file`, which returns them as base64
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
 
 - **read_media_file**
-  - Read a file and return it as a base64-encoded content block with its MIME type
+  - Read a file and return its bytes as a base64-encoded content block with a MIME type
   - Inputs:
     - `path` (string)
-  - Reads the file and returns base64 data with the corresponding MIME type. Image and
-    audio files are returned as `image`/`audio` content; any other file type is returned as
-    an embedded `resource` (a valid MCP content block for arbitrary binary data)
+  - The MIME type comes from the file extension alone (in any letter case); the contents
+    are not inspected. The extension also decides the kind of content block:
+
+    | Extensions | Returned as |
+    |---|---|
+    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp` | `image` content |
+    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav` | `audio` content |
+    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
+    | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
+
+  - To read a UTF-8 text file as text, use `read_text_file`
 
 - **read_multiple_files**
   - Read multiple files simultaneously
@@ -193,8 +220,15 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     `copy_file` fail the same way for a missing destination directory
   - An existing file is overwritten in place, so it keeps its inode, creation
     time, hard links and permissions (`edit_file` writes the same way). The
-    overwrite is not crash-atomic: a crash mid-write can leave the file partly
-    written. A read-only file is refused rather than replaced
+    overwrite is not atomic: a crash mid-write can leave the file holding parts
+    of its old and new content, and a program that reads it during the write can
+    see such a mix. A read-only file is refused rather than replaced
+  - An overwrite that fails, because the disk or a quota is full, say, is
+    undone, and the error ends with "No changes were made. The file still holds
+    its original content". If it cannot be undone, the error says "The file may
+    be damaged" instead: check the file before using it. (Some network
+    filesystems report a lack of space only when the file is closed, which is
+    too late to undo.) `edit_file` behaves the same way
   - Allowed-directory checks are path-based: they check the name you pass,
     not every name the file has. A hard link is a real name of the same file,
     so when a file inside an allowed directory is also hard-linked from
@@ -221,10 +255,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Features:
     - Line-based and multi-line content matching
     - Whitespace normalization with indentation preservation
+    - Edits only files that are valid UTF-8 text, with or without a byte order mark. A file in another encoding (Windows-1252, Shift_JIS or UTF-16 with a byte order mark, for example) is refused with `Cannot edit <path>: the file is not valid UTF-8 text. No changes were made.`, in a dry run too, since writing it back would replace every byte that is not valid UTF-8. Convert the file to UTF-8 first, or edit it with a program that supports its encoding
     - Multiple simultaneous edits with correct positioning
     - Indentation style detection and preservation: when only whitespace differs, each replacement line takes the indentation of the line it replaces
     - Preserves the file's line endings (LF or CRLF), line by line, even in a file with mixed endings: every line the returned diff shows as unchanged keeps its own ending, including context lines repeated in `oldText` and `newText`; lines the diff replaces one for one keep theirs; and any other line an edit adds takes the file's predominant ending. So the diff (and a dry run) shows every line whose ending changes
-    - Git-style diff output with context
+    - Git-style diff output with context. In the `---` and `+++` lines, a path containing a backslash (so every Windows path), a double quote, a control character or a non-ASCII character is quoted and escaped as Git does it (`"C:\\dir\\file.txt"`, `"/dir/\303\251.txt"` for `/dir/é.txt`); the `Index:` line shows it as it is
     - Preview changes with dry run mode
     - Concurrent calls on one file within one server process are applied one after the other, each to the file as the one before left it, so neither edit is lost. If another process writes the file between a call's read and its write, the call fails with `Refusing to write: <path> changed after it was read, so the edit was not applied` and the file keeps the other write; read the file again and retry
     - Separate server processes do not coordinate their edits. The check above narrows a race with another process writing at the same moment, but cannot close it: when two servers edit one file at nearly the same instant, both calls can report success while one edit is lost or, with edits of different lengths, the file is left holding parts of both. Edit a file that is changed concurrently through a single server, or do not edit it from two servers at once ([#5903](https://github.com/modelcontextprotocol/servers/issues/5903))
@@ -248,6 +283,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
 - **list_directory**
   - List the entries directly inside a directory, one per line, with [FILE] or [DIR] prefixes
   - Input: `path` (string)
+  - A symlink is marked [DIR] when it leads to a directory within the allowed directories; any other symlink, including a dangling one or one leaving the allowed directories, is marked [FILE]
   - For sizes or a size-sorted listing, use `list_directory_with_sizes`; for a recursive view, use `directory_tree`
 
 - **list_directory_with_sizes**
@@ -258,6 +294,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `sortBy` (string, optional): Sort entries by "name" or "size" (default: "name"; "size" lists the largest first)
   - Returns detailed listing with file sizes and summary statistics
   - Shows total files, directories, and combined size
+  - A symlink is marked [DIR], and counted as a directory, when it leads to a directory within the allowed directories; any other symlink is marked [FILE]
   - An entry that cannot be stat'd (unreadable, a dangling symlink, or a symlink leaving the allowed directories) is listed with size `unknown` and left out of the combined size
 
 - **move_file**
@@ -289,6 +326,30 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     time instead. If the copy fails, the partial destination is removed. The
     source is never changed
 
+- **delete_file**
+  - Delete one file, permanently: there is no trash and no undo
+  - Input: `path` (string)
+  - Asks the user to confirm first (see
+    [Confirming deletions](#confirming-deletions))
+  - Deletes only a regular file. A directory is refused, and so is a symbolic
+    link: neither the link nor its target is deleted. A link higher up the
+    path is resolved, as it is for every tool, and the question names the
+    real path
+  - Removes the one name given. A file with other hard links
+    (`get_file_info` reports `hardLinks`) keeps its content under those. As
+    with any delete, it is the directory's permissions that decide whether it
+    is allowed, not the file's own
+
+- **delete_directory**
+  - Delete one empty directory, permanently
+  - Input: `path` (string)
+  - Asks the user to confirm first (see
+    [Confirming deletions](#confirming-deletions))
+  - A directory that holds anything, hidden files included, is refused: there
+    is no recursive delete
+  - An allowed directory itself is refused, and so is a symbolic link to a
+    directory
+
 - **search_files**
   - Recursively find files/directories by name (a glob over their paths), not
     by content: it never reads or searches inside files
@@ -315,6 +376,12 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     read. For a pattern with no `**`, which only matches at one depth, it also
     suggests the `**/` form that matches at any depth
   - Bounded: see [Slow and very large trees](#slow-and-very-large-trees)
+  - A symlink whose target is outside the allowed directories, or missing, is
+    left out. On a Linux SMB/CIFS mount a symlink can be listed as a regular
+    file (the `mfsymlinks` mount option), so there each matching file is
+    resolved before it is returned, which makes a search with many matches
+    slower. On macOS, a symlink on an SMB share can be listed as a regular file
+    too, and is returned by name whatever its target; its target is never read
   - A subdirectory that cannot be read (no permission, say) is skipped, and the
     result says so: after the matches, a note that the search is incomplete
     lists each unreadable directory with its error code. Paths outside the
@@ -418,6 +485,8 @@ The mapping for filesystem tools is:
 | `edit_file`                 | `false`      | `false`        | `true`          | Re‑applying edits can fail or double‑apply         |
 | `move_file`                 | `false`      | `false`        | `true`          | Deletes source file                                |
 | `copy_file`                 | `false`      | `true`         | `false`         | Never overwrites; a repeat fails, changing nothing |
+| `delete_file`               | `false`      | `true`         | `true`          | No undo; a repeat fails, changing nothing          |
+| `delete_directory`          | `false`      | `true`         | `true`          | Empty directories only; a repeat fails             |
 
 > Note: the MCP spec gives `idempotentHint` and `destructiveHint` meaning only when `readOnlyHint` is `false`, but every tool sets them anyway, so a client that reads them without checking `readOnlyHint` first still sees the truth: a read can be repeated safely and changes nothing. Every tool also sets `openWorldHint: false` — this server only accesses the local filesystem within its allowed directories, never an open or external world.
 
@@ -450,7 +519,7 @@ headers, so it serves clients that are not browser pages. Point a client at the 
 }
 ```
 
-Over HTTP each request is served by a fresh server, and a 2025-era client gets no session (GET and DELETE on `/mcp` answer `405`), so the server cannot send it requests or notifications between its own requests. That is why **over HTTP the allowed directories must be given on the command line**: the server cannot ask a client for its [Roots](#method-2-mcp-roots-deprecated-2025-era-clients-only), on either protocol era, and it refuses to start without a directory. `--read-only`, `--read-only-dir` and the other options work as they do over stdio; `--confine-roots` has nothing to confine.
+Over HTTP each request is served by a fresh server, and a 2025-era client gets no session (GET and DELETE on `/mcp` answer `405`), so the server cannot send it requests or notifications between its own requests. That is why **over HTTP the allowed directories must be given on the command line**: the server cannot ask a client for its [Roots](#method-2-mcp-roots-deprecated-2025-era-clients-only), on either protocol era, and it refuses to start without a directory. `--read-only`, `--read-only-dir` and the other options work as they do over stdio; `--confine-roots` has nothing to confine. For the same reason `delete_file` and `delete_directory` refuse a 2025-era client over HTTP, unless the server was started with `--allow-unconfirmed-delete` (see [Confirming deletions](#confirming-deletions)).
 
 ## Usage with Claude Desktop
 

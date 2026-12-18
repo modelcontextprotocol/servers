@@ -1,6 +1,6 @@
 [project]
 name = "mcp-server-git"
-version = "2026.12.11"
+version = "2026.12.18"
 description = "A Model Context Protocol server providing tools to read, search, and manipulate Git repositories programmatically via LLMs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,7 +19,7 @@ dependencies = [
     "click>=8.1.7",
     "gitpython>=3.1.60",
     "mcp>=2.3,<3",
-    "pydantic>=2.0.0",
+    "pydantic>=2.12.0",
 ]
 
 [project.urls]
