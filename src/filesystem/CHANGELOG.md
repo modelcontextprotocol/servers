@@ -1,5 +1,29 @@
 # @modelcontextprotocol/server-filesystem
 
+## 2.5.0
+
+### Minor Changes
+
+- [#5961](https://github.com/modelcontextprotocol/servers/pull/5961) [`dace081`](https://github.com/modelcontextprotocol/servers/commit/dace0816a2b8baf3b9f544586c2caaa3535aac73) [@cliffhall](https://github.com/cliffhall) - Add `delete_file`, which deletes one file, and `delete_directory`, which deletes one empty directory. Both ask the user to confirm through elicitation before deleting, and refuse when the client cannot be asked unless the server was started with the new `--allow-unconfirmed-delete` flag. A symbolic link and an allowed directory itself are never deleted.
+
+- [#5950](https://github.com/modelcontextprotocol/servers/pull/5950) [`5ca66e0`](https://github.com/modelcontextprotocol/servers/commit/5ca66e04c5b8f06b2304adc83d887714773cdbab) [@cliffhall](https://github.com/cliffhall) - `read_media_file` recognizes more file extensions. Common image formats (`.apng`, `.avif`, `.heic`, `.heif`, `.ico`, `.jxl`, `.tif`, `.tiff`) and audio formats (`.aac`, `.aif`, `.aiff`, `.m4a`, `.mid`, `.midi`, `.oga`, `.opus`) are now returned as `image` and `audio` content, and common video, document, archive and text files (such as `.mp4`, `.pdf`, `.zip` and `.md`) as an embedded resource with their own MIME type. All of these were `application/octet-stream` embedded resources before. A file with any other extension, or none, still is, and the tool description now says so.
+
+- [#5951](https://github.com/modelcontextprotocol/servers/pull/5951) [`5879a43`](https://github.com/modelcontextprotocol/servers/commit/5879a430e28f32b7517f37bea6481800d07f781c) [@cliffhall](https://github.com/cliffhall) - Upgrade `diff` to 9. In the diff `edit_file` returns, the `---` and `+++` lines now quote and escape a path that contains a backslash (so every Windows path), a double quote, a control character or a non-ASCII character, the way Git does: `--- "C:\\dir\\file.txt"`. Other paths, the `Index:` line and the hunks are unchanged.
+
+### Patch Changes
+
+- [#5948](https://github.com/modelcontextprotocol/servers/pull/5948) [`ef19df1`](https://github.com/modelcontextprotocol/servers/commit/ef19df101d1865c5894611afe18b683f4efd7071) [@cliffhall](https://github.com/cliffhall) - `list_directory` and `list_directory_with_sizes` mark a symlink that leads to a directory within the allowed directories `[DIR]`, and the latter counts it as a directory, instead of marking it `[FILE]` ([#5743](https://github.com/modelcontextprotocol/servers/issues/5743)). A dangling symlink, or one leaving the allowed directories, is still `[FILE]`, whatever its target is.
+
+- [#5943](https://github.com/modelcontextprotocol/servers/pull/5943) [`7a8d422`](https://github.com/modelcontextprotocol/servers/commit/7a8d422b055aafafc4e6d783d5cd0b862fd667b7) [@cliffhall](https://github.com/cliffhall) - Correct the `read_text_file` description: it no longer claims to handle various text encodings. It says the file is always decoded as UTF-8, that bytes that are not valid UTF-8 come back as U+FFFD, and that `read_media_file` returns the exact bytes.
+
+- [#5955](https://github.com/modelcontextprotocol/servers/pull/5955) [`888e8c1`](https://github.com/modelcontextprotocol/servers/commit/888e8c1e18c14b55392105cf2e159f1eae5c4d7a) [@cliffhall](https://github.com/cliffhall) - `edit_file` refuses a file that is not valid UTF-8 text and leaves it unchanged, in a dry run too, instead of replacing every byte it could not decode with U+FFFD.
+
+- [#5958](https://github.com/modelcontextprotocol/servers/pull/5958) [`bbbf441`](https://github.com/modelcontextprotocol/servers/commit/bbbf4419b2fade9e065953086bc89b94f436e700) [@cliffhall](https://github.com/cliffhall) - `write_file` and `edit_file` no longer lose an existing file's content when the write fails, on a full disk or over a quota, for example. The file used to be emptied before the new content was written; now a failed overwrite is undone, and the error says either that no changes were made or that the file may be damaged ([#5905](https://github.com/modelcontextprotocol/servers/issues/5905)).
+
+- [#5962](https://github.com/modelcontextprotocol/servers/pull/5962) [`14ce449`](https://github.com/modelcontextprotocol/servers/commit/14ce449576fbc3c3e8e48cacae8ded9d57ea0765) [@cliffhall](https://github.com/cliffhall) - `search_files` no longer returns a symlink whose target is outside the allowed directories, or missing, on a Linux SMB/CIFS mount with the `mfsymlinks` option, where the directory listing reports a symlink as a regular file.
+
+- [#5981](https://github.com/modelcontextprotocol/servers/pull/5981) [`c5e88c1`](https://github.com/modelcontextprotocol/servers/commit/c5e88c1a18da94858816dde04afbc394002dd953) [@cliffhall](https://github.com/cliffhall) - Fix GHSA-rppc-7pwm-qf4p.
+
 ## 2.4.3
 
 ### Patch Changes
