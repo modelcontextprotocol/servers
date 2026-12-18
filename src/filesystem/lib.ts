@@ -1900,12 +1900,18 @@ async function applyFileEditsInTurn(
   return formattedDiff;
 }
 
-// Memory-efficient implementation to get the last N lines of a file
+// How many bytes headFile and tailFile read per call. Both do work linear in
+// the bytes they read: each pass looks only at the bytes that call returned,
+// never back over what came before, so a file with long lines (or none at
+// all) costs time proportional to its size rather than to its square.
+const LINE_READ_CHUNK_SIZE = 64 * 1024;
+
+// The last N lines of a file, read backwards from its end in chunks until the
+// start of the first of those lines is in hand.
 export async function tailFile(
   filePath: string,
   numLines: number,
 ): Promise<string> {
-  const CHUNK_SIZE = 1024; // Read 1KB at a time
   // Open file for reading; its size is the opened file's.
   const fileHandle = await openFileForReading(filePath);
   try {
@@ -1913,9 +1919,12 @@ export async function tailFile(
     // Zero lines is an empty result; slice(-0) below would return every line.
     if (fileSize === 0 || numLines === 0) return "";
 
+    // Collected last chunk first and reversed once at the end: inserting each
+    // chunk at the front instead would move every chunk already held, which
+    // is quadratic in the number of chunks.
     const chunks: Buffer[] = [];
     let position = fileSize;
-    const chunk = Buffer.alloc(CHUNK_SIZE);
+    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     let newlinesFound = 0;
     // A final newline ends the last line rather than starting an empty one,
     // so it is not one of the N line breaks the loop needs to see. Set from
@@ -1925,7 +1934,7 @@ export async function tailFile(
     // Read chunks from the end of the file until the start of the first of
     // the last N lines is in hand
     while (position > 0 && newlinesFound < newlinesNeeded) {
-      const size = Math.min(CHUNK_SIZE, position);
+      const size = Math.min(LINE_READ_CHUNK_SIZE, position);
       const atEnd = position === fileSize;
       position -= size;
 
@@ -1934,11 +1943,17 @@ export async function tailFile(
 
       const readData = Buffer.from(chunk.subarray(0, bytesRead));
       if (atEnd && readData[bytesRead - 1] === 0x0a) newlinesNeeded++;
-      chunks.unshift(readData);
-      for (const byte of readData) {
-        if (byte === 0x0a) newlinesFound++;
+      chunks.push(readData);
+      // Count the line breaks in this chunk only.
+      for (
+        let at = readData.indexOf(0x0a);
+        at !== -1;
+        at = readData.indexOf(0x0a, at + 1)
+      ) {
+        newlinesFound++;
       }
     }
+    chunks.reverse();
 
     // Drop one trailing newline so it does not count as an empty last line,
     // and so the result ends the way headFile's does: without one.
@@ -1951,7 +1966,8 @@ export async function tailFile(
   }
 }
 
-// New function to get the first N lines of a file
+// The first N lines of a file, read forwards in chunks until N lines are in
+// hand or the file ends.
 export async function headFile(
   filePath: string,
   numLines: number,
@@ -1959,9 +1975,12 @@ export async function headFile(
   const fileHandle = await openFileForReading(filePath);
   try {
     const lines: string[] = [];
-    let buffer = "";
+    // The start of a line whose "\n" has not been read yet. Each chunk's text
+    // is appended to it, and only that chunk's text is searched for a line
+    // break, so a line that spans many chunks is never rescanned.
+    let partial = "";
     let bytesRead = 0;
-    const chunk = Buffer.alloc(1024); // 1KB buffer
+    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     const decoder = new StringDecoder("utf-8");
 
     // Read chunks and count lines until we have enough or reach EOF
@@ -1969,28 +1988,30 @@ export async function headFile(
       const result = await fileHandle.read(chunk, 0, chunk.length, bytesRead);
       if (result.bytesRead === 0) break; // End of file
       bytesRead += result.bytesRead;
-      buffer += decoder.write(chunk.subarray(0, result.bytesRead));
+      const text = decoder.write(chunk.subarray(0, result.bytesRead));
 
-      const newLineIndex = buffer.lastIndexOf("\n");
-      if (newLineIndex !== -1) {
-        const completeLines = buffer.slice(0, newLineIndex).split("\n");
-        buffer = buffer.slice(newLineIndex + 1);
-        for (const line of completeLines) {
-          // Each of these lines ended in "\n"; drop the "\r" of a CRLF ending
-          // so head normalizes line endings the way tailFile does. A "\r"
-          // whose "\n" is still in the next chunk stays in the buffer until
-          // that "\n" arrives, so a pair split across chunks is handled too.
-          lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
-          if (lines.length >= numLines) break;
-        }
+      let lineStart = 0;
+      let newLineIndex = text.indexOf("\n");
+      while (newLineIndex !== -1) {
+        const line = partial + text.slice(lineStart, newLineIndex);
+        partial = "";
+        // Each of these lines ended in "\n"; drop the "\r" of a CRLF ending
+        // so head normalizes line endings the way tailFile does. A "\r"
+        // whose "\n" is still in the next chunk stays in `partial` until
+        // that "\n" arrives, so a pair split across chunks is handled too.
+        lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
+        if (lines.length >= numLines) break;
+        lineStart = newLineIndex + 1;
+        newLineIndex = text.indexOf("\n", lineStart);
       }
+      if (newLineIndex === -1) partial += text.slice(lineStart);
     }
 
-    buffer += decoder.end();
+    partial += decoder.end();
 
     // If there is leftover content and we still need lines, add it
-    if (buffer.length > 0 && lines.length < numLines) {
-      lines.push(buffer);
+    if (partial.length > 0 && lines.length < numLines) {
+      lines.push(partial);
     }
 
     return lines.join("\n");
