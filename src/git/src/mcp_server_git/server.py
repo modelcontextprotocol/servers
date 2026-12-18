@@ -1014,8 +1014,14 @@ _URL_USERINFO = re.compile(
 
 # An explicit remote-helper address, `<transport>::<address>`
 # (`https::https://user:token@host/...`, gitremote-helpers(7)). The address
-# after the `::` is a URL of its own, and is redacted as one.
+# after the `::` is whatever the helper reads: a URL for most, but a command
+# line for `ext::` and anything at all for a third-party helper, so only an
+# address that is a URL (or another helper address) can be redacted in part.
 _REMOTE_HELPER = re.compile(r"^(?P<transport>[A-Za-z][A-Za-z0-9+.-]*)::")
+
+# A scheme-relative address, `//[userinfo@]host...`. git reads it as a local
+# path, but its userinfo reads like a URL's, and is redacted like one.
+_SCHEME_RELATIVE_USERINFO = re.compile(r"^//(?P<userinfo>[^/]*)@")
 
 # A scheme followed by `://` anywhere in a value. A value holding one that
 # `_URL_SCHEME` does not find at its start (after a space or a tab, say) holds
@@ -1077,17 +1083,34 @@ def redact_url(url: str) -> str:
     where '?' and '#' are characters of a local file name. A path segment is
     kept: a token there cannot be told apart from a repository name. A URL
     whose userinfo would hold a '?' or '#' cannot be split safely and is
-    shown as `scheme://<redacted>`. A remote-helper address (`<transport>::<url>`) has its inner URL redacted.
-    A value holding `scheme://` anywhere but at its start (` https://...`)
-    cannot be split safely either, and is withheld whole. An scp-like address
+    shown as `scheme://<redacted>`. A remote-helper address
+    (`<transport>::<address>`) has its address redacted as a URL when it is
+    one (`scheme://...` with no whitespace) or as a helper address when it is
+    one; any other address, such as the command line of `ext::sh -c '...'`
+    or a local path, may carry a credential in a form no rule can find, so it
+    is withheld whole as `<transport>::<redacted>`. A value holding `scheme://`
+    anywhere but at its start (` https://...`) cannot be split safely either,
+    and is withheld whole. A scheme-relative address (`//user:token@host/...`)
+    has its userinfo redacted as `//<redacted>@host/...`. An scp-like address
     (`git@host:path`) or a local path is not a URL and is returned as is.
     """
     helper = _REMOTE_HELPER.match(url)
     if helper is not None:
-        return url[: helper.end()] + redact_url(url[helper.end() :])
+        address = url[helper.end() :]
+        if _REMOTE_HELPER.match(address) is not None or (
+            _URL_SCHEME.match(address) is not None
+            and not any(c.isspace() for c in address)
+        ):
+            return url[: helper.end()] + redact_url(address)
+        return url[: helper.end()] + (REDACTED if address else "")
     authority = _URL_SCHEME.match(url)
     if authority is None:
-        return REDACTED if _EMBEDDED_URL.search(url) else url
+        if _EMBEDDED_URL.search(url):
+            return REDACTED
+        relative = _SCHEME_RELATIVE_USERINFO.match(url)
+        if relative is not None:
+            return f"//{REDACTED}@" + url[relative.end() :]
+        return url
     scheme = authority["scheme"]
     match = _URL_USERINFO.match(url)
     if match is None:
