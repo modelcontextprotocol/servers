@@ -485,9 +485,10 @@ describe("read_text_file and read_file", () => {
       expect(await head("a\r\nb\r\nc", 5)).toBe("a\nb\nc");
     });
 
-    // headFile reads 1 KB chunks from the start. Here the first chunk ends
-    // on the "\r" of a "\r\n" pair whose "\n" opens the second chunk.
-    it("joins a CRLF pair split across a chunk boundary", async () => {
+    // A CRLF pair after a 1 KiB line. headFile reads 64 KiB chunks, so this
+    // pair no longer straddles a read; head-tail-linear.test.ts covers pairs
+    // split across a chunk boundary and across short reads.
+    it("joins the CRLF pair after a 1 KiB line", async () => {
       const content = "C".repeat(1023) + "\r\nnext\r\n";
       expect(await head(content, 2)).toBe("C".repeat(1023) + "\nnext");
     });
@@ -522,10 +523,12 @@ describe("read_text_file and read_file", () => {
       expect(await tail("a\nb\n", 5)).toBe("a\nb");
     });
 
-    // tailFile reads 1 KB chunks from the end. Here the last chunk holds both
-    // remaining newlines but starts partway through the first wanted line, so
-    // the read loop must not count the final newline as a line break it needs.
-    it("reads back past a chunk boundary for the first wanted line (LF)", async () => {
+    // The read loop must not count the final newline as a line break it
+    // needs, or it stops before the start of the first wanted line. tailFile
+    // reads 64 KiB chunks, so this file now fits in one;
+    // head-tail-linear.test.ts covers a first wanted line that starts before
+    // the last chunk.
+    it("returns the whole first wanted line when the file ends in a newline (LF)", async () => {
       const content =
         "head\n" + "A".repeat(611) + "\n" + "B".repeat(511) + "\n";
       expect(await tail(content, 2)).toBe(
@@ -533,7 +536,7 @@ describe("read_text_file and read_file", () => {
       );
     });
 
-    it("reads back past a chunk boundary for the first wanted line (CRLF)", async () => {
+    it("returns the whole first wanted line when the file ends in a newline (CRLF)", async () => {
       const content =
         "head\r\n" + "A".repeat(611) + "\r\n" + "B".repeat(510) + "\r\n";
       expect(await tail(content, 2)).toBe(
@@ -541,8 +544,9 @@ describe("read_text_file and read_file", () => {
       );
     });
 
-    it("joins a CRLF pair split across a chunk boundary", async () => {
-      // The last 1024 bytes start with the "\n" of the "\r\n" after "x".
+    it("joins the CRLF pair before a 1 KiB last line", async () => {
+      // The file fits in one 64 KiB chunk; head-tail-linear.test.ts covers a
+      // pair split across the chunk boundary.
       const content = "x\r\n" + "C".repeat(1021) + "\r\n";
       expect(await tail(content, 2)).toBe("x\n" + "C".repeat(1021));
     });
