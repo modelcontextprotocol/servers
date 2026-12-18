@@ -1005,23 +1005,25 @@ def git_branch(
 # address, a local path) is not a URL and carries no userinfo or query.
 _URL_SCHEME = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://")
 
-# A URL with an authority part: `scheme://[userinfo@]host...`. The userinfo is
+# The userinfo of a URL's authority (what follows `scheme://` or `//`):
 # everything up to the last '@' before the first '/', which is where git itself
-# stops reading it.
-_URL_USERINFO = re.compile(
-    r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/]*)@"
-)
+# stops reading it. Used with `.match(url, pos)`, which anchors at `pos`, so
+# the pattern has no `^` (which would anchor at the start of the string).
+_USERINFO = re.compile(r"(?P<userinfo>[^/]*)@")
 
 # An explicit remote-helper address, `<transport>::<address>`
 # (`https::https://user:token@host/...`, gitremote-helpers(7)). The address
 # after the `::` is whatever the helper reads: a URL for most, but a command
 # line for `ext::` and anything at all for a third-party helper, so only an
 # address that is a URL (or another helper address) can be redacted in part.
-_REMOTE_HELPER = re.compile(r"^(?P<transport>[A-Za-z][A-Za-z0-9+.-]*)::")
+# The transport is matched as git's `transport_get` reads it (through
+# `is_urlschemechar`): `[A-Za-z0-9][A-Za-z0-9+.-]*`, looser than a URL scheme,
+# or empty (`::<address>` runs `git-remote-`).
+_REMOTE_HELPER = re.compile(r"^(?P<transport>(?:[A-Za-z0-9][A-Za-z0-9+.-]*)?)::")
 
 # A scheme-relative address, `//[userinfo@]host...`. git reads it as a local
-# path, but its userinfo reads like a URL's, and is redacted like one.
-_SCHEME_RELATIVE_USERINFO = re.compile(r"^//(?P<userinfo>[^/]*)@")
+# path, but it reads like a URL with no scheme, and is redacted like one.
+_SCHEME_RELATIVE = "//"
 
 # A scheme followed by `://` anywhere in a value. A value holding one that
 # `_URL_SCHEME` does not find at its start (after a space or a tab, say) holds
@@ -1091,7 +1093,8 @@ def redact_url(url: str) -> str:
     is withheld whole as `<transport>::<redacted>`. A value holding `scheme://`
     anywhere but at its start (` https://...`) cannot be split safely either,
     and is withheld whole. A scheme-relative address (`//user:token@host/...`)
-    has its userinfo redacted as `//<redacted>@host/...`. An scp-like address
+    is redacted like a URL with no scheme (`//<redacted>@host/...`, query
+    values and fragment too, `//<redacted>` when ambiguous). An scp-like address
     (`git@host:path`) or a local path is not a URL and is returned as is.
     """
     helper = _REMOTE_HELPER.match(url)
@@ -1104,30 +1107,30 @@ def redact_url(url: str) -> str:
             return url[: helper.end()] + redact_url(address)
         return url[: helper.end()] + (REDACTED if address else "")
     authority = _URL_SCHEME.match(url)
-    if authority is None:
-        if _EMBEDDED_URL.search(url):
-            return REDACTED
-        relative = _SCHEME_RELATIVE_USERINFO.match(url)
-        if relative is not None:
-            return f"//{REDACTED}@" + url[relative.end() :]
+    if authority is not None:
+        scheme, prefix = authority["scheme"], url[: authority.end()]
+    elif _EMBEDDED_URL.search(url):
+        return REDACTED
+    elif url.startswith(_SCHEME_RELATIVE):
+        scheme, prefix = "", _SCHEME_RELATIVE
+    else:
         return url
-    scheme = authority["scheme"]
-    match = _URL_USERINFO.match(url)
+    match = _USERINFO.match(url, len(prefix))
     if match is None:
-        head, rest = url[: authority.end()], url[authority.end() :]
+        head, rest = prefix, url[len(prefix) :]
     else:
         userinfo = match["userinfo"]
         if "?" in userinfo or "#" in userinfo:
             # Ambiguous: the '?' or '#' may be in a password or may start a
             # query or fragment holding an '@' (`https://host?t=a@SECRET`), so
             # no split of it is safe. Only the scheme is shown.
-            return f"{scheme}://{REDACTED}"
+            return f"{prefix}{REDACTED}"
         if scheme.lower() in _SSH_SCHEMES:
             user, has_password, _ = userinfo.partition(":")
             kept = f"{user}:{REDACTED}" if has_password else user
         else:
             kept = REDACTED
-        head, rest = f"{scheme}://{kept}@", url[match.end() :]
+        head, rest = f"{prefix}{kept}@", url[match.end() :]
     if scheme.lower() == "file":
         return head + rest
     return head + _redact_query_and_fragment(rest)
