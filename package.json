@@ -84,6 +84,7 @@
     "source-map-js": "^1.2.2",
     "minimatch": "^11.0.8",
     "cross-spawn@^6": "^6.0.8",
-    "cross-spawn@^7": "^7.1.1"
+    "cross-spawn@^7": "^7.1.1",
+    "semver@^5": "^5.7.3"
   }
 }
