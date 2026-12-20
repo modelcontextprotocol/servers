@@ -420,12 +420,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
         - Omitted for files
         - Omitted for directories at the last level when `depth` is set: they
           are not read, so whether they hold anything is not reported
-    - Indented by two spaces, or without any formatting whitespace when the
-      server was started with
-      [`--compact-tree`](#compact-directory-trees)
   - A `depth` limit also keeps the walk out of deeper levels entirely, so
     entries below it do not count toward the 100,000-entry bound
-  - Output is formatted with 2-space indentation for readability
+  - Output is formatted with 2-space indentation for readability, or without
+    any formatting whitespace when the server was started with
+    [`--compact-tree`](#compact-directory-trees)
   - Bounded: see [Slow and very large trees](#slow-and-very-large-trees)
 - **get_file_info**
   - Get detailed file/directory metadata
