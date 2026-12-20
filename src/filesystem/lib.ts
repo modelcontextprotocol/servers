@@ -1783,6 +1783,18 @@ async function applyFileEditsInTurn(
     const normalizedOld = normalizeLineEndings(edit.oldText);
     const normalizedNew = normalizeLineEndings(edit.newText);
 
+    // The exact match below finds "" at offset 0 of any content, which would
+    // put newText in front of text the caller never named (#5977). In empty
+    // content it is unambiguous: it matches all of it.
+    if (normalizedOld === "" && modifiedContent !== "") {
+      throw new Error(
+        `Edit ${index + 1} of ${edits.length}: oldText is empty, so it does ` +
+          "not say which text to replace. Copy the lines to change into " +
+          "oldText, or use write_file to replace the whole file. " +
+          "No edits were applied.",
+      );
+    }
+
     // If exact match exists, use it
     const at = modifiedContent.indexOf(normalizedOld);
     if (at !== -1) {
