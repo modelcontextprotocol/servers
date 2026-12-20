@@ -320,9 +320,52 @@ function refuseReadOnlySource(
   throw refusal;
 }
 
+/** The directory the process was in, once it could not be returned to. */
+let unreachableStart: string | undefined;
+
 /**
- * Run `action` with the working directory anchored at `directory`, and
- * restore the previous working directory afterwards.
+ * The directory the server was started in, for what must not depend on where
+ * an earlier call was anchored: process.cwd(), unless the process had to leave
+ * that directory for good (restoreWorkingDirectory).
+ */
+export function startingDirectory(): string {
+  return unreachableStart ?? process.cwd();
+}
+
+/**
+ * Return to `previous`, or to `root` when it is gone or may not be entered.
+ *
+ * Under Node's permission model (`--permission`) chdir needs read access, and
+ * a server granted only its allowed directories may enter neither (#5990). The
+ * process then stays where it is. The action is over by now, so throwing here
+ * would report a write that happened as a failure, lose the descriptor an
+ * anchored open returned, or replace the action's own error. Any other failure
+ * to enter the root is thrown.
+ */
+function restoreWorkingDirectory(
+  previous: string | undefined,
+  root: string,
+): void {
+  if (previous !== undefined) {
+    try {
+      process.chdir(previous);
+      return;
+    } catch {
+      unreachableStart ??= previous;
+    }
+  }
+  try {
+    process.chdir(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ERR_ACCESS_DENIED") {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Run `action`, which moves the working directory, and restore the previous
+ * one afterwards. `root` is the root of the paths `action` works on.
  *
  * ⚠️ The cwd invariant, load-bearing: `action` must be synchronous, and so is
  * everything here between the chdir and the chdir back. The working directory
@@ -331,12 +374,26 @@ function refuseReadOnlySource(
  * path) ever runs while it is, so no lock is needed and nothing else can see
  * it. Only what is done to an anchor-relative path inside `action` uses it;
  * every other path the server hands to fs is absolute.
+ *
+ * Where the process cannot go back (restoreWorkingDirectory), it stays in the
+ * last anchored directory, and later requests do run there. That is safe only
+ * because no request's meaning or access rests on the working directory:
+ *
+ * - every action here enters an absolute path and checks it, wherever the
+ *   process was;
+ * - directory arguments are made absolute at startup, before any action;
+ * - a client's root is a file:// URI, which is absolute;
+ * - a relative path in a tool call resolves against the allowed directories.
+ *   With none, it is refused, and the refusal names startingDirectory().
+ *
+ * What remains is Windows' half-relative paths: `\x` takes its drive from the
+ * working directory, and `D:x` can take that drive's current directory. Which
+ * path they mean can so depend on an earlier call (as it does after a fallback
+ * to the root), but they are absolute before they are checked against the
+ * allowed directories, so they reach nothing a full path would not. Code that
+ * resolves any other path against the working directory breaks this.
  */
-function inDirectory<T>(
-  directory: string,
-  action: () => T,
-  cannotEnter?: (directory: string, error: unknown) => Error,
-): T {
+function borrowWorkingDirectory<T>(root: string, action: () => T): T {
   let previous: string | undefined;
   try {
     previous = process.cwd();
@@ -344,15 +401,26 @@ function inDirectory<T>(
     // The working directory was removed; there is nothing to return to.
   }
   try {
-    enterDirectory(directory, cannotEnter);
     return action();
   } finally {
-    try {
-      process.chdir(previous ?? path.parse(directory).root);
-    } catch {
-      process.chdir(path.parse(directory).root);
-    }
+    restoreWorkingDirectory(previous, root);
   }
+}
+
+/**
+ * Run `action` with the working directory anchored at `directory`, and
+ * restore the previous working directory afterwards. `action` must be
+ * synchronous: see the cwd invariant at borrowWorkingDirectory.
+ */
+function inDirectory<T>(
+  directory: string,
+  action: () => T,
+  cannotEnter?: (directory: string, error: unknown) => Error,
+): T {
+  return borrowWorkingDirectory(path.parse(directory).root, () => {
+    enterDirectory(directory, cannotEnter);
+    return action();
+  });
 }
 
 /**
@@ -1404,8 +1472,9 @@ export function createDirectoryInPlace(
   directory: string,
   readOnly: ReadOnlyIdentities = NO_READ_ONLY_IDENTITIES,
 ): void {
-  const root = path.parse(directory).root;
-  inDirectory(root, () => {
+  // Not inDirectory at the root: the root is not this call's business, and may
+  // not be enterable (#5990). Each enterDirectory below checks what it enters.
+  borrowWorkingDirectory(path.parse(directory).root, () => {
     const missing: string[] = [];
     let current = directory;
     for (;;) {
