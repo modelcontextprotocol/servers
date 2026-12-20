@@ -1071,13 +1071,15 @@ export async function readFileContent(
  * The most file bytes one call returns as whole-file text, from one file or
  * from all the files of a read_multiple_files call together (#5968).
  *
- * A result carries its text twice (the text block and structuredContent), so a
- * 210 MB log became a 424 MB message and cost the server 1.8 GB of memory. 10
- * MiB is far more text than a model can take in, so no read a model can use is
- * refused, and it keeps the message to tens of megabytes. It is a constant,
+ * A 210 MB log became a 424 MB message and cost the server 1.8 GB of memory.
+ * The limit is what a client can receive: the SDK's stdio transport closes the
+ * connection on a message over 10 MiB by default, a result carries its text
+ * twice (the text block and structuredContent), and JSON escapes every quote,
+ * backslash and line break on top. 4 MiB leaves ordinary text room for that;
+ * text that is mostly such characters can still exceed it. It is a constant,
  * not an option: head and tail read part of a larger file.
  */
-export const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
+export const MAX_TEXT_READ_BYTES = 4 * 1024 * 1024;
 
 // How much of a file is searched for a NUL byte, which text does not contain:
 // the test, and the length, git uses to tell binary files from text.

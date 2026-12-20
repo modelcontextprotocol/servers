@@ -73,6 +73,11 @@ describe.each(["read_text_file", "read_file"])("%s", (tool) => {
     });
     expect(result.isError).toBeFalsy();
     expect(textOf(result) === content).toBe(true);
+    // The message an SDK stdio client accepts by default, which the limit is
+    // chosen to stay under.
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(
+      10 * 1024 * 1024,
+    );
   });
 
   it("refuses one byte more, giving the size, the limit and head/tail", async () => {
@@ -82,7 +87,7 @@ describe.each(["read_text_file", "read_file"])("%s", (tool) => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain(TOO_LARGE);
     expect(textOf(result)).toContain(`${LIMIT + 1} bytes`);
-    expect(textOf(result)).toContain(`the limit is ${LIMIT} bytes (10.00 MB)`);
+    expect(textOf(result)).toContain(`the limit is ${LIMIT} bytes (4.00 MB)`);
     expect(textOf(result)).toContain("head or tail");
   });
 });
