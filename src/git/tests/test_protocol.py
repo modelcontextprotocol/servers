@@ -892,6 +892,25 @@ async def test_git_create_branch_from_base_branch(repo: git.Repo):
     assert repo.heads["derived"].commit == repo.heads["base"].commit
 
 
+async def test_git_create_branch_from_a_base_branch_named_null(repo: git.Repo):
+    # #5176: SDKs before 2.4 JSON-decoded the string "null" to None, so the new
+    # branch silently started from the current branch instead of this one.
+    repo.git.checkout("-b", "null")
+    add_commits(repo, 1)
+    repo.git.checkout("main")
+    result = await call(
+        None,
+        "git_create_branch",
+        {
+            "repo_path": str(root_of(repo)),
+            "branch_name": "derived",
+            "base_branch": "null",
+        },
+    )
+    assert result == text_result("Created branch 'derived' from 'null'")
+    assert repo.heads["derived"].commit == repo.heads["null"].commit
+
+
 async def test_git_create_branch_unknown_base_is_error(repo: git.Repo):
     assert await call(
         None,
@@ -1402,6 +1421,25 @@ async def test_git_branch_contains_and_not_contains(repo: git.Repo):
         {"repo_path": root, "branch_type": "local", "not_contains": commit.hexsha},
     )
     assert not_contains == text_result("main")
+
+
+@pytest.mark.parametrize(
+    ("argument", "expected"), [("contains", "null"), ("not_contains", "main")]
+)
+async def test_git_branch_filters_by_a_branch_named_null(
+    repo: git.Repo, argument: str, expected: str
+):
+    # #5176: SDKs before 2.4 JSON-decoded the string "null" to None, which
+    # dropped the filter and listed every branch.
+    repo.git.checkout("-b", "null")
+    add_commits(repo, 1)
+    repo.git.checkout("main")
+    result = await call(
+        None,
+        "git_branch",
+        {"repo_path": str(root_of(repo)), "branch_type": "local", argument: "null"},
+    )
+    assert result == text_result(expected)
 
 
 async def test_git_branch_keeps_names_holding_unicode_line_separators(

@@ -103,7 +103,9 @@ Node **24** for the TypeScript servers: the development version and the oldest
 supported (`engines` is `>=24`), and CI validates each TypeScript server on 24
 and 26 in parallel legs. Python **>= 3.10** for the Python servers, at the version each server's `.python-version` pins,
 except `fetch`, whose floor is **>= 3.11.5**: no `soupsieve` release patched
-against its open advisories supports an older Python (#5546). A server's
+against its open advisories supports an older Python (#5546); and `git`, whose
+floor is **>= 3.11**: `mcp` 2.4, the first SDK that passes the string `"null"`
+to an optional string argument unchanged, supports no older one (#5176). A server's
 floor is the `requires-python` in its `pyproject.toml`; raise one only when a
 dependency forces it, and record the exception here. Python
 dependencies are managed with **`uv`, never `pip`**.

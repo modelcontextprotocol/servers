@@ -242,9 +242,8 @@ async def test_non_utf8_path_is_shown_with_replacement_characters(repo: git.Repo
 
 
 async def test_a_revision_named_null_is_that_revision(repo: git.Repo):
-    """The SDK JSON-decodes a string argument whose type is not exactly `str`,
-    which turns "null" into None (#5176): `target` is a plain `str`, so the
-    name arrives, and is never read as "no target"."""
+    """A branch may be named `null` (#5176): the name arrives as a string, and
+    is never read as "no target"."""
     repo.git.branch("null")
     commit_file(repo, "new.txt", "1\n")
     assert await files(repo, scope="revision", target="null") == [
