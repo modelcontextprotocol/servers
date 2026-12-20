@@ -1581,45 +1581,105 @@ function indentUnit(lines: string[]): string {
 }
 
 /**
+ * How many leading spaces the lines of an edit use for one indent level: the
+ * narrowest indent made of spaces alone or, when there is none, the narrowest
+ * run of spaces beside a tab. 1 when no line is indented with spaces.
+ */
+function spaceWidth(lines: string[]): number {
+  const withoutTabs = lines.filter(
+    (line) => !leadingWhitespace(line).includes("\t"),
+  );
+  return (
+    indentUnit(withoutTabs).length ||
+    indentUnit(lines.map((line) => line.replaceAll("\t", ""))).length ||
+    1
+  );
+}
+
+/**
  * Reindents one replacement line for the whitespace-tolerant matcher: it gets
  * the indentation of `fileLine` (the file line it replaces), plus or minus the
  * difference between its own indentation and `oldLine`'s (the oldText line
  * that matched `fileLine`). A dedent never goes below no indentation. A blank
  * line is kept as given.
  *
- * When the edit and the file indent with different characters (tabs in one,
- * spaces in the other), the difference is counted in indent levels of the
- * edit's unit and applied in the file's unit, so four spaces of extra
- * indent in the edit become one tab in a tab-indented file.
+ * Each line's own leading whitespace is measured, so an edit may mix tabs and
+ * spaces (#5975): a space is one column and a tab is one indent level.
+ *
+ * - In a file indented with spaces, a level is `fileUnit` wide, and the
+ *   difference is applied in columns: a tab becomes one `fileUnit`, and a
+ *   space stays one space.
+ * - In a file indented with tabs, a level is `editWidth` wide, and the
+ *   difference is applied in whole levels, one tab each, ahead of any spaces
+ *   that align the file line's text after its tabs. Where one of the two
+ *   indents extends the other and starts with a tab, what it adds is applied
+ *   as written instead, so alignment spaces survive there too.
+ * - In a file with no indentation, the line keeps its own characters, less
+ *   `oldLine`'s width from the front. A tab that width ends inside leaves the
+ *   rest of its columns as spaces, after any tabs that remain.
  */
 function reindentLine(
   line: string,
   fileLine: string,
   oldLine: string,
-  editUnit: string,
+  editWidth: number,
   fileUnit: string,
 ): string {
   const body = line.trimStart();
   if (body === "") return line;
   const fileIndent = leadingWhitespace(fileLine);
   const newIndent = leadingWhitespace(line);
-  const delta = newIndent.length - leadingWhitespace(oldLine).length;
-  if (editUnit && fileUnit && (editUnit === "\t") !== (fileUnit === "\t")) {
-    const levels = Math.trunc(delta / editUnit.length);
-    const indent =
-      levels >= 0
-        ? fileIndent + fileUnit.repeat(levels)
-        : fileIndent.slice(
-            0,
-            Math.max(0, fileIndent.length + levels * fileUnit.length),
-          );
-    return indent + body;
+  const oldIndent = leadingWhitespace(oldLine);
+  const tabFile = fileUnit === "\t";
+  const levelWidth = tabFile ? editWidth : fileUnit.length || editWidth;
+  // Counted, not expanded: the product can be far longer than the edit.
+  const columns = (indent: string): number =>
+    indent.length + countTabs(indent) * (levelWidth - 1);
+  const delta = columns(newIndent) - columns(oldIndent);
+
+  if (!tabFile) {
+    if (delta < 0) {
+      return fileIndent.slice(0, Math.max(0, fileIndent.length + delta)) + body;
+    }
+    if (fileUnit !== "" && newIndent.includes("\t")) {
+      return fileIndent + " ".repeat(delta) + body;
+    }
+    let start = 0;
+    let left = columns(oldIndent);
+    for (; left > 0; start++) {
+      left -= newIndent[start] === "\t" ? levelWidth : 1;
+    }
+    return fileIndent + newIndent.slice(start) + " ".repeat(-left) + body;
   }
-  const indent =
-    delta >= 0
-      ? fileIndent + newIndent.slice(newIndent.length - delta)
-      : fileIndent.slice(0, Math.max(0, fileIndent.length + delta));
-  return indent + body;
+
+  // Where the file line's tabs end; a line with none is extended at its end.
+  const tabsEnd = fileIndent.lastIndexOf("\t") + 1 || fileIndent.length;
+  const indentBy = (added: string): string =>
+    fileIndent.slice(0, tabsEnd) + added + fileIndent.slice(tabsEnd) + body;
+  if (newIndent.startsWith("\t") && newIndent.startsWith(oldIndent)) {
+    return indentBy(newIndent.slice(oldIndent.length));
+  }
+  if (oldIndent.startsWith("\t") && oldIndent.startsWith(newIndent)) {
+    const removed = oldIndent.slice(newIndent.length);
+    if (fileIndent.endsWith(removed)) {
+      return fileIndent.slice(0, fileIndent.length - removed.length) + body;
+    }
+  }
+  const levels = Math.trunc(delta / levelWidth);
+  if (levels >= 0) return indentBy("\t".repeat(levels));
+  const tabs = countTabs(fileIndent);
+  if (tabs === 0) {
+    return fileIndent.slice(0, Math.max(0, fileIndent.length + levels)) + body;
+  }
+  let seen = 0;
+  return (
+    fileIndent.replaceAll("\t", () => (seen++ < tabs + levels ? "\t" : "")) +
+    body
+  );
+}
+
+function countTabs(text: string): number {
+  return text.split("\t").length - 1;
 }
 
 // What the no-match error shows (#2034). A model that sent oldText which
@@ -1922,7 +1982,7 @@ async function applyFileEditsInTurn(
         // replaces, shifted by however much the edit indents or dedents it
         // relative to the matching oldText line (#4990). Lines beyond
         // oldText's length are placed relative to its last line.
-        const editUnit = indentUnit([...oldLines, ...replacementLines]);
+        const editWidth = spaceWidth([...oldLines, ...replacementLines]);
         const fileUnit = indentUnit(contentLines);
         const newLines = replacementLines.map((line, j) => {
           const k = Math.min(j, oldLines.length - 1);
@@ -1930,7 +1990,7 @@ async function applyFileEditsInTurn(
             line,
             potentialMatch[k],
             oldLines[k],
-            editUnit,
+            editWidth,
             fileUnit,
           );
         });
