@@ -27,7 +27,7 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete` (all below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below) and `--confine-roots` (under Method 2).
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -80,6 +80,16 @@ mcp-server-filesystem --allow-unconfirmed-delete /path/to/dir1
 ```
 
 The server logs this to stderr at startup. The flag changes nothing for a client that can be asked: its user is still asked. That includes a client that supports elicitation but has nobody to answer, such as an agent running unattended, which typically cancels the question: nothing is deleted. It does not lift any other check either, and with `--read-only` the delete tools are not served at all.
+
+### Compact directory trees
+
+`directory_tree` returns its JSON indented by two spaces. Add `--compact-tree` to return the same JSON without any indentation or line breaks, which costs a model fewer tokens, about half as many on a large tree:
+
+```bash
+mcp-server-filesystem --compact-tree /path/to/dir1
+```
+
+The entries, `depth` and `excludePatterns` are unchanged: only the formatting whitespace goes, from both the text and the structured content. The flag is off by default, applies to every client of the server and to no other tool, and is logged to stderr at startup.
 
 ### Method 2: MCP Roots (Deprecated, 2025-era clients only)
 
@@ -184,6 +194,9 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     Bytes that are not valid UTF-8 come back as the replacement character U+FFFD,
     not as an error. To get the exact bytes of a binary file or a file in another
     encoding, use `read_media_file`, which returns them as base64
+  - Without `head` or `tail`, a file over 4 MiB is refused with an error that
+    gives its size, rather than read whole or cut short, and so is a binary file
+    (one with a NUL byte in its first 8000 bytes, which includes most UTF-16 text)
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
@@ -208,6 +221,10 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Read multiple files simultaneously
   - Input: `paths` (string[])
   - Failed reads won't stop the entire operation
+  - One call returns at most 4 MiB of files. They are read in the order given,
+    and one that does not fit in what is left is reported as an error in its
+    place, as is a binary file (see `read_text_file`); read it in another call,
+    or with `read_text_file` and `head` or `tail`
 
 - **write_file**
   - Create new file or overwrite existing (exercise caution with this)
@@ -272,6 +289,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Returns detailed diff and match information for dry runs, otherwise applies changes
   - Matching: `oldText` must match the file's text exactly, except that line endings never matter and, when there is no exact match, a run of whole lines matches if each line is equal once leading and trailing whitespace is ignored. Whitespace inside a line must match; nothing fuzzier is tried. A newline at the end of `oldText` ends its last line rather than adding an empty one, so whole lines copied with their final newline still match when only indentation differs; the matched lines must then be followed by a newline in the file, and that newline is kept only if `newText` also ends with one
   - If any edit has no match, no edits are applied, and the error names the edit, quotes the closest lines of the file with line numbers, and shows the first line that differs (JSON-quoted, so tabs and trailing spaces are visible)
+  - An empty `oldText` does not say which text to replace, so it is refused, in a dry run too, and no edits are applied. The exception is a file that is empty, or that an earlier edit in the same call emptied: there `newText` becomes the content. To add text to the end of a file use `append_file`, and to replace all of it use `write_file`
   - Best Practice: Always use dryRun first to preview changes before applying them
 
 - **create_directory**
@@ -303,6 +321,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `source` (string)
     - `destination` (string)
   - Fails if destination exists
+  - A source that is itself a symbolic link (on Windows, a junction too) is
+    refused with `Cannot move: <source> is a symbolic link. Neither the link
+    nor its target was moved`, wherever the link leads. A link higher up the
+    path is resolved, as it is for every tool. To move what a link points to,
+    give its real path
   - A directory cannot be moved into itself: a destination inside the source
     directory fails with `Cannot move a directory into itself: <destination>
     is inside <source>`, and nothing is moved
@@ -412,7 +435,9 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
           are not read, so whether they hold anything is not reported
   - A `depth` limit also keeps the walk out of deeper levels entirely, so
     entries below it do not count toward the 100,000-entry bound
-  - Output is formatted with 2-space indentation for readability
+  - Output is formatted with 2-space indentation for readability, or without
+    any formatting whitespace when the server was started with
+    [`--compact-tree`](#compact-directory-trees)
   - Bounded: see [Slow and very large trees](#slow-and-very-large-trees)
 - **get_file_info**
   - Get detailed file/directory metadata
@@ -493,6 +518,14 @@ The mapping for filesystem tools is:
 ## Requirements
 
 Node.js 24 or later, when the server runs through `npx` or from source.
+
+The server also runs under Node's [permission model](https://nodejs.org/api/permissions.html)
+(`node --permission`), as a second barrier beside its own checks. Start it with
+`node` rather than `npx`, and grant read access to the installed packages and to
+each allowed directory (the directory itself and `<dir>/*`), and write access to
+`<dir>/*`. It can be started from any directory. With only those grants
+`--read-only-dir` does not work: the server refuses to start, because that option
+also reads every directory above the one it protects.
 
 ## Streamable HTTP
 

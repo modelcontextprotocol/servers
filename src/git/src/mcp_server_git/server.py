@@ -512,13 +512,13 @@ def git_add(repo: git.Repo, files: list[str]) -> str:
 
 
 def git_reset(repo: git.Repo) -> str:
-    if repo.head.is_valid():
-        repo.index.reset()
-    else:
-        # Unborn branch (#5742): there is no HEAD tree to read back, so
-        # index.reset() fails. Resetting to nothing empties the index, as
-        # `git reset` does here; the working tree is not touched.
-        repo.git.read_tree("--empty")
+    # git's own reset rather than GitPython's index.reset(), which rewrites the
+    # index and nothing else: a merge, cherry-pick or revert in progress has to
+    # end with it, or the next git_commit records a merge of a branch whose
+    # changes were just unstaged (#5973). Git also resets an unborn branch,
+    # which has no HEAD tree to read back (#5742), by emptying the index. With
+    # no arguments there is no revision a file named HEAD could be mistaken for.
+    repo.git.reset()
     return "All staged changes reset"
 
 
@@ -573,6 +573,21 @@ def git_create_branch(
         raise FlagInjectionError(
             f"Invalid base branch: '{base_branch}' - cannot start with '-'"
         )
+    # GitPython's create_head writes the ref file itself and accepts names
+    # `git branch` refuses: a branch "HEAD" would shadow the real HEAD (#5974).
+    # So ask git. It exits 0 for "@{-1}" too, but prints the branch that stands
+    # for, so a valid name is one git prints back unchanged. create_head takes
+    # a leading "refs/heads/" as the ref's own prefix, so check what follows it.
+    short_name = branch_name.removeprefix("refs/heads/")
+    try:
+        valid = repo.git.check_ref_format("--branch", short_name) == short_name
+    except (git.GitCommandError, ValueError):
+        # ValueError: a NUL character, which cannot be passed to a command.
+        valid = False
+    if not valid:
+        raise ValueError(
+            f"Invalid branch name: '{branch_name}' - not a valid git branch name"
+        )
     # The base is a reference (a branch, tag or remote-tracking ref) when one
     # has that name, otherwise any commit-ish (a SHA, `HEAD~2`). With no base,
     # it is the current branch, or the current commit on a detached HEAD, where
@@ -619,14 +634,21 @@ def git_checkout(repo: git.Repo, branch_name: str) -> str:
         raise FlagInjectionError(
             f"Invalid branch name: '{branch_name}' - cannot start with '-'"
         )
-    repo.rev_parse(
-        branch_name
-    )  # Validates branch_name is a real git ref, throws BadName if not
+    # Git resolves the name, not GitPython's `rev_parse`: that one takes a
+    # `<sha>-dirty` name for the commit <sha>, which git does not (#5972).
+    try:
+        repo.git.rev_parse("--verify", "--quiet", branch_name)
+    except git.GitCommandError as e:
+        raise BadName(branch_name) from e
     # --quiet: the reply below does not use git's output, and without it git
     # also looks inside each checked-out submodule of the new branch for local
     # changes, where the server treats a submodule as one entry.
-    repo.git.checkout("--quiet", branch_name)
-    # rev_parse accepts any revision, so branch_name may have been a sha, tag or
+    # "--": the name is only ever a revision. Without it, git takes a name that
+    # is no revision as a path, and overwrites that file's uncommitted changes
+    # with the staged copy. With it, git also refuses a revision that is not a
+    # commit (a tree or a blob).
+    repo.git.checkout("--quiet", branch_name, "--")
+    # Any revision is accepted, so branch_name may have been a sha, tag or
     # remote-tracking ref rather than a branch. Report what actually happened instead of
     # claiming a branch switch; a detached HEAD is easy to commit onto by mistake.
     if repo.head.is_detached:

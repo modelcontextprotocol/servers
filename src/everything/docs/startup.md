@@ -36,7 +36,7 @@
     - **2025 era**: everything else, classified by the SDK's `isLegacyRequest`, keeps the sessionful wiring: a server per session, created on the `initialize` **POST**, with **GET** for the standalone SSE stream and **DELETE** to end the session. Transports are stored by `sessionId`, an event store makes streams resumable, and the session's `cleanup()` runs when it closes. Sessionful serving keeps the server-to-client channel the legacy shim needs for elicitation, sampling and roots.
     - A 2025-era session with no request still running and no stream open for `SESSION_IDLE_TIMEOUT_MILLIS` (default 30 minutes; `0` disables it) is closed by the server, as if its client had sent the DELETE; its next request is answered `404`.
     - A session-less POST's body is parsed once (up to 4 MiB) to classify it and serve it.
-    - With `MCP_AUTH_TOKENS` set, every request to `/mcp` needs one of its bearer tokens (`401` otherwise), and the token's principal is passed to the 2026-07-28 factory. `SIGINT` also ends the app's webhook subscriptions.
+    - With `MCP_AUTH_TOKENS` set, every request to `/mcp` needs one of its bearer tokens (`401` otherwise), and the token's principal is passed to the 2026-07-28 factory. A 2025-era session is bound to the principal that initialized it: any other principal's request for it is answered `404`, like one for an unknown session. `SIGINT` also ends the app's webhook subscriptions.
   - **SSE** and **Streamable HTTP** bind their port (`PORT`, default `3001`) through `listenOrExit()` in `transports/listen.ts`.
     - The listening line is printed only once the port is bound.
     - A bind failure, such as a port already in use, is reported on stderr and the process exits non-zero.

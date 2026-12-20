@@ -499,6 +499,7 @@ describe("parseArgs with --read-only-dir", () => {
       confineRoots: false,
       readOnlyDirectories: ["/b", "/c"],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
   });
@@ -516,6 +517,7 @@ describe("parseArgs with --read-only-dir", () => {
       confineRoots: false,
       readOnlyDirectories: [],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
   });

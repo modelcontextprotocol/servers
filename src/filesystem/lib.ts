@@ -28,6 +28,7 @@ import {
   readFileInDirectory,
   removeEntryInDirectory,
   renameIntoDirectory,
+  startingDirectory,
   statInDirectory,
   type DeletionIdentity,
 } from "./pinned-directory.js";
@@ -311,8 +312,9 @@ function resolveRelativePathAgainstAllowedDirectories(
   allowedDirectories: readonly string[],
 ): string {
   if (allowedDirectories.length === 0) {
-    // Fallback to process.cwd() if no allowed directories are set
-    return path.resolve(process.cwd(), relativePath);
+    // Refused in any case, so this only gives the refusal a path to name. Not
+    // process.cwd(), which can be where an earlier call left the process.
+    return path.resolve(startingDirectory(), relativePath);
   }
 
   // Try to resolve relative path against each allowed directory
@@ -572,6 +574,19 @@ async function anchorInAllowedDirectory(
   };
 }
 
+/** The operations that refuse a path that is itself a symlink. */
+type LinkRefusingOperation = "delete" | "move";
+
+/** That refusal. It names the link as requested, never where it leads. */
+function linkRefusal(
+  operation: LinkRefusingOperation,
+  linkPath: string,
+): Error {
+  return new Error(
+    `Cannot ${operation}: ${linkPath} is a symbolic link. Neither the link nor its target was ${operation}d`,
+  );
+}
+
 /**
  * Resolve a path lexically inside the allowed directories to its real
  * location, refusing it if that location is outside them.
@@ -593,18 +608,27 @@ async function anchorInAllowedDirectory(
  * missing is named as broken (#5191); and a chain of symlinks too long to
  * follow is reported as a loop.
  *
- * With `refuseLink`, a path whose own last component is a symlink is refused
- * instead of followed, wherever the link leads (#5723); links above it are
- * still resolved. The last realpath then only supplies the on-disk spelling of
+ * With `refuseLinkTo`, naming the operation, a path whose own last component is
+ * a symlink is refused instead of followed, wherever the link leads (#5723,
+ * #5976); links above it are still resolved. The last realpath then only supplies the on-disk spelling of
  * that component, and only where it names the same entry of the same directory,
  * so a link put there after the walk saw a file or a directory is not followed
- * either.
+ * either. An allowed directory that is itself given as a symlink is the walk's
+ * start, not a step of it, so a move checks it first, before the link is
+ * resolved; a delete refuses every allowed directory (findDeletable).
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
-  refuseLink: boolean,
+  refuseLinkTo: LinkRefusingOperation | undefined,
 ): Promise<string> {
+  if (
+    refuseLinkTo === "move" &&
+    allowedDirectories.some((dir) => path.relative(dir, absolutePath) === "") &&
+    (await lstatEntry(absolutePath))?.isSymbolicLink()
+  ) {
+    throw linkRefusal(refuseLinkTo, absolutePath);
+  }
   const anchor = await anchorInAllowedDirectory(
     absolutePath,
     allowedDirectories,
@@ -690,7 +714,7 @@ async function resolveUnicodeEquivalentPath(
 
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
-    if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
+    if (refuseLinkTo && tail.length === 0 && anchor.parts.length > 0) {
       const directory = await realpathWithTimeout(path.dirname(currentPath));
       const name = path.basename(currentPath);
       const asWalked = path.join(directory, name);
@@ -792,10 +816,8 @@ async function resolveUnicodeEquivalentPath(
       continue;
     }
 
-    if (refuseLink && part.via === undefined && pending.length === 0) {
-      throw new Error(
-        `Cannot delete: ${absolutePath} is a symbolic link. Neither the link nor its target was deleted`,
-      );
+    if (refuseLinkTo && part.via === undefined && pending.length === 0) {
+      throw linkRefusal(refuseLinkTo, absolutePath);
     }
     hops += 1;
     if (hops > MAX_SYMLINK_HOPS) {
@@ -889,10 +911,11 @@ async function resolveUnicodeEquivalentPath(
 // the read-only directories, and is refused when the resolved path falls in
 // one, so a write tool cannot skip the check: the mode is required, and the
 // "write" overload does not compile without the list. A "move" (move_file's
-// two ends) is a write that is also refused when the path contains one. A
-// "delete" (#5723) is checked as a move is, and is also refused when the path
-// is itself a symlink: every other mode resolves one to its target, which is
-// the one thing a delete must never act on.
+// destination) is a write that is also refused when the path contains one. A
+// "move-source" (#5976) and a "delete" (#5723) are checked as a move is, and
+// are also refused when the path is itself a symlink: every other mode resolves
+// one to its target, an entry the caller did not name, which would then be
+// moved or deleted in place of the link.
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
@@ -901,13 +924,13 @@ export async function validatePath(
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "write" | "move" | "delete",
+  access: "write" | "move" | "move-source" | "delete",
   readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "read" | "write" | "move" | "delete",
+  access: "read" | "write" | "move" | "move-source" | "delete",
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   // A path that is not valid UTF-8 text may name a different entry from the
@@ -916,7 +939,11 @@ export async function validatePath(
   const resolved = await resolveAllowedPath(
     requestedPath,
     allowedDirectories,
-    access === "delete",
+    access === "move-source"
+      ? "move"
+      : access === "delete"
+        ? "delete"
+        : undefined,
   );
   assertRepresentableRequestPath(resolved);
   if (access !== "read") {
@@ -934,7 +961,7 @@ export async function validatePath(
 async function resolveAllowedPath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  refuseLink: boolean,
+  refuseLinkTo: LinkRefusingOperation | undefined,
 ): Promise<string> {
   const expandedPath = expandHome(requestedPath);
   // Do not silently reinterpret a Windows drive path as a relative POSIX path.
@@ -996,7 +1023,7 @@ async function resolveAllowedPath(
     return await resolveUnicodeEquivalentPath(
       absolute,
       allowedDirectories,
-      refuseLink,
+      refuseLinkTo,
     );
   } catch (error) {
     // The allowed directory itself is gone, so no parent of the path exists.
@@ -1054,12 +1081,104 @@ export async function statListedEntry(
   }
 }
 
+/**
+ * The whole file in `encoding`, whatever its size: read_media_file's base64.
+ * A tool returning text reads through readTextFileContent, which is bounded.
+ */
 export async function readFileContent(
   filePath: string,
   encoding: string = "utf-8",
 ): Promise<string> {
   return (await readFileInDirectory(filePath)).toString(
     encoding as BufferEncoding,
+  );
+}
+
+/**
+ * The most file bytes one call returns as whole-file text, from one file or
+ * from all the files of a read_multiple_files call together (#5968).
+ *
+ * A 210 MB log became a 424 MB message and cost the server 1.8 GB of memory.
+ * The limit is what a client can receive: the SDK's stdio transport closes the
+ * connection on a message over 10 MiB by default, a result carries its text
+ * twice (the text block and structuredContent), and JSON escapes every quote,
+ * backslash and line break on top. 4 MiB leaves ordinary text room for that;
+ * text that is mostly such characters can still exceed it. It is a constant,
+ * not an option: head and tail read part of a larger file.
+ */
+export const MAX_TEXT_READ_BYTES = 4 * 1024 * 1024;
+
+// How much of a file is searched for a NUL byte, which text does not contain:
+// the test, and the length, git uses to tell binary files from text.
+const BINARY_CHECK_BYTES = 8000;
+
+const TEXT_READ_CHUNK_SIZE = 64 * 1024;
+
+/**
+ * The whole file at `filePath` as UTF-8 text, and how many bytes it holds.
+ * Refuses a file over MAX_TEXT_READ_BYTES, or over `available`, what is left of
+ * that for a call that has already read other files; nothing is truncated, so
+ * a partial file is never taken for a whole one. Refuses a binary file too.
+ *
+ * The size comes from the descriptor that is read, so it is the opened file's.
+ * The read stops one byte past the limit whatever that size was: a file can
+ * grow while it is read, and one under /proc reports a size of 0.
+ */
+export async function readTextFileContent(
+  filePath: string,
+  available: number = MAX_TEXT_READ_BYTES,
+): Promise<{ text: string; bytes: number }> {
+  const file = await openFileForReading(filePath);
+  try {
+    if (file.size > available) {
+      throw textReadRefusal(file.size, available);
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(
+        Math.min(TEXT_READ_CHUNK_SIZE, available + 1 - bytes),
+      );
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, bytes);
+      if (bytesRead === 0) break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      bytes += bytesRead;
+      if (bytes > available) {
+        throw textReadRefusal(undefined, available);
+      }
+    }
+    const content = Buffer.concat(chunks, bytes);
+    if (content.subarray(0, BINARY_CHECK_BYTES).includes(0)) {
+      throw new Error(
+        "Not a text file: it has a NUL byte near its start. " +
+          "Use read_media_file, which returns the exact bytes of any file as base64",
+      );
+    }
+    return { text: content.toString("utf-8"), bytes };
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * The refusal of a file of `size` bytes, or of one that turned out to hold more
+ * than `available` bytes when its size (undefined here) did not say so.
+ */
+function textReadRefusal(size: number | undefined, available: number): Error {
+  const actual =
+    size === undefined
+      ? `more than ${available} bytes`
+      : `${size} bytes (${formatSize(size)})`;
+  const limit = `${MAX_TEXT_READ_BYTES} bytes (${formatSize(MAX_TEXT_READ_BYTES)})`;
+  if (available < MAX_TEXT_READ_BYTES && (size ?? 0) <= MAX_TEXT_READ_BYTES) {
+    return new Error(
+      `Not read: the file is ${actual}, and the files before it leave ${available} bytes ` +
+        `of the ${limit} one call returns. Read it in another call`,
+    );
+  }
+  return new Error(
+    `File too large to read whole: it is ${actual}, and the limit is ${limit}. ` +
+      "Use read_text_file with the head or tail parameter to read its first or last lines",
   );
 }
 
@@ -1489,45 +1608,105 @@ function indentUnit(lines: string[]): string {
 }
 
 /**
+ * How many leading spaces the lines of an edit use for one indent level: the
+ * narrowest indent made of spaces alone or, when there is none, the narrowest
+ * run of spaces beside a tab. 1 when no line is indented with spaces.
+ */
+function spaceWidth(lines: string[]): number {
+  const withoutTabs = lines.filter(
+    (line) => !leadingWhitespace(line).includes("\t"),
+  );
+  return (
+    indentUnit(withoutTabs).length ||
+    indentUnit(lines.map((line) => line.replaceAll("\t", ""))).length ||
+    1
+  );
+}
+
+/**
  * Reindents one replacement line for the whitespace-tolerant matcher: it gets
  * the indentation of `fileLine` (the file line it replaces), plus or minus the
  * difference between its own indentation and `oldLine`'s (the oldText line
  * that matched `fileLine`). A dedent never goes below no indentation. A blank
  * line is kept as given.
  *
- * When the edit and the file indent with different characters (tabs in one,
- * spaces in the other), the difference is counted in indent levels of the
- * edit's unit and applied in the file's unit, so four spaces of extra
- * indent in the edit become one tab in a tab-indented file.
+ * Each line's own leading whitespace is measured, so an edit may mix tabs and
+ * spaces (#5975): a space is one column and a tab is one indent level.
+ *
+ * - In a file indented with spaces, a level is `fileUnit` wide, and the
+ *   difference is applied in columns: a tab becomes one `fileUnit`, and a
+ *   space stays one space.
+ * - In a file indented with tabs, a level is `editWidth` wide, and the
+ *   difference is applied in whole levels, one tab each, ahead of any spaces
+ *   that align the file line's text after its tabs. Where one of the two
+ *   indents extends the other and starts with a tab, what it adds is applied
+ *   as written instead, so alignment spaces survive there too.
+ * - In a file with no indentation, the line keeps its own characters, less
+ *   `oldLine`'s width from the front. A tab that width ends inside leaves the
+ *   rest of its columns as spaces, after any tabs that remain.
  */
 function reindentLine(
   line: string,
   fileLine: string,
   oldLine: string,
-  editUnit: string,
+  editWidth: number,
   fileUnit: string,
 ): string {
   const body = line.trimStart();
   if (body === "") return line;
   const fileIndent = leadingWhitespace(fileLine);
   const newIndent = leadingWhitespace(line);
-  const delta = newIndent.length - leadingWhitespace(oldLine).length;
-  if (editUnit && fileUnit && (editUnit === "\t") !== (fileUnit === "\t")) {
-    const levels = Math.trunc(delta / editUnit.length);
-    const indent =
-      levels >= 0
-        ? fileIndent + fileUnit.repeat(levels)
-        : fileIndent.slice(
-            0,
-            Math.max(0, fileIndent.length + levels * fileUnit.length),
-          );
-    return indent + body;
+  const oldIndent = leadingWhitespace(oldLine);
+  const tabFile = fileUnit === "\t";
+  const levelWidth = tabFile ? editWidth : fileUnit.length || editWidth;
+  // Counted, not expanded: the product can be far longer than the edit.
+  const columns = (indent: string): number =>
+    indent.length + countTabs(indent) * (levelWidth - 1);
+  const delta = columns(newIndent) - columns(oldIndent);
+
+  if (!tabFile) {
+    if (delta < 0) {
+      return fileIndent.slice(0, Math.max(0, fileIndent.length + delta)) + body;
+    }
+    if (fileUnit !== "" && newIndent.includes("\t")) {
+      return fileIndent + " ".repeat(delta) + body;
+    }
+    let start = 0;
+    let left = columns(oldIndent);
+    for (; left > 0; start++) {
+      left -= newIndent[start] === "\t" ? levelWidth : 1;
+    }
+    return fileIndent + newIndent.slice(start) + " ".repeat(-left) + body;
   }
-  const indent =
-    delta >= 0
-      ? fileIndent + newIndent.slice(newIndent.length - delta)
-      : fileIndent.slice(0, Math.max(0, fileIndent.length + delta));
-  return indent + body;
+
+  // Where the file line's tabs end; a line with none is extended at its end.
+  const tabsEnd = fileIndent.lastIndexOf("\t") + 1 || fileIndent.length;
+  const indentBy = (added: string): string =>
+    fileIndent.slice(0, tabsEnd) + added + fileIndent.slice(tabsEnd) + body;
+  if (newIndent.startsWith("\t") && newIndent.startsWith(oldIndent)) {
+    return indentBy(newIndent.slice(oldIndent.length));
+  }
+  if (oldIndent.startsWith("\t") && oldIndent.startsWith(newIndent)) {
+    const removed = oldIndent.slice(newIndent.length);
+    if (fileIndent.endsWith(removed)) {
+      return fileIndent.slice(0, fileIndent.length - removed.length) + body;
+    }
+  }
+  const levels = Math.trunc(delta / levelWidth);
+  if (levels >= 0) return indentBy("\t".repeat(levels));
+  const tabs = countTabs(fileIndent);
+  if (tabs === 0) {
+    return fileIndent.slice(0, Math.max(0, fileIndent.length + levels)) + body;
+  }
+  let seen = 0;
+  return (
+    fileIndent.replaceAll("\t", () => (seen++ < tabs + levels ? "\t" : "")) +
+    body
+  );
+}
+
+function countTabs(text: string): number {
+  return text.split("\t").length - 1;
 }
 
 // What the no-match error shows (#2034). A model that sent oldText which
@@ -1783,6 +1962,18 @@ async function applyFileEditsInTurn(
     const normalizedOld = normalizeLineEndings(edit.oldText);
     const normalizedNew = normalizeLineEndings(edit.newText);
 
+    // The exact match below finds "" at offset 0 of any content, which would
+    // put newText in front of text the caller never named (#5977). In empty
+    // content it is unambiguous: it matches all of it.
+    if (normalizedOld === "" && modifiedContent !== "") {
+      throw new Error(
+        `Edit ${index + 1} of ${edits.length}: oldText is empty, so it does ` +
+          "not say which text to replace. Copy the lines to change into " +
+          "oldText, or use write_file to replace the whole file. " +
+          "No edits were applied.",
+      );
+    }
+
     // If exact match exists, use it
     const at = modifiedContent.indexOf(normalizedOld);
     if (at !== -1) {
@@ -1830,7 +2021,7 @@ async function applyFileEditsInTurn(
         // replaces, shifted by however much the edit indents or dedents it
         // relative to the matching oldText line (#4990). Lines beyond
         // oldText's length are placed relative to its last line.
-        const editUnit = indentUnit([...oldLines, ...replacementLines]);
+        const editWidth = spaceWidth([...oldLines, ...replacementLines]);
         const fileUnit = indentUnit(contentLines);
         const newLines = replacementLines.map((line, j) => {
           const k = Math.min(j, oldLines.length - 1);
@@ -1838,7 +2029,7 @@ async function applyFileEditsInTurn(
             line,
             potentialMatch[k],
             oldLines[k],
-            editUnit,
+            editWidth,
             fileUnit,
           );
         });

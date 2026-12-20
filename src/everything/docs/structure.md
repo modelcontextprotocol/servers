@@ -281,7 +281,7 @@ src/everything
   - 2026-07-28: a session-less POST carrying the per-request envelope (classified by the SDK's `isLegacyRequest`) is served by `createMcpHandler`, a fresh server per request, publishing change notifications on the handler's bus.
   - Requires a bearer token on `/mcp` when `MCP_AUTH_TOKENS` is set (`bearer-auth.ts`), and holds the app's webhook subscriptions, which it ends on shutdown.
   - 2025 era: POST (JSON‑RPC), GET (SSE stream), and DELETE (session termination) using `NodeStreamableHTTPServerTransport` from `@modelcontextprotocol/node`.
-  - Uses an `InMemoryEventStore` for resumable sessions and tracks transports by `sessionId`.
-  - Answers a request for an unknown or ended `Mcp-Session-Id` with `404 Not Found`, and closes every open session on `SIGINT`.
+  - Uses an `InMemoryEventStore` for resumable sessions and tracks sessions by `sessionId`, each with the principal that initialized it.
+  - Answers a request for an unknown or ended `Mcp-Session-Id`, or for another principal's session, with `404 Not Found`, and closes every open session on `SIGINT`.
   - Closes a session that has been idle for `SESSION_IDLE_TIMEOUT_MILLIS` (`idle-sessions.ts`), which removes it and runs its `cleanup()` as a DELETE does.
   - Connects a fresh server instance on initialization POST and reuses the transport for subsequent requests.
