@@ -134,6 +134,15 @@ describe.each(ERAS)("move_file from a symlink, %s", (_version, mode) => {
     const client = await connectIn(mode, [link, real, dir]);
     await expectRefused(client, link);
     expect((await fs.lstat(real)).isDirectory()).toBe(true);
+
+    // Retargeted outside, then left dangling, while the server runs.
+    const elsewhere = path.join(outside, "elsewhere");
+    await fs.mkdir(elsewhere);
+    for (const target of [elsewhere, path.join(outside, "gone")]) {
+      await fs.rm(link);
+      await fs.symlink(target, link, "junction");
+      await expectRefused(client, link);
+    }
   });
 
   it("moves a source reached through a linked parent directory", async () => {

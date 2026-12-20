@@ -612,14 +612,21 @@ function linkRefusal(
  * that component, and only where it names the same entry of the same directory,
  * so a link put there after the walk saw a file or a directory is not followed
  * either. An allowed directory that is itself given as a symlink is the walk's
- * start, not a step of it, so a move checks it separately; a delete refuses
- * every allowed directory (findDeletable).
+ * start, not a step of it, so a move checks it first, before the link is
+ * resolved; a delete refuses every allowed directory (findDeletable).
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
   refuseLinkTo: LinkRefusingOperation | undefined,
 ): Promise<string> {
+  if (
+    refuseLinkTo === "move" &&
+    allowedDirectories.some((dir) => path.relative(dir, absolutePath) === "") &&
+    (await lstatEntry(absolutePath))?.isSymbolicLink()
+  ) {
+    throw linkRefusal(refuseLinkTo, absolutePath);
+  }
   const anchor = await anchorInAllowedDirectory(
     absolutePath,
     allowedDirectories,
@@ -628,13 +635,6 @@ async function resolveUnicodeEquivalentPath(
   /* v8 ignore next 3 -- validatePath calls this only after the same allow-list check passed, so a containing directory always exists */
   if (!anchor) {
     return absolutePath;
-  }
-  if (
-    refuseLinkTo === "move" &&
-    anchor.parts.length === 0 &&
-    (await lstatEntry(absolutePath))?.isSymbolicLink()
-  ) {
-    throw linkRefusal(refuseLinkTo, absolutePath);
   }
 
   // Each pending component remembers the symlink in the request that led to
