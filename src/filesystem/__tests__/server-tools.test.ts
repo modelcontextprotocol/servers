@@ -294,7 +294,7 @@ describe("server identity and tool list", () => {
                   "endings (LF or CRLF) never matter; when there is no exact match, a run of " +
                   "whole lines matches if each line is equal once leading and trailing " +
                   "whitespace is ignored, and newText then takes the file's indentation. " +
-                  "Whitespace inside a line must match.",
+                  "Whitespace inside a line must match. An empty oldText is refused unless the file is empty.",
               },
               newText: {
                 type: "string",
