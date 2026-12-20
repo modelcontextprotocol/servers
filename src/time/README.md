@@ -6,7 +6,7 @@ A Model Context Protocol server that provides time and timezone conversion capab
 
 Source: https://github.com/modelcontextprotocol/servers/tree/main/src/time
 
-Requires MCP Python SDK 2.x (`mcp>=2.3,<3`).
+Requires MCP Python SDK 2.x (`mcp>=2.4,<3`).
 
 ### Available Tools
 
@@ -36,7 +36,7 @@ The server speaks both eras of the Model Context Protocol over stdio, with nothi
 
 ### Results and errors
 
-The server is built on the SDK's high-level `MCPServer`. Each tool declares an `outputSchema` and returns its result twice: as `structuredContent`, and as the same object in indented JSON in a text block, for a client that does not read structured output.
+The server is built on the SDK's high-level `MCPServer`. Each tool declares an `outputSchema` and returns its result twice: as `structuredContent`, and as the same object in compact JSON in a text block, for a client that does not read structured output.
 
 - **A tool failure is an `isError` result** whose text the model can read and act on, prefixed `Error executing tool <name>: `. That covers an unknown or non-exact timezone (`Invalid timezone: '<name>' is not a known IANA timezone name`, a fixed message that names only the input and never the host's tz database path), an empty timezone (`Missing required argument: <argument>`), a time not in one of the accepted 24-hour forms (`HH:MM`, `HH:MM:SS`, `HH:MM:SS.ffffff`), a wall-clock time skipped by a clock change, and an argument missing or of the wrong type (the SDK's validation message).
 - **An ambiguous time is reported, not guessed.** On the day a clock change repeats a wall-clock time (a DST fall-back, such as 01:30 on 2024-11-03 in `America/New_York`), `convert_time` returns its first occurrence in `source` and `target`, and the second in `later_occurrence`: a `note` saying the time occurs twice, with that occurrence's own `source`, `target` and `time_difference`. For any other time `later_occurrence` is `null`.
@@ -46,6 +46,8 @@ The server is built on the SDK's high-level `MCPServer`. Each tool declares an `
 - The server registers no prompts or resources. Their list methods answer with empty lists.
 
 ## Installation
+
+Requires **Python 3.11 or newer**. `uvx` fetches a suitable interpreter on its own; with pip, install into an environment on 3.11 or later.
 
 ### Using uv (recommended)
 

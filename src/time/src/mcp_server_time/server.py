@@ -255,9 +255,8 @@ def get_zoneinfo(timezone_name: str) -> ZoneInfo:
 def parse_date(date_str: str) -> date:
     """The calendar date `date_str` names, accepting only `YYYY-MM-DD`.
 
-    The shape is checked first so every supported Python accepts the same
-    input: from 3.11 `date.fromisoformat` also takes `20270315` and
-    `2027-W11-1`.
+    The shape is checked first because `date.fromisoformat` also takes
+    `20270315` and `2027-W11-1`.
     """
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_str):
         try:
