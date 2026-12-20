@@ -25,7 +25,11 @@ let mcp: string;
 beforeEach(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
-  http = createApp().app.listen(0, "127.0.0.1");
+  // Not the developer's tokens, which would answer every request 401, and no
+  // timer for the 2025-era sessions these tests never open.
+  vi.stubEnv("MCP_AUTH_TOKENS", undefined);
+  const { app } = createApp({ sessionIdleTimeoutMillis: 0 });
+  http = app.listen(0, "127.0.0.1");
   await once(http, "listening");
   const address = http.address();
   if (address === null || typeof address === "string")
@@ -38,6 +42,7 @@ afterEach(async () => {
   await new Promise((resolve) => http.close(resolve));
   resetEvents();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 /** POST one 2026-07-28 request, with `mcpName` as its `Mcp-Name` header. */
