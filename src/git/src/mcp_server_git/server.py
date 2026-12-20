@@ -1637,9 +1637,8 @@ def create_server(repository: Path | None) -> MCPServer:
                 )
             ),
         ],
-        # A plain `str`, not `str | None`: the SDK JSON-decodes a string
-        # argument of any other type, so a branch named `null` would arrive as
-        # None (#5176). Empty is not a revision, so it can only mean "omitted".
+        # A plain `str`, not `str | None`: empty is not a revision, so it can
+        # only mean "omitted", and the schema needs no null branch.
         target: Annotated[
             str,
             Field(
