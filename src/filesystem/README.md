@@ -519,6 +519,14 @@ The mapping for filesystem tools is:
 
 Node.js 24 or later, when the server runs through `npx` or from source.
 
+The server also runs under Node's [permission model](https://nodejs.org/api/permissions.html)
+(`node --permission`), as a second barrier beside its own checks. Start it with
+`node` rather than `npx`, and grant read access to the installed packages and to
+each allowed directory (the directory itself and `<dir>/*`), and write access to
+`<dir>/*`. It can be started from any directory. With only those grants
+`--read-only-dir` does not work: the server refuses to start, because that option
+also reads every directory above the one it protects.
+
 ## Streamable HTTP
 
 The server talks over stdio by default. With `--transport streamable-http` it

@@ -28,6 +28,7 @@ import {
   readFileInDirectory,
   removeEntryInDirectory,
   renameIntoDirectory,
+  startingDirectory,
   statInDirectory,
   type DeletionIdentity,
 } from "./pinned-directory.js";
@@ -311,8 +312,9 @@ function resolveRelativePathAgainstAllowedDirectories(
   allowedDirectories: readonly string[],
 ): string {
   if (allowedDirectories.length === 0) {
-    // Fallback to process.cwd() if no allowed directories are set
-    return path.resolve(process.cwd(), relativePath);
+    // Refused in any case, so this only gives the refusal a path to name. Not
+    // process.cwd(), which can be where an earlier call left the process.
+    return path.resolve(startingDirectory(), relativePath);
   }
 
   // Try to resolve relative path against each allowed directory
