@@ -1523,7 +1523,8 @@ function spaceWidth(lines: string[]): number {
  *   indents extends the other and starts with a tab, what it adds is applied
  *   as written instead, so alignment spaces survive there too.
  * - In a file with no indentation, the line keeps its own characters, less
- *   `oldLine`'s width from the front.
+ *   `oldLine`'s width from the front. A tab that width ends inside leaves the
+ *   rest of its columns as spaces, after any tabs that remain.
  */
 function reindentLine(
   line: string,
@@ -1552,10 +1553,11 @@ function reindentLine(
       return fileIndent + " ".repeat(delta) + body;
     }
     let start = 0;
-    for (let left = columns(oldIndent); left > 0; start++) {
+    let left = columns(oldIndent);
+    for (; left > 0; start++) {
       left -= newIndent[start] === "\t" ? levelWidth : 1;
     }
-    return fileIndent + newIndent.slice(start) + body;
+    return fileIndent + newIndent.slice(start) + " ".repeat(-left) + body;
   }
 
   // Where the file line's tabs end; a line with none is extended at its end.

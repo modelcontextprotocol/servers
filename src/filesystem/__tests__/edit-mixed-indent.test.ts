@@ -172,6 +172,20 @@ const unindentedFile: Case[] = [
     newText: "a\n\t\t  c",
     expected: "a\n\t  c\n",
   },
+  {
+    name: "keeps the rest of a tab that the old width ends inside, as spaces",
+    file: "a\nb\n",
+    oldText: "    a\n\t  b",
+    newText: "    a\n\t\tc",
+    expected: "a\n  c\n",
+  },
+  {
+    name: "puts those spaces after the tabs that are left",
+    file: "a\nb\n",
+    oldText: "    a\n\t  b",
+    newText: "    a\n\t\t\tc",
+    expected: "a\n\t  c\n",
+  },
 ];
 
 describe("edit_file with tabs and spaces mixed in the edit", () => {
