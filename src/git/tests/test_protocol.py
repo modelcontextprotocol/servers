@@ -23,7 +23,7 @@ from unittest.mock import patch
 import anyio
 import git
 import pytest
-from conftest import connect, make_repo, text_result, tool_error, wire
+from conftest import commit_file, connect, make_repo, text_result, tool_error, wire
 from mcp.client.session import ClientRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
@@ -705,6 +705,131 @@ async def test_git_reset_on_an_unborn_branch(tmp_path: Path):
         assert result == text_result("All staged changes reset")
     finally:
         unborn.close()
+
+
+# What git keeps in the git directory while an operation is in progress.
+IN_PROGRESS_STATE = (
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "MERGE_AUTOSTASH",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+)
+
+
+def in_progress_state(repo: git.Repo) -> set[str]:
+    return {name for name in IN_PROGRESS_STATE if (Path(repo.git_dir) / name).exists()}
+
+
+def diverge(repo: git.Repo) -> None:
+    """Commit conflicting edits of test.txt on `side` and on `main`."""
+    repo.git.checkout("-b", "side")
+    commit_file(repo, "test.txt", "side\n")
+    repo.git.checkout("main")
+    commit_file(repo, "test.txt", "main\n")
+    commit_file(repo, "test.txt", "main again\n")
+
+
+@pytest.mark.parametrize(
+    ("operation", "state"),
+    [
+        (("merge", "side"), {"MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"}),
+        (("cherry-pick", "side"), {"CHERRY_PICK_HEAD", "MERGE_MSG"}),
+        (("revert", "--no-edit", "HEAD~1"), {"REVERT_HEAD", "MERGE_MSG"}),
+    ],
+    ids=["merge", "cherry-pick", "revert"],
+)
+async def test_git_reset_ends_an_operation_in_progress(
+    repo: git.Repo, operation: tuple[str, ...], state: set[str]
+):
+    """As `git reset` does (#5973). A MERGE_HEAD left behind would make the
+    next git_commit record a merge, even with nothing staged."""
+    diverge(repo)
+    head = repo.head.commit
+    with pytest.raises(git.GitCommandError):
+        repo.git.execute(["git", *operation])
+    assert in_progress_state(repo) == state
+    conflicted = (root_of(repo) / "test.txt").read_text()
+    assert "<<<<<<<" in conflicted
+
+    path = str(root_of(repo))
+    result = await call(None, "git_reset", {"repo_path": path})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert staged_paths(repo) == set()
+    assert repo.index.unmerged_blobs() == {}
+    # The working tree is untouched, conflict markers included.
+    assert (root_of(repo) / "test.txt").read_text() == conflicted
+
+    result = await call(None, "git_commit", {"repo_path": path, "message": "regular"})
+    assert result["isError"] is True
+    assert "No changes staged for commit" in result["content"][0]["text"]
+    assert repo.head.commit == head
+
+
+async def test_git_reset_keeps_the_autostash_of_the_merge_it_ends(repo: git.Repo):
+    """The local changes `git merge --autostash` set aside are moved to the
+    stash list, as `git reset` does, not dropped with the merge state."""
+    commit_file(repo, "other.txt", "other\n")
+    diverge(repo)
+    (root_of(repo) / "other.txt").write_text("local edit\n", newline="\n")
+    with pytest.raises(git.GitCommandError):
+        repo.git.merge("--autostash", "side")
+    assert "MERGE_AUTOSTASH" in in_progress_state(repo)
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert repo.git.show("stash@{0}:other.txt") == "local edit"
+
+
+async def test_git_reset_ends_a_cherry_pick_on_an_unborn_branch(repo: git.Repo):
+    diverge(repo)
+    repo.git.checkout("--orphan", "unborn")
+    repo.git.rm("-rf", ".")
+    with pytest.raises(git.GitCommandError):
+        repo.git.execute(["git", "cherry-pick", "side"])
+    assert in_progress_state(repo) == {"CHERRY_PICK_HEAD", "MERGE_MSG"}
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert not repo.head.is_valid()
+    assert repo.index.entries == {}
+    assert (root_of(repo) / "test.txt").read_text() == "side\n"
+
+
+async def test_git_reset_in_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    # Its index and MERGE_HEAD are its own, under `.git/worktrees/`; the main
+    # worktree's are left alone.
+    diverge(repo)
+    repo.git.worktree("add", "-b", "linked", str(tmp_path / "linked"))
+    (root_of(repo) / "staged.txt").write_text("staged\n", newline="\n")
+    repo.git.add("staged.txt")
+    with git.Repo(tmp_path / "linked") as linked:
+        with pytest.raises(git.GitCommandError):
+            linked.git.merge("side")
+        assert "MERGE_HEAD" in in_progress_state(linked)
+
+        result = await call(None, "git_reset", {"repo_path": str(root_of(linked))})
+        assert result == text_result("All staged changes reset")
+        assert in_progress_state(linked) == set()
+        assert staged_paths(linked) == set()
+    assert staged_paths(repo) == {"staged.txt"}
+
+
+async def test_git_reset_with_a_file_named_head(repo: git.Repo):
+    # `git reset HEAD` would be refused as ambiguous here.
+    commit_file(repo, "HEAD", "committed\n")
+    (root_of(repo) / "HEAD").write_text("edited\n", newline="\n")
+    repo.git.add("HEAD")
+    assert staged_paths(repo) == {"HEAD"}
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert staged_paths(repo) == set()
+    assert (root_of(repo) / "HEAD").read_text() == "edited\n"
 
 
 # --------------------------------------------------------------------------

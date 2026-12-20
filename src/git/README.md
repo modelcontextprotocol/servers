@@ -82,7 +82,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Returns: Confirmation of staged files, or a message saying nothing was staged when the call left the index unchanged
 
 8. `git_reset`
-   - Unstages all staged changes
+   - Unstages all staged changes, as `git reset` does: files in the working tree keep their contents, and a merge, cherry-pick or revert in progress is ended (a merge's autostash moves to the stash list)
    - Input:
      - `repo_path` (string): Path to Git repository
    - Returns: Confirmation of reset operation

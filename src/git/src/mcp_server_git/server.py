@@ -512,13 +512,13 @@ def git_add(repo: git.Repo, files: list[str]) -> str:
 
 
 def git_reset(repo: git.Repo) -> str:
-    if repo.head.is_valid():
-        repo.index.reset()
-    else:
-        # Unborn branch (#5742): there is no HEAD tree to read back, so
-        # index.reset() fails. Resetting to nothing empties the index, as
-        # `git reset` does here; the working tree is not touched.
-        repo.git.read_tree("--empty")
+    # git's own reset rather than GitPython's index.reset(), which rewrites the
+    # index and nothing else: a merge, cherry-pick or revert in progress has to
+    # end with it, or the next git_commit records a merge of a branch whose
+    # changes were just unstaged (#5973). Git also resets an unborn branch,
+    # which has no HEAD tree to read back (#5742), by emptying the index. With
+    # no arguments there is no revision a file named HEAD could be mistaken for.
+    repo.git.reset()
     return "All staged changes reset"
 
 
