@@ -120,6 +120,27 @@ const tabFile: Case[] = [
     newText: "\tc",
     expected: "if a:\n\t\tc\n",
   },
+  {
+    name: "dedents by a tab, not by the file line's alignment spaces",
+    file: "if a:\n\tif b:\n\t\t  c\n",
+    oldText: "\t\tc ",
+    newText: "    d",
+    expected: "if a:\n\tif b:\n\t  d\n",
+  },
+  {
+    name: "indents by a tab ahead of the file line's alignment spaces",
+    file: "if a:\n\t  b\n",
+    oldText: "    b",
+    newText: "\t\tc",
+    expected: "if a:\n\t\t  c\n",
+  },
+  {
+    name: "dedents a line the file indents with spaces without adding tabs",
+    file: "if a:\n\tb\n  c\n",
+    oldText: "\t\tc",
+    newText: "    d",
+    expected: "if a:\n\tb\n d\n",
+  },
 ];
 
 const unindentedFile: Case[] = [
@@ -136,6 +157,20 @@ const unindentedFile: Case[] = [
     oldText: "    a\n\tb",
     newText: "    a\n        d",
     expected: "a\n    d\nc\n",
+  },
+  {
+    name: "keeps the replacement line's own mix of characters",
+    file: "a\nb\n",
+    oldText: "b ",
+    newText: "  \tc",
+    expected: "a\n  \tc\n",
+  },
+  {
+    name: "keeps alignment spaces after the tabs that are left",
+    file: "a\nb\n",
+    oldText: "a\n    b",
+    newText: "a\n\t\t  c",
+    expected: "a\n\t  c\n",
   },
 ];
 
@@ -171,5 +206,25 @@ describe("edit_file with tabs and spaces mixed in the edit", () => {
       expect(result.isError).toBeFalsy();
       expect(await fs.readFile(target, "utf-8")).toBe(expected);
     });
+  });
+
+  it("measures long indents without expanding their tabs", async () => {
+    // 50,000 spaces to a level times 20,000 tabs is past the longest string
+    // V8 can hold, so expanding the tabs to measure them would throw.
+    await fs.writeFile(target, "\ta\n");
+    const result = await call(conn.client, "edit_file", {
+      path: target,
+      edits: [
+        {
+          oldText: " ".repeat(50_000) + "a",
+          newText: "\t".repeat(20_000) + "b",
+        },
+      ],
+      dryRun: false,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(await fs.readFile(target, "utf-8")).toBe(
+      "\t".repeat(20_000) + "b\n",
+    );
   });
 });
