@@ -8,7 +8,7 @@ A Model Context Protocol server for Git repository interaction and automation. T
 
 Source: https://github.com/modelcontextprotocol/servers/tree/main/src/git
 
-Requires MCP Python SDK 2.x (`mcp>=2.3,<3`). The server is built on the SDK's high-level `MCPServer`: each tool is a typed Python function, and the SDK derives its input schema from the signature.
+Requires MCP Python SDK 2.x (`mcp>=2.4,<3`). The server is built on the SDK's high-level `MCPServer`: each tool is a typed Python function, and the SDK derives its input schema from the signature.
 
 Please note that mcp-server-git is currently in early development. The functionality and available tools are subject to change and expansion as we continue to develop and improve the server.
 
@@ -173,6 +173,8 @@ Beside its tools, the server offers two prompts, which a client typically shows 
 A prompt request that fails (a `repo_path` that is not a repository or is outside `--repository`, an unknown `target`, a `target` starting with `-`) is a JSON-RPC `-32602` error carrying the message a tool would report, since `prompts/get` has no `isError` result.
 
 ## Installation
+
+Requires **Python 3.11 or newer**. `uvx` fetches a suitable interpreter on its own; with pip, install into an environment on 3.11 or later.
 
 ### Using uv (recommended)
 

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -553,7 +553,7 @@ def test_get_zoneinfo_rejects_a_key_the_tz_database_does_not_list():
 
 def test_is_dst_is_false_for_a_tzinfo_with_no_dst() -> None:
     # A fixed-offset tzinfo returns None from dst(), which is not DST.
-    assert is_dst(datetime(2026, 7, 1, tzinfo=timezone.utc)) is False
+    assert is_dst(datetime(2026, 7, 1, tzinfo=UTC)) is False
 
 
 @pytest.mark.parametrize(

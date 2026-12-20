@@ -1377,7 +1377,7 @@ def reported_as_invalid_params() -> Iterator[None]:
     `prompts/get` has no `isError` result: the spec's error handling for it is
     a JSON-RPC error, and a repository path, target or guard the request named
     is an invalid argument. Without this, MCPServer hides the message behind
-    "Error rendering prompt" (code 0 or -32603, depending on the era).
+    "Internal server error" (-32603).
     """
     try:
         yield
