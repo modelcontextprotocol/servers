@@ -27,7 +27,7 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete` (all below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below) and `--confine-roots` (under Method 2).
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -80,6 +80,16 @@ mcp-server-filesystem --allow-unconfirmed-delete /path/to/dir1
 ```
 
 The server logs this to stderr at startup. The flag changes nothing for a client that can be asked: its user is still asked. That includes a client that supports elicitation but has nobody to answer, such as an agent running unattended, which typically cancels the question: nothing is deleted. It does not lift any other check either, and with `--read-only` the delete tools are not served at all.
+
+### Compact directory trees
+
+`directory_tree` returns its JSON indented by two spaces. Add `--compact-tree` to return the same JSON without any indentation or line breaks, which costs a model fewer tokens, about half as many on a large tree:
+
+```bash
+mcp-server-filesystem --compact-tree /path/to/dir1
+```
+
+The entries, `depth` and `excludePatterns` are unchanged: only the formatting whitespace goes, from both the text and the structured content. The flag is off by default, applies to every client of the server and to no other tool, and is logged to stderr at startup.
 
 ### Method 2: MCP Roots (Deprecated, 2025-era clients only)
 
@@ -410,6 +420,9 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
         - Omitted for files
         - Omitted for directories at the last level when `depth` is set: they
           are not read, so whether they hold anything is not reported
+    - Indented by two spaces, or without any formatting whitespace when the
+      server was started with
+      [`--compact-tree`](#compact-directory-trees)
   - A `depth` limit also keeps the walk out of deeper levels entirely, so
     entries below it do not count toward the 100,000-entry bound
   - Output is formatted with 2-space indentation for readability
