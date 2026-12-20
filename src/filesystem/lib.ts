@@ -1054,12 +1054,102 @@ export async function statListedEntry(
   }
 }
 
+/**
+ * The whole file in `encoding`, whatever its size: read_media_file's base64.
+ * A tool returning text reads through readTextFileContent, which is bounded.
+ */
 export async function readFileContent(
   filePath: string,
   encoding: string = "utf-8",
 ): Promise<string> {
   return (await readFileInDirectory(filePath)).toString(
     encoding as BufferEncoding,
+  );
+}
+
+/**
+ * The most file bytes one call returns as whole-file text, from one file or
+ * from all the files of a read_multiple_files call together (#5968).
+ *
+ * A result carries its text twice (the text block and structuredContent), so a
+ * 210 MB log became a 424 MB message and cost the server 1.8 GB of memory. 10
+ * MiB is far more text than a model can take in, so no read a model can use is
+ * refused, and it keeps the message to tens of megabytes. It is a constant,
+ * not an option: head and tail read part of a larger file.
+ */
+export const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
+
+// How much of a file is searched for a NUL byte, which text does not contain:
+// the test, and the length, git uses to tell binary files from text.
+const BINARY_CHECK_BYTES = 8000;
+
+const TEXT_READ_CHUNK_SIZE = 64 * 1024;
+
+/**
+ * The whole file at `filePath` as UTF-8 text, and how many bytes it holds.
+ * Refuses a file over MAX_TEXT_READ_BYTES, or over `available`, what is left of
+ * that for a call that has already read other files; nothing is truncated, so
+ * a partial file is never taken for a whole one. Refuses a binary file too.
+ *
+ * The size comes from the descriptor that is read, so it is the opened file's.
+ * The read stops one byte past the limit whatever that size was: a file can
+ * grow while it is read, and one under /proc reports a size of 0.
+ */
+export async function readTextFileContent(
+  filePath: string,
+  available: number = MAX_TEXT_READ_BYTES,
+): Promise<{ text: string; bytes: number }> {
+  const file = await openFileForReading(filePath);
+  try {
+    if (file.size > available) {
+      throw textReadRefusal(file.size, available);
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(
+        Math.min(TEXT_READ_CHUNK_SIZE, available + 1 - bytes),
+      );
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, bytes);
+      if (bytesRead === 0) break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      bytes += bytesRead;
+      if (bytes > available) {
+        throw textReadRefusal(undefined, available);
+      }
+    }
+    const content = Buffer.concat(chunks, bytes);
+    if (content.subarray(0, BINARY_CHECK_BYTES).includes(0)) {
+      throw new Error(
+        "Not a text file: it has a NUL byte near its start. " +
+          "Use read_media_file, which returns the exact bytes of any file as base64",
+      );
+    }
+    return { text: content.toString("utf-8"), bytes };
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * The refusal of a file of `size` bytes, or of one that turned out to hold more
+ * than `available` bytes when its size (undefined here) did not say so.
+ */
+function textReadRefusal(size: number | undefined, available: number): Error {
+  const actual =
+    size === undefined
+      ? `more than ${available} bytes`
+      : `${size} bytes (${formatSize(size)})`;
+  const limit = `${MAX_TEXT_READ_BYTES} bytes (${formatSize(MAX_TEXT_READ_BYTES)})`;
+  if (available < MAX_TEXT_READ_BYTES && (size ?? 0) <= MAX_TEXT_READ_BYTES) {
+    return new Error(
+      `Not read: the file is ${actual}, and the files before it leave ${available} bytes ` +
+        `of the ${limit} one call returns. Read it in another call`,
+    );
+  }
+  return new Error(
+    `File too large to read whole: it is ${actual}, and the limit is ${limit}. ` +
+      "Use read_text_file with the head or tail parameter to read its first or last lines",
   );
 }
 
