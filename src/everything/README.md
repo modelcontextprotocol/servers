@@ -53,6 +53,8 @@ The server authenticates nobody by default. Set `MCP_AUTH_TOKENS` to make its St
 
 With it set, every request to `/mcp` from a client of either protocol era must send `Authorization: Bearer <token>`, and one without a valid token is answered `401` with a `WWW-Authenticate: Bearer` challenge. A malformed value stops the server from starting. Tokens are never logged or returned, and `get-env` masks the variable.
 
+A 2025-era session belongs to the principal that initialized it, whichever of that principal's tokens a request carries. Any other principal's `POST`, `GET` or `DELETE` with its `Mcp-Session-Id` is answered `404 Session not found`, exactly as if the session did not exist, and leaves the session as it was.
+
 This is a minimal way for a test server to know who is calling, not an authorization server: there is no OAuth flow or metadata, no scopes and no expiry, and a token is revoked by restarting the server without it. Send tokens over plain HTTP on the loopback interface only; anywhere else, put a TLS-terminating proxy in front. Only Streamable HTTP reads the variable: stdio is reached by whoever started the process, and the deprecated HTTP+SSE transport stays unauthenticated.
 
 ## Events webhook delivery

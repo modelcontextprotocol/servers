@@ -47,7 +47,7 @@
 
 - Webhook delivery outlives the request that asked for it, while every 2026-07-28 HTTP request is served by a fresh server instance. So the subscriptions belong to the Streamable HTTP app: `createApp()` builds one `WebhookSubscriptions`, hands it to each instance through the context with the request's principal, and closes it on shutdown, which ends every timer and request it holds.
 - `events-webhook.ts` serves `events/subscribe` and `events/unsubscribe`: it checks for a principal, validates the request and turns the event type into a feed. `webhook-subscriptions.ts` owns identity, lifetime, endpoint verification, the cursor watermark and the `gap` and `terminated` envelopes. `webhook-outbox.ts` sends one subscription's messages, with retries, the rate limit and suspension. `webhook-sender.ts` makes one POST, to a checked address only (`outbound.ts` decides what is public).
-- The principal comes from `transports/bearer-auth.ts`, Express middleware that is mounted only when `MCP_AUTH_TOKENS` is set. It puts the SDK's `AuthInfo` on the request, and `createMcpHandler` passes that to the factory.
+- The principal comes from `transports/bearer-auth.ts`, Express middleware that is mounted only when `MCP_AUTH_TOKENS` is set. It puts the SDK's `AuthInfo` on the request, and `createMcpHandler` passes that to the factory. The 2025-era routes bind each session to it.
 
 ## Resource Subscriptions
 
