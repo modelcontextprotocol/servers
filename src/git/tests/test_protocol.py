@@ -1200,6 +1200,56 @@ async def test_git_checkout_unknown_branch_is_error(repo: git.Repo):
     assert repo.active_branch.name == "main"
 
 
+async def test_git_checkout_never_takes_the_name_as_a_path(repo: git.Repo):
+    # #5972: GitPython reads `<sha>-dirty` as the commit <sha>; git does not,
+    # and took the name as a path, restoring the tracked file over its
+    # uncommitted edit while the reply claimed a branch switch.
+    name = f"{repo.head.commit.hexsha[:7]}-dirty"
+    path = root_of(repo) / name
+    path.write_text("committed\n", newline="\n")
+    repo.git.add(name)
+    repo.git.commit("-m", "add the file")
+    head = repo.head.commit.hexsha
+    path.write_text("uncommitted\n", newline="\n")
+    assert await call(
+        None, "git_checkout", {"repo_path": str(root_of(repo)), "branch_name": name}
+    ) == tool_error("git_checkout", f"Ref '{name}' did not resolve to an object")
+    assert path.read_text() == "uncommitted\n"
+    assert repo.active_branch.name == "main"
+    assert repo.head.commit.hexsha == head
+
+
+async def test_git_checkout_branch_sharing_a_files_name_switches(repo: git.Repo):
+    # The name is the branch, and the file's uncommitted edit comes along.
+    path = root_of(repo) / "feature"
+    path.write_text("committed\n", newline="\n")
+    repo.git.add("feature")
+    repo.git.commit("-m", "add the file")
+    repo.git.branch("feature")
+    path.write_text("uncommitted\n", newline="\n")
+    assert await call(
+        None,
+        "git_checkout",
+        {"repo_path": str(root_of(repo)), "branch_name": "feature"},
+    ) == text_result("Switched to branch 'feature'")
+    assert repo.active_branch.name == "feature"
+    assert path.read_text() == "uncommitted\n"
+
+
+@pytest.mark.parametrize("revision", ["HEAD^{tree}", "HEAD:test.txt"])
+async def test_git_checkout_refuses_a_revision_that_is_not_a_commit(
+    repo: git.Repo, revision: str
+):
+    path = root_of(repo) / "test.txt"
+    path.write_text("uncommitted\n", newline="\n")
+    result = await call(
+        None, "git_checkout", {"repo_path": str(root_of(repo)), "branch_name": revision}
+    )
+    assert result["isError"] is True
+    assert path.read_text() == "uncommitted\n"
+    assert repo.active_branch.name == "main"
+
+
 async def test_git_checkout_rejects_flag_injection(repo: git.Repo):
     assert await call(
         None,
