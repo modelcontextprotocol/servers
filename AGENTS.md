@@ -229,6 +229,11 @@ build jobs and `sdk-watch.yml`'s `sweep`, whose outputs `analyze` reads.
   every workspace that declares it, with one identical range everywhere. The
   `verify:dep-lockstep` guard (in `validate:guards`, so in CI) fails when two
   declarations of a package in its `SHARED_DEV_DEPENDENCIES` list differ.
+- **Do not add `typescript` to the root `package.json`.** The workspaces
+  declare TypeScript 7, which `tsc` runs; `typescript-eslint` cannot load 7
+  yet, so npm installs the 6.0.x its peer range allows at the root, for lint
+  only. The second copy in `package-lock.json` is deliberate, and goes when
+  that peer range admits 7.
 - **A Python dependency change updates that server's `uv.lock`** in the same
   commit (`uv lock`). CI installs with `--frozen` / `--locked` and fails on a
   stale lockfile.

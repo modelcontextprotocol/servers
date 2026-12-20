@@ -47,7 +47,7 @@
     "@types/node": "^24",
     "@vitest/coverage-v8": "^5.1.2",
     "shx": "^0.4.0",
-    "typescript": "^5.8.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }

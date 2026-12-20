@@ -1,3 +1,5 @@
+// The compiler options every TypeScript server extends. Each server's own
+// tsconfig.json adds its include list, and its tsconfig.test.json the tests.
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -7,7 +9,10 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    // TypeScript 6 and 7 load no `@types` package unless it is named here;
+    // before 6 every installed one was loaded. The servers are Node programs.
+    "types": ["node"]
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules"]
