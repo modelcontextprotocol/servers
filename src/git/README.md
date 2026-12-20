@@ -100,7 +100,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
     - Creates a new branch
     - Inputs:
       - `repo_path` (string): Path to Git repository
-      - `branch_name` (string): Name of the new branch
+      - `branch_name` (string): Name of the new branch. A name `git branch` refuses, such as `HEAD`, is an error
       - `base_branch` (string, optional): Branch, tag or commit SHA to create from (defaults to the current branch, or to the current commit when HEAD is detached)
     - Returns: Confirmation of branch creation, naming the base branch, or the short SHA when the base is a commit
 11. `git_checkout`

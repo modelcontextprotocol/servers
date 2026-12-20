@@ -1061,6 +1061,58 @@ def test_git_create_branch_rejects_flag_injection(test_repository):
         git_create_branch(test_repository, "-f")
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HEAD",
+        # create_head takes this as the full ref path, so it is "HEAD" again.
+        "refs/heads/HEAD",
+        "refs/heads/-f",
+        "@{-1}",
+        "bad..name",
+        ".hidden",
+        "x.lock",
+        "a b",
+        "a\0b",
+        "",
+    ],
+)
+def test_git_create_branch_rejects_names_git_refuses(test_repository, name):
+    # #5974. The two checkouts give "@{-1}" a branch to stand for, so git's
+    # own check exits 0 for it.
+    start = test_repository.active_branch.name
+    test_repository.git.checkout("-b", "previous")
+    test_repository.git.checkout(start)
+    assert test_repository.git.check_ref_format("--branch", "@{-1}") == "previous"
+    heads_dir = Path(test_repository.git_dir) / "refs" / "heads"
+    before = sorted(heads_dir.rglob("*"))
+
+    with pytest.raises(ValueError) as error:
+        git_create_branch(test_repository, name)
+
+    assert (
+        str(error.value)
+        == f"Invalid branch name: '{name}' - not a valid git branch name"
+    )
+    assert sorted(heads_dir.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "ref"),
+    [
+        ("a/b", "refs/heads/a/b"),
+        ("a/HEAD", "refs/heads/a/HEAD"),
+        ("caf\u00e9", "refs/heads/caf\u00e9"),
+        ("refs/heads/x", "refs/heads/x"),
+    ],
+)
+def test_git_create_branch_accepts_names_git_accepts(test_repository, name, ref):
+    result = git_create_branch(test_repository, name)
+
+    assert result.startswith(f"Created branch '{name}' from ")
+    assert test_repository.commit(ref) == test_repository.head.commit
+
+
 def test_git_create_branch_rejects_base_branch_flag_injection(test_repository):
     """git_create_branch should reject base branch names starting with '-'."""
     with pytest.raises(BadName):

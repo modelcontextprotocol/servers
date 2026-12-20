@@ -1153,6 +1153,21 @@ async def test_git_create_branch_rejects_flag_injection(repo: git.Repo):
     )
 
 
+async def test_git_create_branch_rejects_reserved_name_head(repo: git.Repo):
+    # #5974: GitPython would write refs/heads/HEAD, which then shadows HEAD.
+    root = str(root_of(repo))
+    refs = repo.git.for_each_ref()
+
+    assert await call(
+        None, "git_create_branch", {"repo_path": root, "branch_name": "HEAD"}
+    ) == tool_error(
+        "git_create_branch",
+        "Invalid branch name: 'HEAD' - not a valid git branch name",
+    )
+
+    assert repo.git.for_each_ref() == refs
+
+
 # --------------------------------------------------------------------------
 # git_checkout
 # --------------------------------------------------------------------------
