@@ -1483,7 +1483,12 @@ export function createDirectoryInPlace(
         break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
+        // The root is its own parent: a missing one (a Windows drive or share
+        // that went away) has nothing above it to anchor at.
+        if (
+          (code !== "ENOENT" && code !== "ENOTDIR") ||
+          path.dirname(current) === current
+        ) {
           throw error;
         }
       }

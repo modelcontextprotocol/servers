@@ -210,6 +210,19 @@ describe("restoring the working directory when it may not be entered", () => {
     expect(fs.existsSync(path.join(outside, "x"))).toBe(false);
   });
 
+  it("fails when even the root is missing, as a disconnected drive's is", () => {
+    const realChdir = process.chdir.bind(process);
+    vi.spyOn(process, "chdir").mockImplementation((directory) => {
+      if (directory !== cwd) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      realChdir(directory);
+    });
+    expect(() => createDirectoryInPlace(path.join(allowed, "x"))).toThrow(
+      `Parent directory does not exist: ${path.parse(allowed).root}`,
+    );
+  });
+
   it("reports any other failure to enter the root", async () => {
     refuseOutsideAllowed("EIO");
     await expect(
