@@ -572,6 +572,19 @@ async function anchorInAllowedDirectory(
   };
 }
 
+/** The operations that refuse a path that is itself a symlink. */
+type LinkRefusingOperation = "delete" | "move";
+
+/** That refusal. It names the link as requested, never where it leads. */
+function linkRefusal(
+  operation: LinkRefusingOperation,
+  linkPath: string,
+): Error {
+  return new Error(
+    `Cannot ${operation}: ${linkPath} is a symbolic link. Neither the link nor its target was ${operation}d`,
+  );
+}
+
 /**
  * Resolve a path lexically inside the allowed directories to its real
  * location, refusing it if that location is outside them.
@@ -593,17 +606,19 @@ async function anchorInAllowedDirectory(
  * missing is named as broken (#5191); and a chain of symlinks too long to
  * follow is reported as a loop.
  *
- * With `refuseLink`, a path whose own last component is a symlink is refused
- * instead of followed, wherever the link leads (#5723); links above it are
- * still resolved. The last realpath then only supplies the on-disk spelling of
+ * With `refuseLinkTo`, naming the operation, a path whose own last component is
+ * a symlink is refused instead of followed, wherever the link leads (#5723,
+ * #5976); links above it are still resolved. The last realpath then only supplies the on-disk spelling of
  * that component, and only where it names the same entry of the same directory,
  * so a link put there after the walk saw a file or a directory is not followed
- * either.
+ * either. An allowed directory that is itself given as a symlink is the walk's
+ * start, not a step of it, so a move checks it separately; a delete refuses
+ * every allowed directory (findDeletable).
  */
 async function resolveUnicodeEquivalentPath(
   absolutePath: string,
   allowedDirectories: readonly string[],
-  refuseLink: boolean,
+  refuseLinkTo: LinkRefusingOperation | undefined,
 ): Promise<string> {
   const anchor = await anchorInAllowedDirectory(
     absolutePath,
@@ -613,6 +628,13 @@ async function resolveUnicodeEquivalentPath(
   /* v8 ignore next 3 -- validatePath calls this only after the same allow-list check passed, so a containing directory always exists */
   if (!anchor) {
     return absolutePath;
+  }
+  if (
+    refuseLinkTo === "move" &&
+    anchor.parts.length === 0 &&
+    (await lstatEntry(absolutePath))?.isSymbolicLink()
+  ) {
+    throw linkRefusal(refuseLinkTo, absolutePath);
   }
 
   // Each pending component remembers the symlink in the request that led to
@@ -690,7 +712,7 @@ async function resolveUnicodeEquivalentPath(
 
   // currentPath holds no symlink, so one realpath gives its on-disk spelling.
   const finish = async (tail: string[]): Promise<string> => {
-    if (refuseLink && tail.length === 0 && anchor.parts.length > 0) {
+    if (refuseLinkTo && tail.length === 0 && anchor.parts.length > 0) {
       const directory = await realpathWithTimeout(path.dirname(currentPath));
       const name = path.basename(currentPath);
       const asWalked = path.join(directory, name);
@@ -792,10 +814,8 @@ async function resolveUnicodeEquivalentPath(
       continue;
     }
 
-    if (refuseLink && part.via === undefined && pending.length === 0) {
-      throw new Error(
-        `Cannot delete: ${absolutePath} is a symbolic link. Neither the link nor its target was deleted`,
-      );
+    if (refuseLinkTo && part.via === undefined && pending.length === 0) {
+      throw linkRefusal(refuseLinkTo, absolutePath);
     }
     hops += 1;
     if (hops > MAX_SYMLINK_HOPS) {
@@ -889,10 +909,11 @@ async function resolveUnicodeEquivalentPath(
 // the read-only directories, and is refused when the resolved path falls in
 // one, so a write tool cannot skip the check: the mode is required, and the
 // "write" overload does not compile without the list. A "move" (move_file's
-// two ends) is a write that is also refused when the path contains one. A
-// "delete" (#5723) is checked as a move is, and is also refused when the path
-// is itself a symlink: every other mode resolves one to its target, which is
-// the one thing a delete must never act on.
+// destination) is a write that is also refused when the path contains one. A
+// "move-source" (#5976) and a "delete" (#5723) are checked as a move is, and
+// are also refused when the path is itself a symlink: every other mode resolves
+// one to its target, an entry the caller did not name, which would then be
+// moved or deleted in place of the link.
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
@@ -901,13 +922,13 @@ export async function validatePath(
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "write" | "move" | "delete",
+  access: "write" | "move" | "move-source" | "delete",
   readOnlyDirectories: ReadOnlyDirectories,
 ): Promise<string>;
 export async function validatePath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  access: "read" | "write" | "move" | "delete",
+  access: "read" | "write" | "move" | "move-source" | "delete",
   readOnlyDirectories: ReadOnlyDirectories = NO_READ_ONLY_DIRECTORIES,
 ): Promise<string> {
   // A path that is not valid UTF-8 text may name a different entry from the
@@ -916,7 +937,11 @@ export async function validatePath(
   const resolved = await resolveAllowedPath(
     requestedPath,
     allowedDirectories,
-    access === "delete",
+    access === "move-source"
+      ? "move"
+      : access === "delete"
+        ? "delete"
+        : undefined,
   );
   assertRepresentableRequestPath(resolved);
   if (access !== "read") {
@@ -934,7 +959,7 @@ export async function validatePath(
 async function resolveAllowedPath(
   requestedPath: string,
   allowedDirectories: readonly string[],
-  refuseLink: boolean,
+  refuseLinkTo: LinkRefusingOperation | undefined,
 ): Promise<string> {
   const expandedPath = expandHome(requestedPath);
   // Do not silently reinterpret a Windows drive path as a relative POSIX path.
@@ -996,7 +1021,7 @@ async function resolveAllowedPath(
     return await resolveUnicodeEquivalentPath(
       absolute,
       allowedDirectories,
-      refuseLink,
+      refuseLinkTo,
     );
   } catch (error) {
     // The allowed directory itself is gone, so no parent of the path exists.

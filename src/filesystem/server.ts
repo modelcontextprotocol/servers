@@ -1062,7 +1062,8 @@ export function createServer(
         "Move or rename files and directories. Can move files between directories " +
         "and rename them in a single operation. If the destination exists, the " +
         "operation will fail. Works across different directories and can be used " +
-        "for simple renaming within the same directory. Both source and destination must be within allowed directories.",
+        "for simple renaming within the same directory. A source that is itself a symbolic " +
+        "link is refused. Both source and destination must be within allowed directories.",
       inputSchema: jsonSchema2020(MoveFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -1076,7 +1077,7 @@ export function createServer(
       const validSourcePath = await validatePath(
         args.source,
         allowedDirectories,
-        "move",
+        "move-source",
         readOnlyDirectories,
       );
       const validDestPath = await validatePath(

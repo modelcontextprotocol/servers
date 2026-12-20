@@ -303,6 +303,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `source` (string)
     - `destination` (string)
   - Fails if destination exists
+  - A source that is itself a symbolic link (on Windows, a junction too) is
+    refused with `Cannot move: <source> is a symbolic link. Neither the link
+    nor its target was moved`, wherever the link leads. A link higher up the
+    path is resolved, as it is for every tool. To move what a link points to,
+    give its real path
   - A directory cannot be moved into itself: a destination inside the source
     directory fails with `Cannot move a directory into itself: <destination>
     is inside <source>`, and nothing is moved
