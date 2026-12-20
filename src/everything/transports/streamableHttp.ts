@@ -24,6 +24,12 @@
 // idle for `SESSION_IDLE_TIMEOUT_MILLIS` (#5558); `idle-sessions.ts` holds the
 // reasoning and decides when, and this file closes the transport.
 //
+// With authentication on, a 2025-era session belongs to the principal that
+// initialized it (#5988). A session id is not a credential, so another
+// principal's request for it gets the answer an unknown id gets, on every
+// method, which keeps the session usable by its owner only and does not say
+// that it exists. `ownTransport` is the one place a request finds a session.
+//
 // `createApp()` builds the Express app without binding a port or installing a
 // signal handler (#4854), so a test can serve it on a free port, drive it with
 // a real client, and call its shutdown handler directly; each app has its own
@@ -34,6 +40,7 @@ import {
   createMcpHandler,
   isJSONRPCRequest,
   isLegacyRequest,
+  type AuthInfo,
 } from "@modelcontextprotocol/server";
 import {
   localhostOriginValidation,
@@ -86,9 +93,10 @@ async function readRequestId(req: Request): Promise<string | number | null> {
 }
 
 /**
- * Answer a request whose `Mcp-Session-Id` this app does not know, or has
- * ended: `404 Not Found`, which the spec makes the client's signal to start a
- * new session (#4982). Same shape as the SDK's own "Session not found".
+ * Answer a request whose `Mcp-Session-Id` this app does not know, has ended,
+ * or holds for another principal (#5988): `404 Not Found`, which the spec
+ * makes the client's signal to start a new session (#4982). Same shape as the
+ * SDK's own "Session not found".
  */
 function sessionNotFound(res: Response, id: string | number | null = null) {
   res.status(404).json({
@@ -158,6 +166,16 @@ export type StreamableHttpAppOptions = {
   webhooks?: WebhookSubscriptions;
 };
 
+/** A request, with who it was authenticated as when `/mcp` requires a token. */
+type McpRequest = Request & { auth?: AuthInfo };
+
+/** A 2025-era session: its transport, and the principal that initialized it. */
+type Session = {
+  transport: NodeStreamableHTTPServerTransport;
+  /** Undefined when the server authenticates nobody. */
+  principal: string | undefined;
+};
+
 /** The Streamable HTTP app, and the handler the launcher installs for SIGINT. */
 export type StreamableHttpApp = {
   app: Express;
@@ -167,7 +185,7 @@ export type StreamableHttpApp = {
 /**
  * Build the Streamable HTTP transport's Express app: Origin validation, CORS,
  * the `/mcp` POST, GET and DELETE routes, the map from session id to
- * transport that they share, the eviction of idle sessions from it, the
+ * session that they share, the eviction of idle sessions from it, the
  * 2026-07-28 handler, and the shutdown handler that closes them.
  */
 export function createApp(
@@ -198,8 +216,9 @@ export function createApp(
   );
 
   // With tokens configured, every `/mcp` request must carry one (#5687). The
-  // principal it yields is what the 2026-07-28 side keys webhook
-  // subscriptions by. They outlive a request, so the app holds them.
+  // principal it yields is what a 2025-era session is bound to, and what the
+  // 2026-07-28 side keys webhook subscriptions by. Those outlive a request, so
+  // the app holds them.
   const tokens = options.authTokens ?? parseAuthTokens();
   if (tokens) app.use("/mcp", requireBearerToken(tokens));
   const webhooks = options.webhooks ?? new WebhookSubscriptions();
@@ -228,11 +247,20 @@ export function createApp(
   );
   const serveModern = toNodeHandler(modern);
 
-  // Map sessionId to server transport for each client
-  const transports: Map<string, NodeStreamableHTTPServerTransport> = new Map<
-    string,
-    NodeStreamableHTTPServerTransport
-  >();
+  // Map sessionId to the session of each client
+  const sessions = new Map<string, Session>();
+
+  // The transport of the session a request names, if the request's principal
+  // is the one that initialized it. Without authentication both are undefined.
+  const ownTransport = (
+    sessionId: string,
+    req: McpRequest,
+  ): NodeStreamableHTTPServerTransport | undefined => {
+    const session = sessions.get(sessionId);
+    return session && session.principal === principalOf(req.auth)
+      ? session.transport
+      : undefined;
+  };
 
   // A session nobody has used for the idle timeout is closed, which runs its
   // onclose below, so it is removed and cleaned up as a DELETE would have.
@@ -243,9 +271,9 @@ export function createApp(
     console.log(
       `Session ${sessionId} idle for ${idleTimeoutMillis} ms, closing it`,
     );
-    transports
+    sessions
       .get(sessionId)
-      ?.close()
+      ?.transport.close()
       .catch((error: unknown) => {
         console.log(`Error closing idle session ${sessionId}:`, error);
         // The session is still held, so watch it again: it is tried again
@@ -266,7 +294,7 @@ export function createApp(
   );
 
   // Handle POST requests for client messages
-  app.post("/mcp", async (req: Request, res: Response) => {
+  app.post("/mcp", async (req: McpRequest, res: Response) => {
     console.log("Received MCP POST request");
     try {
       // Check for existing session ID
@@ -284,9 +312,10 @@ export function createApp(
 
       let transport: NodeStreamableHTTPServerTransport;
 
-      if (sessionId && transports.has(sessionId)) {
+      const own = sessionId ? ownTransport(sessionId, req) : undefined;
+      if (sessionId && own) {
         // Reuse existing transport
-        transport = transports.get(sessionId)!;
+        transport = own;
       } else if (!sessionId) {
         const { server, cleanup } = createServer();
 
@@ -296,10 +325,13 @@ export function createApp(
           sessionIdGenerator: () => randomUUID(),
           eventStore, // Enable resumability
           onsessioninitialized: (sessionId: string) => {
-            // Store the transport by session ID when a session is initialized
+            // Store the session by its ID when a session is initialized
             // This avoids race conditions where requests might come in before the session is stored
             console.log(`Session initialized with ID: ${sessionId}`);
-            transports.set(sessionId, transport);
+            sessions.set(sessionId, {
+              transport,
+              principal: principalOf(req.auth),
+            });
             idle.add(sessionId);
           },
         });
@@ -307,11 +339,11 @@ export function createApp(
         // Set up onclose handler to clean up transport when closed
         server.server.onclose = async () => {
           const sid = transport.sessionId;
-          if (sid && transports.has(sid)) {
+          if (sid && sessions.has(sid)) {
             console.log(
               `Transport closed for session ${sid}, removing from transports map`,
             );
-            transports.delete(sid);
+            sessions.delete(sid);
             idle.remove(sid);
             cleanup();
           }
@@ -340,7 +372,8 @@ export function createApp(
         await transport.handleRequest(req, res, req.body);
         return;
       } else {
-        // A session ID this app does not know, or has already ended
+        // A session ID this app does not know, has already ended, or holds
+        // for another principal
         sessionNotFound(res, await readRequestId(req));
         return;
       }
@@ -367,7 +400,7 @@ export function createApp(
   });
 
   // Handle GET requests for SSE streams
-  app.get("/mcp", async (req: Request, res: Response) => {
+  app.get("/mcp", async (req: McpRequest, res: Response) => {
     console.log("Received MCP GET request");
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     if (!sessionId) {
@@ -381,7 +414,8 @@ export function createApp(
       });
       return;
     }
-    if (!transports.has(sessionId)) {
+    const transport = ownTransport(sessionId, req);
+    if (!transport) {
       sessionNotFound(res);
       return;
     }
@@ -396,12 +430,11 @@ export function createApp(
 
     // The session is in use for as long as this stream stays open
     idle.hold(sessionId, res);
-    const transport = transports.get(sessionId);
-    await transport!.handleRequest(req, res);
+    await transport.handleRequest(req, res);
   });
 
   // Handle DELETE requests for session termination
-  app.delete("/mcp", async (req: Request, res: Response) => {
+  app.delete("/mcp", async (req: McpRequest, res: Response) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     if (!sessionId) {
       res.status(400).json({
@@ -414,7 +447,8 @@ export function createApp(
       });
       return;
     }
-    if (!transports.has(sessionId)) {
+    const transport = ownTransport(sessionId, req);
+    if (!transport) {
       sessionNotFound(res);
       return;
     }
@@ -424,8 +458,7 @@ export function createApp(
     );
 
     try {
-      const transport = transports.get(sessionId);
-      await transport!.handleRequest(req, res);
+      await transport.handleRequest(req, res);
     } catch (error) {
       console.log("Error handling session termination:", error);
       if (!res.headersSent) {
@@ -457,11 +490,11 @@ export function createApp(
 
     // Close all active transports to properly clean up resources
     // (a snapshot, since closing a transport removes it from the map)
-    for (const [sessionId, transport] of [...transports]) {
+    for (const [sessionId, { transport }] of [...sessions]) {
       try {
         console.log(`Closing transport for session ${sessionId}`);
         await transport.close();
-        transports.delete(sessionId);
+        sessions.delete(sessionId);
       } catch (error) {
         console.log(`Error closing transport for session ${sessionId}:`, error);
       }
