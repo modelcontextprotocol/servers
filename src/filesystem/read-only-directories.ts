@@ -22,7 +22,7 @@
 // will be, since a guess that differs from what write validation resolves
 // would leave the directory writable.
 //
-// move_file validates both ends in "move" mode, which also refuses a path that
+// Both ends of a move_file are checked in "move" mode, which also refuses a path that
 // contains a read-only directory: moving an ancestor would carry the protected
 // subtree to a path the marking no longer names.
 //
