@@ -362,6 +362,12 @@ export interface ServerOptions {
    * refused. A client that supports form elicitation is asked either way.
    */
   allowUnconfirmedDelete?: boolean;
+  /**
+   * Make directory_tree return JSON with no formatting whitespace
+   * (`--compact-tree`, #5970), which costs a model far fewer tokens on a
+   * large tree. Without it the JSON is indented by two spaces.
+   */
+  compactTree?: boolean;
 }
 
 /**
@@ -986,7 +992,10 @@ export function createServer(
         "Each entry includes 'name', 'type' (file/directory), and 'children' for directories. " +
         "Files have no children array, while directories always have a children array (which may be empty), " +
         "except at the last level when 'depth' limits the tree: those directories are not read and have no children array. " +
-        "The output is formatted with 2-space indentation for readability. Only works within allowed directories.",
+        (options.compactTree
+          ? "The output is compact JSON, without indentation or line breaks. "
+          : "The output is formatted with 2-space indentation for readability. ") +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(DirectoryTreeArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -1059,7 +1068,9 @@ export function createServer(
       }
 
       const treeData = await buildTree(rootPath, args.excludePatterns);
-      const text = JSON.stringify(treeData, null, 2);
+      const text = options.compactTree
+        ? JSON.stringify(treeData)
+        : JSON.stringify(treeData, null, 2);
       const contentBlock = { type: "text" as const, text };
       return {
         content: [contentBlock],

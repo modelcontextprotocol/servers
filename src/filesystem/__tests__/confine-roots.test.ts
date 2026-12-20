@@ -229,6 +229,7 @@ describe("the command line", () => {
       confineRoots: true,
       readOnlyDirectories: [],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
     expect(parseArgs(["--", "--confine-roots"])).toEqual({
@@ -237,6 +238,7 @@ describe("the command line", () => {
       confineRoots: false,
       readOnlyDirectories: [],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
   });

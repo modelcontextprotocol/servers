@@ -144,6 +144,7 @@ describe("parseArgs", () => {
       confineRoots: false,
       readOnlyDirectories: [],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
   });
@@ -160,6 +161,7 @@ describe("parseArgs", () => {
         confineRoots: false,
         readOnlyDirectories: [],
         allowUnconfirmedDelete: false,
+        compactTree: false,
         transport: "stdio",
       });
     }
@@ -172,6 +174,7 @@ describe("parseArgs", () => {
       confineRoots: false,
       readOnlyDirectories: [],
       allowUnconfirmedDelete: false,
+      compactTree: false,
       transport: "stdio",
     });
   });
@@ -224,7 +227,7 @@ describe("main() with --read-only", () => {
     );
     closers.push(() => handle.close());
     expect(stderr).toHaveBeenCalledWith(
-      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
+      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [--compact-tree] [allowed-directory] [additional-directories...]",
     );
   });
 });
