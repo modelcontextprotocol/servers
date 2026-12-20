@@ -24,6 +24,8 @@ import {
   validatePath,
   getFileStats,
   readFileContent,
+  readTextFileContent,
+  MAX_TEXT_READ_BYTES,
   writeFileContent,
   appendFileContent,
   createDirectory,
@@ -481,7 +483,7 @@ export function createServer(
     } else if (args.head !== undefined) {
       content = await headFile(validPath, args.head);
     } else {
-      content = await readFileContent(validPath);
+      content = (await readTextFileContent(validPath)).text;
     }
 
     return {
@@ -522,6 +524,8 @@ export function createServer(
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
         "the last N lines of a file. " +
+        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail'. ` +
+        "Without them, a file with a NUL byte near its start is refused as binary. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
@@ -619,7 +623,8 @@ export function createServer(
         "efficient than reading files one by one when you need to analyze " +
         "or compare multiple files. Each file's content is returned with its " +
         "path as a reference. Failed reads for individual files won't stop " +
-        "the entire operation. Only works within allowed directories.",
+        `the entire operation. One call returns at most ${formatSize(MAX_TEXT_READ_BYTES)} of files: ` +
+        "a file that does not fit is reported as an error, as is a binary file. Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMultipleFilesArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -630,23 +635,32 @@ export function createServer(
       },
     },
     async (args: z.infer<typeof ReadMultipleFilesArgsSchema>) => {
-      const results = await Promise.all(
-        args.paths.map(async (filePath: string) => {
-          try {
-            const validPath = await validatePath(
-              filePath,
-              allowedDirectories,
-              "read",
-            );
-            const content = await readFileContent(validPath);
-            return `${filePath}:\n${content}\n`;
-          } catch (error) {
-            const errorMessage =
-              error instanceof Error ? error.message : String(error);
-            return `${filePath}: Error - ${errorMessage}`;
-          }
-        }),
+      // Validated together, so a slow path delays the call once, but read one
+      // after another: the files share one limit, and which of them fit in it
+      // then depends on the order of the paths, not on which opened first.
+      const validated = await Promise.allSettled(
+        args.paths.map((filePath) =>
+          validatePath(filePath, allowedDirectories, "read"),
+        ),
       );
+      const results: string[] = [];
+      let available = MAX_TEXT_READ_BYTES;
+      for (const [index, validation] of validated.entries()) {
+        const filePath = args.paths[index];
+        try {
+          if (validation.status === "rejected") throw validation.reason;
+          const { text, bytes } = await readTextFileContent(
+            validation.value,
+            available,
+          );
+          available -= bytes;
+          results.push(`${filePath}:\n${text}\n`);
+        } catch (error) {
+          const errorMessage =
+            error instanceof Error ? error.message : String(error);
+          results.push(`${filePath}: Error - ${errorMessage}`);
+        }
+      }
       const text = results.join("\n---\n");
       return {
         content: [{ type: "text" as const, text }],

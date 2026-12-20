@@ -722,10 +722,14 @@ describe("read_multiple_files", () => {
     const a = path.join(dir, "a.txt");
     await fs.writeFile(a, "alpha");
     // The read goes through the descriptor the anchored open returned.
-    vi.spyOn(fsSync, "readFile").mockImplementationOnce(((
+    vi.spyOn(fsSync, "read").mockImplementationOnce(((
       _fd: number,
+      _buffer: Buffer,
+      _offset: number,
+      _length: number,
+      _position: number,
       callback: (error: unknown) => void,
-    ) => callback("disk on fire")) as typeof fsSync.readFile);
+    ) => callback("disk on fire")) as typeof fsSync.read);
     const result = await call(client, "read_multiple_files", { paths: [a] });
     expect(textOf(result)).toBe(`${a}: Error - disk on fire`);
   });

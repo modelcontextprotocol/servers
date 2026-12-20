@@ -184,6 +184,9 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     Bytes that are not valid UTF-8 come back as the replacement character U+FFFD,
     not as an error. To get the exact bytes of a binary file or a file in another
     encoding, use `read_media_file`, which returns them as base64
+  - Without `head` or `tail`, a file over 4 MiB is refused with an error that
+    gives its size, rather than read whole or cut short, and so is a binary file
+    (one with a NUL byte in its first 8000 bytes, which includes most UTF-16 text)
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
@@ -208,6 +211,10 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Read multiple files simultaneously
   - Input: `paths` (string[])
   - Failed reads won't stop the entire operation
+  - One call returns at most 4 MiB of files. They are read in the order given,
+    and one that does not fit in what is left is reported as an error in its
+    place, as is a binary file (see `read_text_file`); read it in another call,
+    or with `read_text_file` and `head` or `tail`
 
 - **write_file**
   - Create new file or overwrite existing (exercise caution with this)
