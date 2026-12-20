@@ -224,14 +224,15 @@ async def test_a_path_that_is_not_a_repository_is_invalid_params(
 async def test_unknown_prompt_and_missing_argument_are_protocol_errors(
     repo: git.Repo,
 ) -> None:
-    # Both are rejected by MCPServer before a prompt function runs. The code
-    # is the SDK's to choose (python-sdk#3669 moves both to -32602), so only
-    # that each is a JSON-RPC error, not a result, is pinned here.
+    # Both are rejected by MCPServer, as invalid params since mcp 2.4, before a
+    # prompt function runs.
     async with connect(MODERN, repo_dir(repo)) as client:
-        with pytest.raises(MCPError):
+        with pytest.raises(MCPError) as unknown:
             await client.get_prompt("git_no_such_prompt", {})
-        with pytest.raises(MCPError):
+        with pytest.raises(MCPError) as missing:
             await client.get_prompt(COMMIT_MESSAGE, {})
+    assert unknown.value.error.code == INVALID_PARAMS
+    assert missing.value.error.code == INVALID_PARAMS
 
 
 # --- The prompt text, called directly ----------------------------------------

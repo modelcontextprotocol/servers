@@ -155,14 +155,13 @@ async def test_list_tools_wire_shape(web: FakeWeb) -> None:
     # #5923: checked by its guidance, not its wording, in test_eras.py.
     assert tool["inputSchema"]["properties"]["raw"].pop("description")
     # MCPServer derives the schema from the tool function's signature (#5174),
-    # so the model is named after the tool and carries no description.
+    # so the schema carries no description and, since mcp 2.4, no titles.
     assert tool["inputSchema"] == {
         "properties": {
             "url": {
                 "description": "URL to fetch",
                 "format": "uri",
                 "minLength": 1,
-                "title": "Url",
                 "type": "string",
             },
             # #1624: inclusive minimum/maximum, never exclusiveMinimum/
@@ -172,19 +171,16 @@ async def test_list_tools_wire_shape(web: FakeWeb) -> None:
                 "description": "Maximum number of characters to return.",
                 "maximum": 999999,
                 "minimum": 1,
-                "title": "Max Length",
                 "type": "integer",
             },
             "start_index": {
                 "default": 0,
                 "description": "On return output starting at this character index, useful if a previous fetch was truncated and more context is required.",
                 "minimum": 0,
-                "title": "Start Index",
                 "type": "integer",
             },
             "raw": {
                 "default": False,
-                "title": "Raw",
                 "type": "boolean",
             },
             # #4448: the server-wide timeout is the advertised default.
@@ -193,12 +189,10 @@ async def test_list_tools_wire_shape(web: FakeWeb) -> None:
                 "description": "How long to wait, in milliseconds, to connect to the server and for each read of its response before giving up. Raise it for a slow server or a large download; lower it to fail fast.",
                 "maximum": 600000,
                 "minimum": 100,
-                "title": "Timeout Ms",
                 "type": "integer",
             },
         },
         "required": ["url"],
-        "title": "fetchArguments",
         "type": "object",
     }
 

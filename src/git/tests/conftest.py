@@ -68,7 +68,7 @@ def _clear_readonly_and_retry(func: Any, path: str, _exc_info: Any) -> None:
 def rmtree(path: Path) -> None:
     """`shutil.rmtree` that also removes git's read-only files on Windows.
 
-    Uses `onerror`, not `onexc`: the server pins Python 3.10, and `onexc` is
+    Uses `onerror`, not `onexc`: the server pins Python 3.11, and `onexc` is
     3.12+.
     """
     shutil.rmtree(path, onerror=_clear_readonly_and_retry)

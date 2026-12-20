@@ -1066,11 +1066,11 @@ def reject_unknown_names(server: MCPServer) -> ServerMiddleware[Any]:
     Both spec revisions (2025-11-25 and 2026-07-28, server/tools "Error
     Handling") make an unknown tool a JSON-RPC protocol error, `-32602`.
     `MCPServer` instead answers it with an `isError` result
-    (modelcontextprotocol/python-sdk#3659), and answers an unknown prompt or a
-    missing required prompt argument with `-32603`. This runs before the SDK
-    looks the name up, so each gets `-32602` with the message the server has
-    always sent. Remove the tool half once `MCPServer` rejects unknown tools
-    itself.
+    (modelcontextprotocol/python-sdk#3659). An unknown prompt or a missing
+    required prompt argument it answers with `-32602` itself, in its own
+    words. This runs before the SDK looks the name up, so each gets `-32602`
+    with the message the server has always sent. Remove the tool half once
+    `MCPServer` rejects unknown tools itself.
     """
 
     async def middleware(
