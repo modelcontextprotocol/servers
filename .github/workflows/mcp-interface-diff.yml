@@ -10,7 +10,8 @@
 #   drives the `mcp-server-diff` CLI, an exact-pinned root devDependency. The
 #   same script is a `local:gate` stage, and `scripts/lib/workflow-gate.test.mjs`
 #   requires every npm script a workflow runs to be one, so CI and the gate run
-#   the same check. No third-party action runs here.
+#   the same check. The diff runs no third-party action; only `comment`
+#   does, to post the report (below).
 # - A server is diffed only when the change touches it: its own directory, a
 #   package it resolves in the root lockfile, the root tsconfig (TypeScript
 #   servers), or the diff tooling itself (every server). A `paths` filter
@@ -23,11 +24,12 @@
 #   (the merge-base with origin/main) is the wrong base for PRs to v2/main.
 # - Untrusted code (the PR's install, build and server, and the selection
 #   script) runs only in `changes` and `diff`, which hold a read-only token and
-#   no persisted credentials. Each sticky comment (one per server, found again
-#   by its marker) is posted by `comment`, which holds `pull-requests: write`
-#   and runs none of the PR's code, and only for PRs from this repository: a
-#   fork PR's token is read-only, so there the report is in the job summary and
-#   the `mcp-diff-report-<server>` artifact. `pull_request_target` is
+#   no persisted credentials. Each sticky comment (one per server) is posted by
+#   `comment` through `mcp-server-diff`'s companion comment action, which holds
+#   `pull-requests: write` and runs none of the PR's code, and only for PRs
+#   from this repository: a fork PR's token is read-only, so there the report
+#   is in the job summary and the `mcp-diff-report-<server>` artifact.
+#   `pull_request_target` is
 #   deliberately not used, since it would run the fork's build next to a write
 #   token. If fork PRs need the comment too, the way is a separate
 #   `workflow_run` workflow that posts the artifact without checking anything
@@ -39,7 +41,8 @@
 # cannot be probed) does.
 #
 # A server's comment is left as it is when a later push stops touching that
-# server; it then describes the last push that did.
+# server, or when its diff leg uploaded no report; it then describes the last
+# push that produced one.
 #
 # The version PRs are pushed and opened with the workflow token, whose events
 # start no `pull_request` run here: GitHub holds each one as
@@ -360,10 +363,14 @@ jobs:
             -f description="$DESCRIPTION" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-  # Post (or update) one sticky PR comment per diffed server so reviewers can
-  # see the diff without navigating to the Actions tab, found again by its
-  # per-server marker and edited on each push. This job checks nothing out and
-  # runs none of the PR's code; it only reads the report the `diff` leg
+  # Post (or update) one sticky PR comment per diffed server, so reviewers can
+  # see the diff without navigating to the Actions tab. `mcp-server-diff`'s
+  # comment action keeps one comment per `comment_key` (the server's name) and
+  # edits it on each push. With `pr_artifact` it also publishes the full report
+  # as a pull request artifact (a public preview) and keeps the comment to a
+  # short summary read from `mcp-diff-report.json`; if publishing fails it only
+  # warns, and the comment carries the report instead. This job checks nothing
+  # out and runs none of the PR's code; it only reads the report the `diff` leg
   # uploaded. Dependabot's PRs are same-repo but get a read-only token, so they
   # are skipped like fork PRs and keep the job summary and the artifact.
   comment:
@@ -379,7 +386,14 @@ jobs:
       (needs.diff.result == 'success' || needs.diff.result == 'failure')
     timeout-minutes: 5
     runs-on: ubuntu-latest
+    # One comment job per server and PR at a time, so two overlapping runs
+    # cannot both create that server's first comment.
+    concurrency:
+      group: mcp-interface-diff-comment-${{ github.event.pull_request.number }}-${{ matrix.server }}
+      cancel-in-progress: false
     permissions:
+      # The pull request artifact is published with these two.
+      contents: read
       pull-requests: write
     strategy:
       fail-fast: false
@@ -387,7 +401,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.servers) }}
     steps:
       # The list came from a job that ran the PR's code; only a known server
-      # name reaches an artifact name, a marker or a path below.
+      # name reaches an artifact name, a comment key or a path below.
       - name: Check the server name
         env:
           SERVER: ${{ matrix.server }}
@@ -398,44 +412,21 @@ jobs:
           esac
 
       - name: Download the report
+        id: download
         uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: mcp-diff-report-${{ matrix.server }}
           path: mcp-diff-report
 
+      # A leg that uploaded no report (it failed before the diff ran) leaves
+      # the server's comment as it is; the run's log says why.
       - name: Post / update sticky PR comment
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          SERVER: ${{ matrix.server }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          marker="<!-- mcp-interface-diff:$SERVER -->"
-          report="mcp-diff-report/$SERVER/report.md"
-          {
-            echo "$marker"
-            if [ -f "$report" ]; then
-              # A comment holds at most 65536 characters.
-              head -c 60000 "$report"
-              if [ "$(wc -c < "$report")" -gt 60000 ]; then
-                echo ""
-                echo "_The report is truncated here; the full report is in the run's \`mcp-diff-report-$SERVER\` artifact._"
-              fi
-            else
-              echo "## \`$SERVER\`: MCP interface diff"
-              echo ""
-              echo "❌ The diff job produced no report; see the run's log."
-            fi
-            echo ""
-            echo "<sub>Updated by [this run]($RUN_URL) for \`$HEAD_SHA\`.</sub>"
-          } > body.md
-          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@body.md > /dev/null
-          else
-            gh api "repos/$REPO/issues/$PR/comments" -F body=@body.md > /dev/null
-          fi
+        if: steps.download.outcome == 'success' && hashFiles(format('mcp-diff-report/{0}/report.md', matrix.server)) != ''
+        uses: SamMorrowDrums/mcp-server-diff/comment@9a3d5b2b4d1c88255f632522ad8bc04875c119bd # v3.1.0
+        with:
+          github_token: ${{ github.token }}
+          pull_request_number: ${{ github.event.pull_request.number }}
+          report_path: mcp-diff-report/${{ matrix.server }}/report.md
+          comment_key: ${{ matrix.server }}
+          pr_artifact: true
