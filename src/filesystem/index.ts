@@ -140,6 +140,8 @@ export interface ParsedArgs {
    * cannot ask the user to confirm (#5723).
    */
   allowUnconfirmedDelete: boolean;
+  /** `--compact-tree`: directory_tree returns JSON without indentation (#5970). */
+  compactTree: boolean;
   /** `--transport <name>`: how the server is reached (#576). */
   transport: TransportName;
 }
@@ -177,6 +179,7 @@ export function parseArgs(args: string[]): ParsedArgs {
     confineRoots: false,
     readOnlyDirectories: [],
     allowUnconfirmedDelete: false,
+    compactTree: false,
     transport: "stdio",
   };
   let options = true;
@@ -190,6 +193,8 @@ export function parseArgs(args: string[]): ParsedArgs {
       parsed.confineRoots = true;
     } else if (options && arg === ALLOW_UNCONFIRMED_DELETE) {
       parsed.allowUnconfirmedDelete = true;
+    } else if (options && arg === "--compact-tree") {
+      parsed.compactTree = true;
     } else if (options && arg === "--read-only-dir") {
       index++;
       if (index >= args.length) {
@@ -236,6 +241,7 @@ export async function main(
     confineRoots,
     readOnlyDirectories,
     allowUnconfirmedDelete,
+    compactTree,
     transport,
   } = parseArgs(args);
   if (transport === "streamable-http") {
@@ -258,6 +264,7 @@ export async function main(
           confineRoots,
           readOnlyDirectories: resolvedReadOnlyDirectories,
           allowUnconfirmedDelete,
+          compactTree,
         }),
       httpEndpoint(),
     );
@@ -268,6 +275,7 @@ export async function main(
       readOnly,
       resolvedReadOnlyDirectories.directories,
       allowUnconfirmedDelete,
+      compactTree,
     );
     console.error(
       describeAllowedDirectories(allowedDirectories, { from: "command-line" }),
@@ -276,7 +284,7 @@ export async function main(
   }
   if (directories.length === 0 && readOnlyDirectories.length === 0) {
     console.error(
-      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [allowed-directory] [additional-directories...]",
+      "Usage: mcp-server-filesystem [--transport stdio|streamable-http] [--read-only] [--confine-roots] [--read-only-dir <dir>]... [--allow-unconfirmed-delete] [--compact-tree] [allowed-directory] [additional-directories...]",
     );
     console.error("Note: Allowed directories can be provided via:");
     console.error("  1. Command-line arguments (shown above)");
@@ -308,6 +316,7 @@ export async function main(
         confineRoots,
         readOnlyDirectories: resolvedReadOnlyDirectories,
         allowUnconfirmedDelete,
+        compactTree,
         onCannotOperate: () => process.exit(1),
       }),
     {
@@ -326,6 +335,7 @@ export async function main(
     readOnly,
     resolvedReadOnlyDirectories.directories,
     allowUnconfirmedDelete,
+    compactTree,
   );
   if (confineRoots && allowedDirectories.length === 0) {
     console.error(
@@ -365,11 +375,15 @@ function releasingOnClose<T extends { close(): Promise<void> }>(
   return running;
 }
 
-/** Announce the options that narrow or widen what the server may do, on stderr. */
+/**
+ * Announce on stderr the options that change what the server may do or how it
+ * answers.
+ */
 function announceOptions(
   readOnly: boolean,
   readOnlyDirectories: readonly string[],
   allowUnconfirmedDelete: boolean,
+  compactTree: boolean,
 ): void {
   if (readOnly) {
     console.error(
@@ -383,6 +397,11 @@ function announceOptions(
   if (allowUnconfirmedDelete && !readOnly) {
     console.error(
       "Unconfirmed deletion allowed: a client that cannot ask the user to confirm can delete files and empty directories",
+    );
+  }
+  if (compactTree) {
+    console.error(
+      "Compact trees: directory_tree returns JSON without indentation",
     );
   }
 }

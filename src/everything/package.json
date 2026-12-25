@@ -1,6 +1,6 @@
 {
   "name": "@modelcontextprotocol/server-everything",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "MCP server that exercises all the features of the MCP protocol",
   "license": "SEE LICENSE IN LICENSE",
   "mcpName": "io.github.modelcontextprotocol/server-everything",
@@ -52,7 +52,7 @@
     "@types/express": "^5.0.6",
     "@vitest/coverage-v8": "^5.1.2",
     "shx": "^0.4.0",
-    "typescript": "^5.8.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }

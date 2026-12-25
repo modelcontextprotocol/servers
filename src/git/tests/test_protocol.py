@@ -23,7 +23,7 @@ from unittest.mock import patch
 import anyio
 import git
 import pytest
-from conftest import connect, make_repo, text_result, tool_error, wire
+from conftest import commit_file, connect, make_repo, text_result, tool_error, wire
 from mcp.client.session import ClientRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
@@ -707,6 +707,131 @@ async def test_git_reset_on_an_unborn_branch(tmp_path: Path):
         unborn.close()
 
 
+# What git keeps in the git directory while an operation is in progress.
+IN_PROGRESS_STATE = (
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "MERGE_AUTOSTASH",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+)
+
+
+def in_progress_state(repo: git.Repo) -> set[str]:
+    return {name for name in IN_PROGRESS_STATE if (Path(repo.git_dir) / name).exists()}
+
+
+def diverge(repo: git.Repo) -> None:
+    """Commit conflicting edits of test.txt on `side` and on `main`."""
+    repo.git.checkout("-b", "side")
+    commit_file(repo, "test.txt", "side\n")
+    repo.git.checkout("main")
+    commit_file(repo, "test.txt", "main\n")
+    commit_file(repo, "test.txt", "main again\n")
+
+
+@pytest.mark.parametrize(
+    ("operation", "state"),
+    [
+        (("merge", "side"), {"MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"}),
+        (("cherry-pick", "side"), {"CHERRY_PICK_HEAD", "MERGE_MSG"}),
+        (("revert", "--no-edit", "HEAD~1"), {"REVERT_HEAD", "MERGE_MSG"}),
+    ],
+    ids=["merge", "cherry-pick", "revert"],
+)
+async def test_git_reset_ends_an_operation_in_progress(
+    repo: git.Repo, operation: tuple[str, ...], state: set[str]
+):
+    """As `git reset` does (#5973). A MERGE_HEAD left behind would make the
+    next git_commit record a merge, even with nothing staged."""
+    diverge(repo)
+    head = repo.head.commit
+    with pytest.raises(git.GitCommandError):
+        repo.git.execute(["git", *operation])
+    assert in_progress_state(repo) == state
+    conflicted = (root_of(repo) / "test.txt").read_text()
+    assert "<<<<<<<" in conflicted
+
+    path = str(root_of(repo))
+    result = await call(None, "git_reset", {"repo_path": path})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert staged_paths(repo) == set()
+    assert repo.index.unmerged_blobs() == {}
+    # The working tree is untouched, conflict markers included.
+    assert (root_of(repo) / "test.txt").read_text() == conflicted
+
+    result = await call(None, "git_commit", {"repo_path": path, "message": "regular"})
+    assert result["isError"] is True
+    assert "No changes staged for commit" in result["content"][0]["text"]
+    assert repo.head.commit == head
+
+
+async def test_git_reset_keeps_the_autostash_of_the_merge_it_ends(repo: git.Repo):
+    """The local changes `git merge --autostash` set aside are moved to the
+    stash list, as `git reset` does, not dropped with the merge state."""
+    commit_file(repo, "other.txt", "other\n")
+    diverge(repo)
+    (root_of(repo) / "other.txt").write_text("local edit\n", newline="\n")
+    with pytest.raises(git.GitCommandError):
+        repo.git.merge("--autostash", "side")
+    assert "MERGE_AUTOSTASH" in in_progress_state(repo)
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert repo.git.show("stash@{0}:other.txt") == "local edit"
+
+
+async def test_git_reset_ends_a_cherry_pick_on_an_unborn_branch(repo: git.Repo):
+    diverge(repo)
+    repo.git.checkout("--orphan", "unborn")
+    repo.git.rm("-rf", ".")
+    with pytest.raises(git.GitCommandError):
+        repo.git.execute(["git", "cherry-pick", "side"])
+    assert in_progress_state(repo) == {"CHERRY_PICK_HEAD", "MERGE_MSG"}
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert in_progress_state(repo) == set()
+    assert not repo.head.is_valid()
+    assert repo.index.entries == {}
+    assert (root_of(repo) / "test.txt").read_text() == "side\n"
+
+
+async def test_git_reset_in_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    # Its index and MERGE_HEAD are its own, under `.git/worktrees/`; the main
+    # worktree's are left alone.
+    diverge(repo)
+    repo.git.worktree("add", "-b", "linked", str(tmp_path / "linked"))
+    (root_of(repo) / "staged.txt").write_text("staged\n", newline="\n")
+    repo.git.add("staged.txt")
+    with git.Repo(tmp_path / "linked") as linked:
+        with pytest.raises(git.GitCommandError):
+            linked.git.merge("side")
+        assert "MERGE_HEAD" in in_progress_state(linked)
+
+        result = await call(None, "git_reset", {"repo_path": str(root_of(linked))})
+        assert result == text_result("All staged changes reset")
+        assert in_progress_state(linked) == set()
+        assert staged_paths(linked) == set()
+    assert staged_paths(repo) == {"staged.txt"}
+
+
+async def test_git_reset_with_a_file_named_head(repo: git.Repo):
+    # `git reset HEAD` would be refused as ambiguous here.
+    commit_file(repo, "HEAD", "committed\n")
+    (root_of(repo) / "HEAD").write_text("edited\n", newline="\n")
+    repo.git.add("HEAD")
+    assert staged_paths(repo) == {"HEAD"}
+
+    result = await call(None, "git_reset", {"repo_path": str(root_of(repo))})
+    assert result == text_result("All staged changes reset")
+    assert staged_paths(repo) == set()
+    assert (root_of(repo) / "HEAD").read_text() == "edited\n"
+
+
 # --------------------------------------------------------------------------
 # git_log
 # --------------------------------------------------------------------------
@@ -892,6 +1017,25 @@ async def test_git_create_branch_from_base_branch(repo: git.Repo):
     assert repo.heads["derived"].commit == repo.heads["base"].commit
 
 
+async def test_git_create_branch_from_a_base_branch_named_null(repo: git.Repo):
+    # #5176: SDKs before 2.4 JSON-decoded the string "null" to None, so the new
+    # branch silently started from the current branch instead of this one.
+    repo.git.checkout("-b", "null")
+    add_commits(repo, 1)
+    repo.git.checkout("main")
+    result = await call(
+        None,
+        "git_create_branch",
+        {
+            "repo_path": str(root_of(repo)),
+            "branch_name": "derived",
+            "base_branch": "null",
+        },
+    )
+    assert result == text_result("Created branch 'derived' from 'null'")
+    assert repo.heads["derived"].commit == repo.heads["null"].commit
+
+
 async def test_git_create_branch_unknown_base_is_error(repo: git.Repo):
     assert await call(
         None,
@@ -1028,6 +1172,21 @@ async def test_git_create_branch_rejects_flag_injection(repo: git.Repo):
     )
 
 
+async def test_git_create_branch_rejects_reserved_name_head(repo: git.Repo):
+    # #5974: GitPython would write refs/heads/HEAD, which then shadows HEAD.
+    root = str(root_of(repo))
+    refs = repo.git.for_each_ref()
+
+    assert await call(
+        None, "git_create_branch", {"repo_path": root, "branch_name": "HEAD"}
+    ) == tool_error(
+        "git_create_branch",
+        "Invalid branch name: 'HEAD' - not a valid git branch name",
+    )
+
+    assert repo.git.for_each_ref() == refs
+
+
 # --------------------------------------------------------------------------
 # git_checkout
 # --------------------------------------------------------------------------
@@ -1072,6 +1231,56 @@ async def test_git_checkout_unknown_branch_is_error(repo: git.Repo):
         "git_checkout",
         {"repo_path": str(root_of(repo)), "branch_name": "nope"},
     ) == tool_error("git_checkout", "Ref 'nope' did not resolve to an object")
+    assert repo.active_branch.name == "main"
+
+
+async def test_git_checkout_never_takes_the_name_as_a_path(repo: git.Repo):
+    # #5972: GitPython reads `<sha>-dirty` as the commit <sha>; git does not,
+    # and took the name as a path, restoring the tracked file over its
+    # uncommitted edit while the reply claimed a branch switch.
+    name = f"{repo.head.commit.hexsha[:7]}-dirty"
+    path = root_of(repo) / name
+    path.write_text("committed\n", newline="\n")
+    repo.git.add(name)
+    repo.git.commit("-m", "add the file")
+    head = repo.head.commit.hexsha
+    path.write_text("uncommitted\n", newline="\n")
+    assert await call(
+        None, "git_checkout", {"repo_path": str(root_of(repo)), "branch_name": name}
+    ) == tool_error("git_checkout", f"Ref '{name}' did not resolve to an object")
+    assert path.read_text() == "uncommitted\n"
+    assert repo.active_branch.name == "main"
+    assert repo.head.commit.hexsha == head
+
+
+async def test_git_checkout_branch_sharing_a_files_name_switches(repo: git.Repo):
+    # The name is the branch, and the file's uncommitted edit comes along.
+    path = root_of(repo) / "feature"
+    path.write_text("committed\n", newline="\n")
+    repo.git.add("feature")
+    repo.git.commit("-m", "add the file")
+    repo.git.branch("feature")
+    path.write_text("uncommitted\n", newline="\n")
+    assert await call(
+        None,
+        "git_checkout",
+        {"repo_path": str(root_of(repo)), "branch_name": "feature"},
+    ) == text_result("Switched to branch 'feature'")
+    assert repo.active_branch.name == "feature"
+    assert path.read_text() == "uncommitted\n"
+
+
+@pytest.mark.parametrize("revision", ["HEAD^{tree}", "HEAD:test.txt"])
+async def test_git_checkout_refuses_a_revision_that_is_not_a_commit(
+    repo: git.Repo, revision: str
+):
+    path = root_of(repo) / "test.txt"
+    path.write_text("uncommitted\n", newline="\n")
+    result = await call(
+        None, "git_checkout", {"repo_path": str(root_of(repo)), "branch_name": revision}
+    )
+    assert result["isError"] is True
+    assert path.read_text() == "uncommitted\n"
     assert repo.active_branch.name == "main"
 
 
@@ -1402,6 +1611,25 @@ async def test_git_branch_contains_and_not_contains(repo: git.Repo):
         {"repo_path": root, "branch_type": "local", "not_contains": commit.hexsha},
     )
     assert not_contains == text_result("main")
+
+
+@pytest.mark.parametrize(
+    ("argument", "expected"), [("contains", "null"), ("not_contains", "main")]
+)
+async def test_git_branch_filters_by_a_branch_named_null(
+    repo: git.Repo, argument: str, expected: str
+):
+    # #5176: SDKs before 2.4 JSON-decoded the string "null" to None, which
+    # dropped the filter and listed every branch.
+    repo.git.checkout("-b", "null")
+    add_commits(repo, 1)
+    repo.git.checkout("main")
+    result = await call(
+        None,
+        "git_branch",
+        {"repo_path": str(root_of(repo)), "branch_type": "local", argument: "null"},
+    )
+    assert result == text_result(expected)
 
 
 async def test_git_branch_keeps_names_holding_unicode_line_separators(

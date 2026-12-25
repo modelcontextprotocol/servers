@@ -8,7 +8,7 @@ A Model Context Protocol server for Git repository interaction and automation. T
 
 Source: https://github.com/modelcontextprotocol/servers/tree/main/src/git
 
-Requires MCP Python SDK 2.x (`mcp>=2.3,<3`). The server is built on the SDK's high-level `MCPServer`: each tool is a typed Python function, and the SDK derives its input schema from the signature.
+Requires MCP Python SDK 2.x (`mcp>=2.4,<3`). The server is built on the SDK's high-level `MCPServer`: each tool is a typed Python function, and the SDK derives its input schema from the signature.
 
 Please note that mcp-server-git is currently in early development. The functionality and available tools are subject to change and expansion as we continue to develop and improve the server.
 
@@ -82,7 +82,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Returns: Confirmation of staged files, or a message saying nothing was staged when the call left the index unchanged
 
 8. `git_reset`
-   - Unstages all staged changes
+   - Unstages all staged changes, as `git reset` does: files in the working tree keep their contents, and a merge, cherry-pick or revert in progress is ended (a merge's autostash moves to the stash list)
    - Input:
      - `repo_path` (string): Path to Git repository
    - Returns: Confirmation of reset operation
@@ -100,7 +100,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
     - Creates a new branch
     - Inputs:
       - `repo_path` (string): Path to Git repository
-      - `branch_name` (string): Name of the new branch
+      - `branch_name` (string): Name of the new branch. A name `git branch` refuses, such as `HEAD`, is an error
       - `base_branch` (string, optional): Branch, tag or commit SHA to create from (defaults to the current branch, or to the current commit when HEAD is detached)
     - Returns: Confirmation of branch creation, naming the base branch, or the short SHA when the base is a commit
 11. `git_checkout`
@@ -174,6 +174,8 @@ A prompt request that fails (a `repo_path` that is not a repository or is outsid
 
 ## Installation
 
+Requires **Python 3.11 or newer**. `uvx` fetches a suitable interpreter on its own; with pip, install into an environment on 3.11 or later.
+
 ### Using uv (recommended)
 
 When using [`uv`](https://docs.astral.sh/uv/) no specific installation is needed. We will
@@ -197,7 +199,7 @@ python -m mcp_server_git
 
 The server follows Git's own security model: the repository it operates on is trusted. Point this server only at repositories you trust as much as you would trust running `git` in them yourself. Like Git, the server runs the programs a repository's configuration and hooks name, and does not consider a repository from an untrusted source safe to work in ([Git's SECURITY section](https://git-scm.com/docs/git#_security)). Git's own ownership check (`safe.directory`) is the boundary: by default Git refuses a repository owned by another user.
 
-`--repository` limits which repository a tool call can name; it does not make an untrusted repository safe. What the server does defend against is the model: a tool call whose arguments reach outside `--repository`, inject an option into a Git command, or expose a credential (such as one in a remote URL) is a vulnerability. A repository's own configuration, hooks, attributes or contents making Git run a program, or reach outside the repository, is not, because Git behaves the same way. See [`SECURITY.md`](../../SECURITY.md).
+`--repository` limits which repository a tool call can name; it does not make an untrusted repository safe. What the server does defend against is the model: a tool call whose arguments reach outside `--repository`, inject an option into a Git command, or expose a credential (such as one in a remote URL) is a vulnerability. Every URL quoted in an error a tool or prompt returns is redacted as `git_remote` redacts its URLs, since a failed Git command can name the remote it used. A repository's own configuration, hooks, attributes or contents making Git run a program, or reach outside the repository, is not, because Git behaves the same way. See [`SECURITY.md`](../../SECURITY.md).
 
 - **Other tools that write files.** If an agent can also write into the repository's `.git` directory (through a filesystem server with that directory allowed, for example), it can change that configuration, and the git server then runs what it names. Do not combine the two unless you accept that.
 - **The Docker image** sets `safe.directory '*'`, which turns Git's ownership check off: every repository you mount into it is trusted.

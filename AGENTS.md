@@ -101,7 +101,8 @@ opening paragraph instead, as this one does. A format with no comment syntax
 
 Node **24** for the TypeScript servers: the development version and the oldest
 supported (`engines` is `>=24`), and CI validates each TypeScript server on 24
-and 26 in parallel legs. Python **>= 3.10** for the Python servers, at the version each server's `.python-version` pins,
+and 26 in parallel legs. Python **>= 3.11** for the Python servers (`mcp` 2.4
+supports no older Python, #5989), at the version each server's `.python-version` pins,
 except `fetch`, whose floor is **>= 3.11.5**: no `soupsieve` release patched
 against its open advisories supports an older Python (#5546). A server's
 floor is the `requires-python` in its `pyproject.toml`; raise one only when a
@@ -229,6 +230,11 @@ build jobs and `sdk-watch.yml`'s `sweep`, whose outputs `analyze` reads.
   every workspace that declares it, with one identical range everywhere. The
   `verify:dep-lockstep` guard (in `validate:guards`, so in CI) fails when two
   declarations of a package in its `SHARED_DEV_DEPENDENCIES` list differ.
+- **Do not add `typescript` to the root `package.json`.** The workspaces
+  declare TypeScript 7, which `tsc` runs; `typescript-eslint` cannot load 7
+  yet, so npm installs the 6.0.x its peer range allows at the root, for lint
+  only. The second copy in `package-lock.json` is deliberate, and goes when
+  that peer range admits 7.
 - **A Python dependency change updates that server's `uv.lock`** in the same
   commit (`uv lock`). CI installs with `--frozen` / `--locked` and fails on a
   stale lockfile.

@@ -111,6 +111,11 @@ async def call_json(
     return json.loads(result["content"][0]["text"])
 
 
+def compact_json(value: dict[str, Any]) -> str:
+    """`value` as `MCPServer` (since mcp 2.4) writes it in a text block."""
+    return json.dumps(value, separators=(",", ":"))
+
+
 def error_result(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
@@ -179,10 +184,10 @@ TIME_RESULT_SCHEMA = {
     "type": "object",
     "title": "TimeResult",
     "properties": {
-        "timezone": {"title": "Timezone", "type": "string"},
-        "datetime": {"title": "Datetime", "type": "string"},
-        "day_of_week": {"title": "Day Of Week", "type": "string"},
-        "is_dst": {"title": "Is Dst", "type": "boolean"},
+        "timezone": {"type": "string"},
+        "datetime": {"type": "string"},
+        "day_of_week": {"type": "string"},
+        "is_dst": {"type": "boolean"},
     },
     "required": ["timezone", "datetime", "day_of_week", "is_dst"],
 }
@@ -191,19 +196,17 @@ TIME_RESULT_SCHEMA = {
 def expected_tools(local_tz: str) -> list[dict[str, Any]]:
     # Names, descriptions, argument names, required sets and annotations are
     # the published interface and do not change with the move to MCPServer
-    # (#5174). MCPServer adds a `title` to each input schema and property, and
-    # an `outputSchema` derived from the result model.
+    # (#5174). MCPServer adds an `outputSchema` derived from the result model,
+    # titled with the model's name.
     return [
         {
             "name": "get_current_time",
             "description": "Get current time in a specific timezone",
             "inputSchema": {
                 "type": "object",
-                "title": "get_current_timeArguments",
                 "properties": {
                     "timezone": {
                         "type": "string",
-                        "title": "Timezone",
                         "description": (
                             "IANA timezone name (e.g., 'America/New_York', "
                             "'Europe/London'). Optional: defaults to the "
@@ -221,11 +224,9 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
             "description": "Convert time between timezones",
             "inputSchema": {
                 "type": "object",
-                "title": "convert_timeArguments",
                 "properties": {
                     "source_timezone": {
                         "type": "string",
-                        "title": "Source Timezone",
                         "description": (
                             "Source IANA timezone name (e.g., 'America/New_York', "
                             "'Europe/London'). Optional: defaults to the "
@@ -235,7 +236,6 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                     },
                     "time": {
                         "type": "string",
-                        "title": "Time",
                         "description": (
                             "Time to convert in 24-hour format: HH:MM, HH:MM:SS "
                             "or HH:MM:SS.ffffff (1 to 6 fractional digits)"
@@ -243,7 +243,6 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                     },
                     "target_timezone": {
                         "type": "string",
-                        "title": "Target Timezone",
                         "description": (
                             "Target IANA timezone name (e.g., 'Asia/Tokyo', "
                             "'America/San_Francisco'). Optional: defaults to the "
@@ -253,7 +252,6 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                     },
                     "date": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
-                        "title": "Date",
                         "description": (
                             "Calendar date of the time in the source timezone, "
                             "as YYYY-MM-DD (e.g., '2027-03-15'). Optional: "
@@ -272,7 +270,7 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                 "properties": {
                     "source": {"$ref": "#/$defs/TimeResult"},
                     "target": {"$ref": "#/$defs/TimeResult"},
-                    "time_difference": {"title": "Time Difference", "type": "string"},
+                    "time_difference": {"type": "string"},
                     "later_occurrence": {
                         "anyOf": [
                             {"$ref": "#/$defs/LaterOccurrence"},
@@ -296,11 +294,10 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                             "The second reading of an ambiguous source time (#5196)."
                         ),
                         "properties": {
-                            "note": {"title": "Note", "type": "string"},
+                            "note": {"type": "string"},
                             "source": {"$ref": "#/$defs/TimeResult"},
                             "target": {"$ref": "#/$defs/TimeResult"},
                             "time_difference": {
-                                "title": "Time Difference",
                                 "type": "string",
                             },
                         },
@@ -319,11 +316,9 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "title": "get_time_agoArguments",
                 "properties": {
                     "timezone": {
                         "type": "string",
-                        "title": "Timezone",
                         "default": local_tz,
                         "description": (
                             "IANA timezone name (e.g., 'America/New_York', "
@@ -334,7 +329,6 @@ def expected_tools(local_tz: str) -> list[dict[str, Any]]:
                     **{
                         f"{unit}_ago": {
                             "type": "integer",
-                            "title": f"{unit.capitalize()} Ago",
                             "default": 0,
                             "minimum": 0,
                             "description": f"Whole {unit} before now",
@@ -419,7 +413,7 @@ async def test_get_current_time_wire_result() -> None:
     async with connected() as session:
         with frozen_at("2024-01-01 12:00:00+00:00"):
             result = await call(session, "get_current_time", {"timezone": "UTC"})
-    # The result model as structuredContent, and the same object as indented
+    # The result model as structuredContent, and the same object as compact
     # JSON in one text block for a client that does not read structured output.
     expected = {
         "timezone": "UTC",
@@ -428,7 +422,7 @@ async def test_get_current_time_wire_result() -> None:
         "is_dst": False,
     }
     assert result == {
-        "content": [{"type": "text", "text": json.dumps(expected, indent=2)}],
+        "content": [{"type": "text", "text": compact_json(expected)}],
         "structuredContent": expected,
         "isError": False,
     }
@@ -755,7 +749,7 @@ async def test_convert_time_wire_result() -> None:
         "later_occurrence": None,
     }
     assert result == {
-        "content": [{"type": "text", "text": json.dumps(expected, indent=2)}],
+        "content": [{"type": "text", "text": compact_json(expected)}],
         "structuredContent": expected,
         "isError": False,
     }
@@ -1656,7 +1650,7 @@ async def test_get_time_ago_wire_result() -> None:
         "is_dst": False,
     }
     assert result == {
-        "content": [{"type": "text", "text": json.dumps(expected, indent=2)}],
+        "content": [{"type": "text", "text": compact_json(expected)}],
         "structuredContent": expected,
         "isError": False,
     }

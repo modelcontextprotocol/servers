@@ -512,13 +512,13 @@ def git_add(repo: git.Repo, files: list[str]) -> str:
 
 
 def git_reset(repo: git.Repo) -> str:
-    if repo.head.is_valid():
-        repo.index.reset()
-    else:
-        # Unborn branch (#5742): there is no HEAD tree to read back, so
-        # index.reset() fails. Resetting to nothing empties the index, as
-        # `git reset` does here; the working tree is not touched.
-        repo.git.read_tree("--empty")
+    # git's own reset rather than GitPython's index.reset(), which rewrites the
+    # index and nothing else: a merge, cherry-pick or revert in progress has to
+    # end with it, or the next git_commit records a merge of a branch whose
+    # changes were just unstaged (#5973). Git also resets an unborn branch,
+    # which has no HEAD tree to read back (#5742), by emptying the index. With
+    # no arguments there is no revision a file named HEAD could be mistaken for.
+    repo.git.reset()
     return "All staged changes reset"
 
 
@@ -573,6 +573,21 @@ def git_create_branch(
         raise FlagInjectionError(
             f"Invalid base branch: '{base_branch}' - cannot start with '-'"
         )
+    # GitPython's create_head writes the ref file itself and accepts names
+    # `git branch` refuses: a branch "HEAD" would shadow the real HEAD (#5974).
+    # So ask git. It exits 0 for "@{-1}" too, but prints the branch that stands
+    # for, so a valid name is one git prints back unchanged. create_head takes
+    # a leading "refs/heads/" as the ref's own prefix, so check what follows it.
+    short_name = branch_name.removeprefix("refs/heads/")
+    try:
+        valid = repo.git.check_ref_format("--branch", short_name) == short_name
+    except (git.GitCommandError, ValueError):
+        # ValueError: a NUL character, which cannot be passed to a command.
+        valid = False
+    if not valid:
+        raise ValueError(
+            f"Invalid branch name: '{branch_name}' - not a valid git branch name"
+        )
     # The base is a reference (a branch, tag or remote-tracking ref) when one
     # has that name, otherwise any commit-ish (a SHA, `HEAD~2`). With no base,
     # it is the current branch, or the current commit on a detached HEAD, where
@@ -619,14 +634,21 @@ def git_checkout(repo: git.Repo, branch_name: str) -> str:
         raise FlagInjectionError(
             f"Invalid branch name: '{branch_name}' - cannot start with '-'"
         )
-    repo.rev_parse(
-        branch_name
-    )  # Validates branch_name is a real git ref, throws BadName if not
+    # Git resolves the name, not GitPython's `rev_parse`: that one takes a
+    # `<sha>-dirty` name for the commit <sha>, which git does not (#5972).
+    try:
+        repo.git.rev_parse("--verify", "--quiet", branch_name)
+    except git.GitCommandError as e:
+        raise BadName(branch_name) from e
     # --quiet: the reply below does not use git's output, and without it git
     # also looks inside each checked-out submodule of the new branch for local
     # changes, where the server treats a submodule as one entry.
-    repo.git.checkout("--quiet", branch_name)
-    # rev_parse accepts any revision, so branch_name may have been a sha, tag or
+    # "--": the name is only ever a revision. Without it, git takes a name that
+    # is no revision as a path, and overwrites that file's uncommitted changes
+    # with the staged copy. With it, git also refuses a revision that is not a
+    # commit (a tree or a blob).
+    repo.git.checkout("--quiet", branch_name, "--")
+    # Any revision is accepted, so branch_name may have been a sha, tag or
     # remote-tracking ref rather than a branch. Report what actually happened instead of
     # claiming a branch switch; a detached HEAD is easy to commit onto by mistake.
     if repo.head.is_detached:
@@ -1136,6 +1158,106 @@ def redact_url(url: str) -> str:
     return head + _redact_query_and_fragment(rest)
 
 
+# The start of a URL inside free text, such as git's stderr in an error
+# message: a scheme and `://`, after an optional remote-helper `<transport>::`,
+# or the `//` of a scheme-relative address where a word or a quote opens.
+_URL_START_IN_TEXT = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9+.-]*::)?[A-Za-z][A-Za-z0-9+.-]*://"
+    r"|(?<![^\s'\"])//"
+)
+
+
+def redact_urls_in(text: str) -> str:
+    """`text` with any credential in a URL it quotes redacted.
+
+    A failed git command's message can quote the remote URL it used: a
+    partial clone's lazy fetch from its promisor remote, failing, reports
+    `could not read Password for 'https://<token>@host'` or
+    `unable to access 'https://host/r.git?private_token=<token>/'`. Error
+    messages go to the model as surely as `git_remote`'s output does, so
+    they get the same redaction.
+
+    Where the URL ends is not guessed at: git quotes it raw, so a token in it
+    may hold whitespace, a newline or a quote. Everything from the URL's start
+    to the end of `text` is handed to `redact_url` as one URL. Text after a
+    URL with no credential, or with one only in its userinfo, survives that;
+    from a query or a fragment on, everything is withheld, parameter names
+    included, since a name cannot be told from a bare `?<token>` once the
+    text after it runs on. When a second `//` follows, what belongs to which
+    URL is a guess too, so any sign of a credential withholds everything after
+    the first one.
+    """
+    start = _URL_START_IN_TEXT.search(text)
+    if start is None:
+        return text
+    before, url = text[: start.start()], text[start.start() :]
+    if "//" in text[start.end() :]:
+        if any(sign in url for sign in "@?#"):
+            return before + start[0] + REDACTED
+        return text
+    # `redact_url` has already redacted the userinfo (or withheld a URL whose
+    # userinfo holds a '?' or '#'), so the first '?' or '#' left in what it
+    # returns starts the query or the fragment.
+    redacted = redact_url(url)
+    marks = [i for i in (redacted.find("?"), redacted.find("#")) if i >= 0]
+    if marks:
+        cut = min(marks) + 1
+        redacted = redacted[:cut] + REDACTED
+    return before + redacted
+
+
+def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
+    """The remote-helper addresses `git_remote` withholds whole, in `repos`.
+
+    `git_remote` shows `<transport>::<address>` as `<transport>::<redacted>`
+    when the address is no URL it can redact (`http::<token>@host/r.git`, or
+    an `ext::` command line). git quotes such an address without its
+    `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
+    the text marks it as a URL. So the address is read from the repository's
+    own configuration, from every value and `insteadOf` base `git remote -v`
+    builds a URL from, and found in the text literally, whatever git's
+    wording or locale. Longest first, so one address inside another is never
+    left half shown.
+    """
+    addresses: set[str] = set()
+    for repo in repos:
+        entries = repo.git.config(
+            "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
+        )
+        for entry in filter(None, entries.split("\0")):
+            key, _, value = entry.partition("\n")
+            values = [value]
+            for suffix in (".insteadof", ".pushinsteadof"):
+                if key.lower().endswith(suffix):
+                    values.append(key[len("url.") : -len(suffix)])
+            for url in values:
+                helper = _REMOTE_HELPER.match(url)
+                if helper is None:
+                    continue
+                address = url[helper.end() :]
+                if address and redact_url(url) == url[: helper.end()] + REDACTED:
+                    addresses.add(address)
+    return sorted(addresses, key=len, reverse=True)
+
+
+def redact_error(message: str) -> str:
+    """An error message as it may reach the client: every URL in it redacted
+    (`redact_urls_in`), then every remote-helper address the call's
+    repositories withhold (`_withheld_helper_addresses`) replaced.
+
+    In that order: an address can be as short as `/` or `http`, and replaced
+    first it could split a URL's `://`, so the URL pass would no longer find
+    the URL, or the credential in it. Replaced after, it can only take more
+    out of what is left. A very short address does garble the message, which
+    a nonsense remote such as `foo::e` earns; no length below which an address
+    could be skipped is short enough that no token is.
+    """
+    message = redact_urls_in(message)
+    for address in _withheld_helper_addresses(_OPENED.get() or []):
+        message = message.replace(address, REDACTED)
+    return message
+
+
 # The config values `git remote -v` builds its URLs from: each remote's
 # `url` and `pushurl`, and the `insteadOf` / `pushInsteadOf` rewrites.
 _REMOTE_URL_KEYS = r"^(remote\..*\.(url|pushurl)|url\..*\.(insteadof|pushinsteadof))$"
@@ -1225,11 +1347,12 @@ ANTICIPATED_ERRORS = (
 
 @contextmanager
 def reported_to_model() -> Iterator[None]:
-    """Turn an anticipated failure into a `ToolError` with the same message."""
+    """Turn an anticipated failure into a `ToolError` with the same message,
+    any credential in it redacted (`redact_error`)."""
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise ToolError(str(e)) from e
+        raise ToolError(redact_error(str(e))) from e
 
 
 _P = ParamSpec("_P")
@@ -1377,12 +1500,17 @@ def reported_as_invalid_params() -> Iterator[None]:
     `prompts/get` has no `isError` result: the spec's error handling for it is
     a JSON-RPC error, and a repository path, target or guard the request named
     is an invalid argument. Without this, MCPServer hides the message behind
-    "Error rendering prompt" (code 0 or -32603, depending on the era).
+    "Internal server error" (-32603). Any credential in the message is
+    redacted, as for a tool (`redact_error`), so the repositories the prompt
+    opens are recorded for it; the prompt's own `with` closes them.
     """
+    token = _OPENED.set([])
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise MCPError(code=INVALID_PARAMS, message=str(e)) from e
+        raise MCPError(code=INVALID_PARAMS, message=redact_error(str(e))) from e
+    finally:
+        _OPENED.reset(token)
 
 
 class _LiteralGit(git.Git):
@@ -1480,9 +1608,13 @@ def create_server(repository: Path | None) -> MCPServer:
         # nothing for it to expand.
         path = validate_repo_path(Path(repo_path), repository)
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
+        # Recorded for the call that opened it: a tool's `reports_failures`
+        # closes it when the call ends, and both it and a prompt's
+        # `reported_as_invalid_params` read its configuration to redact an
+        # error (`redact_error`).
         opened = _OPENED.get()
-        if opened is not None:
-            opened.append(repo)  # a tool call's, closed when it ends
+        if opened is not None:  # pragma: no branch  # every tool and prompt sets it
+            opened.append(repo)
         configure_repo(repo)
         return repo
 
@@ -1615,9 +1747,8 @@ def create_server(repository: Path | None) -> MCPServer:
                 )
             ),
         ],
-        # A plain `str`, not `str | None`: the SDK JSON-decodes a string
-        # argument of any other type, so a branch named `null` would arrive as
-        # None (#5176). Empty is not a revision, so it can only mean "omitted".
+        # A plain `str`, not `str | None`: empty is not a revision, so it can
+        # only mean "omitted", and the schema needs no null branch.
         target: Annotated[
             str,
             Field(

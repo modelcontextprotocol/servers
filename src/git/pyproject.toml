@@ -1,9 +1,9 @@
 [project]
 name = "mcp-server-git"
-version = "2026.12.18"
+version = "2026.12.25"
 description = "A Model Context Protocol server providing tools to read, search, and manipulate Git repositories programmatically via LLMs"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Anthropic, PBC." }]
 maintainers = [{ name = "David Soria Parra", email = "davidsp@anthropic.com" }]
 keywords = ["git", "mcp", "llm", "automation"]
@@ -13,12 +13,12 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
 ]
 dependencies = [
     "click>=8.1.7",
     "gitpython>=3.1.60",
-    "mcp>=2.3,<3",
+    "mcp>=2.4,<3",
     "pydantic>=2.12.0",
 ]
 

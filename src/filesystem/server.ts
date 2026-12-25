@@ -24,6 +24,8 @@ import {
   validatePath,
   getFileStats,
   readFileContent,
+  readTextFileContent,
+  MAX_TEXT_READ_BYTES,
   writeFileContent,
   appendFileContent,
   createDirectory,
@@ -197,7 +199,8 @@ const EditOperation = z.object({
         "endings (LF or CRLF) never matter; when there is no exact match, a run of " +
         "whole lines matches if each line is equal once leading and trailing " +
         "whitespace is ignored, and newText then takes the file's indentation. " +
-        "Whitespace inside a line must match.",
+        "Whitespace inside a line must match. An empty oldText is refused " +
+        "unless the file is empty.",
     ),
   newText: z.string().describe("Text to replace with"),
 });
@@ -360,6 +363,12 @@ export interface ServerOptions {
    * refused. A client that supports form elicitation is asked either way.
    */
   allowUnconfirmedDelete?: boolean;
+  /**
+   * Make directory_tree return JSON with no formatting whitespace
+   * (`--compact-tree`, #5970), which costs a model far fewer tokens on a
+   * large tree. Without it the JSON is indented by two spaces.
+   */
+  compactTree?: boolean;
 }
 
 /**
@@ -481,7 +490,7 @@ export function createServer(
     } else if (args.head !== undefined) {
       content = await headFile(validPath, args.head);
     } else {
-      content = await readFileContent(validPath);
+      content = (await readTextFileContent(validPath)).text;
     }
 
     return {
@@ -522,6 +531,8 @@ export function createServer(
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
         "the last N lines of a file. " +
+        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail'. ` +
+        "Without them, a file with a NUL byte near its start is refused as binary. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
@@ -619,7 +630,8 @@ export function createServer(
         "efficient than reading files one by one when you need to analyze " +
         "or compare multiple files. Each file's content is returned with its " +
         "path as a reference. Failed reads for individual files won't stop " +
-        "the entire operation. Only works within allowed directories.",
+        `the entire operation. One call returns at most ${formatSize(MAX_TEXT_READ_BYTES)} of files: ` +
+        "a file that does not fit is reported as an error, as is a binary file. Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMultipleFilesArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -630,23 +642,32 @@ export function createServer(
       },
     },
     async (args: z.infer<typeof ReadMultipleFilesArgsSchema>) => {
-      const results = await Promise.all(
-        args.paths.map(async (filePath: string) => {
-          try {
-            const validPath = await validatePath(
-              filePath,
-              allowedDirectories,
-              "read",
-            );
-            const content = await readFileContent(validPath);
-            return `${filePath}:\n${content}\n`;
-          } catch (error) {
-            const errorMessage =
-              error instanceof Error ? error.message : String(error);
-            return `${filePath}: Error - ${errorMessage}`;
-          }
-        }),
+      // Validated together, so a slow path delays the call once, but read one
+      // after another: the files share one limit, and which of them fit in it
+      // then depends on the order of the paths, not on which opened first.
+      const validated = await Promise.allSettled(
+        args.paths.map((filePath) =>
+          validatePath(filePath, allowedDirectories, "read"),
+        ),
       );
+      const results: string[] = [];
+      let available = MAX_TEXT_READ_BYTES;
+      for (const [index, validation] of validated.entries()) {
+        const filePath = args.paths[index];
+        try {
+          if (validation.status === "rejected") throw validation.reason;
+          const { text, bytes } = await readTextFileContent(
+            validation.value,
+            available,
+          );
+          available -= bytes;
+          results.push(`${filePath}:\n${text}\n`);
+        } catch (error) {
+          const errorMessage =
+            error instanceof Error ? error.message : String(error);
+          results.push(`${filePath}: Error - ${errorMessage}`);
+        }
+      }
       const text = results.join("\n---\n");
       return {
         content: [{ type: "text" as const, text }],
@@ -972,7 +993,10 @@ export function createServer(
         "Each entry includes 'name', 'type' (file/directory), and 'children' for directories. " +
         "Files have no children array, while directories always have a children array (which may be empty), " +
         "except at the last level when 'depth' limits the tree: those directories are not read and have no children array. " +
-        "The output is formatted with 2-space indentation for readability. Only works within allowed directories.",
+        (options.compactTree
+          ? "The output is compact JSON, without indentation or line breaks. "
+          : "The output is formatted with 2-space indentation for readability. ") +
+        "Only works within allowed directories.",
       inputSchema: jsonSchema2020(DirectoryTreeArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -1045,7 +1069,9 @@ export function createServer(
       }
 
       const treeData = await buildTree(rootPath, args.excludePatterns);
-      const text = JSON.stringify(treeData, null, 2);
+      const text = options.compactTree
+        ? JSON.stringify(treeData)
+        : JSON.stringify(treeData, null, 2);
       const contentBlock = { type: "text" as const, text };
       return {
         content: [contentBlock],
@@ -1062,7 +1088,8 @@ export function createServer(
         "Move or rename files and directories. Can move files between directories " +
         "and rename them in a single operation. If the destination exists, the " +
         "operation will fail. Works across different directories and can be used " +
-        "for simple renaming within the same directory. Both source and destination must be within allowed directories.",
+        "for simple renaming within the same directory. A source that is itself a symbolic " +
+        "link is refused. Both source and destination must be within allowed directories.",
       inputSchema: jsonSchema2020(MoveFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),
       annotations: {
@@ -1076,7 +1103,7 @@ export function createServer(
       const validSourcePath = await validatePath(
         args.source,
         allowedDirectories,
-        "move",
+        "move-source",
         readOnlyDirectories,
       );
       const validDestPath = await validatePath(

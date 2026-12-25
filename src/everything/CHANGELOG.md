@@ -1,5 +1,13 @@
 # @modelcontextprotocol/server-everything
 
+## 2.5.1
+
+### Patch Changes
+
+- [#6009](https://github.com/modelcontextprotocol/servers/pull/6009) [`73ef42a`](https://github.com/modelcontextprotocol/servers/commit/73ef42a6376f0c19fdfd25e354709cd6a34a4be9) [@cliffhall](https://github.com/cliffhall) - Document that the Events methods need an `Mcp-Name` header over Streamable HTTP. With MCP TypeScript SDK 2.6.0, which a new install of this server already resolves to, an `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe` request whose `Mcp-Name` is missing or differs from `params.name` is refused with HTTP 400 and `-32020`. Clients built on SDK 2.5.0 or earlier do not send the header for these methods and need to upgrade or set it. stdio is unaffected.
+
+- [#5999](https://github.com/modelcontextprotocol/servers/pull/5999) [`a817e65`](https://github.com/modelcontextprotocol/servers/commit/a817e6563f8c880d7aab421dff2c98b96f569257) [@cliffhall](https://github.com/cliffhall) - With `MCP_AUTH_TOKENS` set, bind each 2025-era Streamable HTTP session to the principal that initialized it: any other principal's request for that session is answered `404 Session not found`, as if it did not exist.
+
 ## 2.5.0
 
 ### Minor Changes
