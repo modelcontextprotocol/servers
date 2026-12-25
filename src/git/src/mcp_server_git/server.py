@@ -1241,12 +1241,21 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
 
 
 def redact_error(message: str) -> str:
-    """An error message as it may reach the client: every remote-helper
-    address the call's repositories withhold (`_withheld_helper_addresses`)
-    replaced, then every URL in it redacted (`redact_urls_in`)."""
+    """An error message as it may reach the client: every URL in it redacted
+    (`redact_urls_in`), then every remote-helper address the call's
+    repositories withhold (`_withheld_helper_addresses`) replaced.
+
+    In that order: an address can be as short as `/` or `http`, and replaced
+    first it could split a URL's `://`, so the URL pass would no longer find
+    the URL, or the credential in it. Replaced after, it can only take more
+    out of what is left. A very short address does garble the message, which
+    a nonsense remote such as `foo::e` earns; no length below which an address
+    could be skipped is short enough that no token is.
+    """
+    message = redact_urls_in(message)
     for address in _withheld_helper_addresses(_OPENED.get() or []):
         message = message.replace(address, REDACTED)
-    return redact_urls_in(message)
+    return message
 
 
 # The config values `git remote -v` builds its URLs from: each remote's

@@ -219,6 +219,20 @@ async def test_helper_address_in_an_insteadof_base_is_redacted(
     assert SECRET not in text
 
 
+@pytest.mark.parametrize("address", ["/", "http", "//"])
+async def test_short_helper_address_does_not_unmask_a_url(
+    partial_clone: git.Repo, unauthorized_port: int, address: str
+):
+    # Another remote's address, short enough to occur inside the URL git
+    # quotes, must not split that URL before its credential is redacted.
+    point_origin_at(
+        partial_clone, f"http://{SECRET}@127.0.0.1:{unauthorized_port}/r.git"
+    )
+    partial_clone.git.config("remote.other.url", f"file::{address}")
+    text = await diff_error(partial_clone)
+    assert SECRET not in text
+
+
 @pytest.mark.parametrize(("mode", "negotiated"), ERAS)
 async def test_prompt_error_redacts_a_helper_address(
     partial_clone: git.Repo, refused_port: int, mode: str, negotiated: str
