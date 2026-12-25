@@ -1158,6 +1158,29 @@ def redact_url(url: str) -> str:
     return head + _redact_query_and_fragment(rest)
 
 
+# A URL inside free text, such as git's stderr in an error message: a scheme
+# and `://`, after an optional remote-helper `<transport>::`, up to the next
+# whitespace. Whatever ends the URL in the text (git quotes it, as
+# `'https://...'`) is taken into it rather than guessed at, which can only
+# widen what `redact_url` withholds.
+_URL_IN_TEXT = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9+.-]*::)?[A-Za-z][A-Za-z0-9+.-]*://\S*"
+)
+
+
+def redact_urls_in(text: str) -> str:
+    """`text` with every URL in it passed through `redact_url`.
+
+    A failed git command's message can quote the remote URL it used: a
+    partial clone's lazy fetch from its promisor remote, failing, reports
+    `could not read Password for 'https://<token>@host'` or
+    `unable to access 'https://host/r.git?private_token=<token>/'`. Error
+    messages go to the model as surely as `git_remote`'s output does, so
+    they get the same redaction.
+    """
+    return _URL_IN_TEXT.sub(lambda match: redact_url(match[0]), text)
+
+
 # The config values `git remote -v` builds its URLs from: each remote's
 # `url` and `pushurl`, and the `insteadOf` / `pushInsteadOf` rewrites.
 _REMOTE_URL_KEYS = r"^(remote\..*\.(url|pushurl)|url\..*\.(insteadof|pushinsteadof))$"
@@ -1247,11 +1270,12 @@ ANTICIPATED_ERRORS = (
 
 @contextmanager
 def reported_to_model() -> Iterator[None]:
-    """Turn an anticipated failure into a `ToolError` with the same message."""
+    """Turn an anticipated failure into a `ToolError` with the same message,
+    any credential in a URL it quotes redacted (`redact_urls_in`)."""
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise ToolError(str(e)) from e
+        raise ToolError(redact_urls_in(str(e))) from e
 
 
 _P = ParamSpec("_P")
@@ -1399,12 +1423,13 @@ def reported_as_invalid_params() -> Iterator[None]:
     `prompts/get` has no `isError` result: the spec's error handling for it is
     a JSON-RPC error, and a repository path, target or guard the request named
     is an invalid argument. Without this, MCPServer hides the message behind
-    "Internal server error" (-32603).
+    "Internal server error" (-32603). Any credential in a URL the message
+    quotes is redacted, as for a tool (`redact_urls_in`).
     """
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise MCPError(code=INVALID_PARAMS, message=str(e)) from e
+        raise MCPError(code=INVALID_PARAMS, message=redact_urls_in(str(e))) from e
 
 
 class _LiteralGit(git.Git):
