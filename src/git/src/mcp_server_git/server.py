@@ -1181,19 +1181,72 @@ def redact_urls_in(text: str) -> str:
     may hold whitespace, a newline or a quote. Everything from the URL's start
     to the end of `text` is handed to `redact_url` as one URL. Text after a
     URL with no credential, or with one only in its userinfo, survives that;
-    after a query or a fragment it is withheld. When a second `//` follows,
-    what belongs to which URL is a guess too, so any sign of a credential
-    withholds everything after the first one.
+    from a query or a fragment on, everything is withheld, parameter names
+    included, since a name cannot be told from a bare `?<token>` once the
+    text after it runs on. When a second `//` follows, what belongs to which
+    URL is a guess too, so any sign of a credential withholds everything after
+    the first one.
     """
     start = _URL_START_IN_TEXT.search(text)
     if start is None:
         return text
     before, url = text[: start.start()], text[start.start() :]
-    if "//" not in text[start.end() :]:
-        return before + redact_url(url)
-    if any(sign in url for sign in "@?#"):
-        return before + start[0] + REDACTED
-    return text
+    if "//" in text[start.end() :]:
+        if any(sign in url for sign in "@?#"):
+            return before + start[0] + REDACTED
+        return text
+    # `redact_url` has already redacted the userinfo (or withheld a URL whose
+    # userinfo holds a '?' or '#'), so the first '?' or '#' left in what it
+    # returns starts the query or the fragment.
+    redacted = redact_url(url)
+    marks = [i for i in (redacted.find("?"), redacted.find("#")) if i >= 0]
+    if marks:
+        cut = min(marks) + 1
+        redacted = redacted[:cut] + REDACTED
+    return before + redacted
+
+
+def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
+    """The remote-helper addresses `git_remote` withholds whole, in `repos`.
+
+    `git_remote` shows `<transport>::<address>` as `<transport>::<redacted>`
+    when the address is no URL it can redact (`http::<token>@host/r.git`, or
+    an `ext::` command line). git quotes such an address without its
+    `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
+    the text marks it as a URL. So the address is read from the repository's
+    own configuration, from every value and `insteadOf` base `git remote -v`
+    builds a URL from, and found in the text literally, whatever git's
+    wording or locale. Longest first, so one address inside another is never
+    left half shown.
+    """
+    addresses: set[str] = set()
+    for repo in repos:
+        entries = repo.git.config(
+            "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
+        )
+        for entry in filter(None, entries.split("\0")):
+            key, _, value = entry.partition("\n")
+            values = [value]
+            for suffix in (".insteadof", ".pushinsteadof"):
+                if key.lower().endswith(suffix):
+                    values.append(key[len("url.") : -len(suffix)])
+            for url in values:
+                helper = _REMOTE_HELPER.match(url)
+                if helper is None:
+                    continue
+                address = url[helper.end() :]
+                if address and redact_url(url) == url[: helper.end()] + REDACTED:
+                    addresses.add(address)
+    return sorted(addresses, key=len, reverse=True)
+
+
+def redact_error(message: str) -> str:
+    """An error message as it may reach the client: every remote-helper
+    address the call's repositories withhold (`_withheld_helper_addresses`)
+    replaced, then every URL in it redacted (`redact_urls_in`)."""
+    for address in _withheld_helper_addresses(_OPENED.get() or []):
+        message = message.replace(address, REDACTED)
+    return redact_urls_in(message)
 
 
 # The config values `git remote -v` builds its URLs from: each remote's
@@ -1286,11 +1339,11 @@ ANTICIPATED_ERRORS = (
 @contextmanager
 def reported_to_model() -> Iterator[None]:
     """Turn an anticipated failure into a `ToolError` with the same message,
-    any credential in a URL it quotes redacted (`redact_urls_in`)."""
+    any credential in it redacted (`redact_error`)."""
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise ToolError(redact_urls_in(str(e))) from e
+        raise ToolError(redact_error(str(e))) from e
 
 
 _P = ParamSpec("_P")
@@ -1438,13 +1491,17 @@ def reported_as_invalid_params() -> Iterator[None]:
     `prompts/get` has no `isError` result: the spec's error handling for it is
     a JSON-RPC error, and a repository path, target or guard the request named
     is an invalid argument. Without this, MCPServer hides the message behind
-    "Internal server error" (-32603). Any credential in a URL the message
-    quotes is redacted, as for a tool (`redact_urls_in`).
+    "Internal server error" (-32603). Any credential in the message is
+    redacted, as for a tool (`redact_error`), so the repositories the prompt
+    opens are recorded for it; the prompt's own `with` closes them.
     """
+    token = _OPENED.set([])
     try:
         yield
     except ANTICIPATED_ERRORS as e:
-        raise MCPError(code=INVALID_PARAMS, message=redact_urls_in(str(e))) from e
+        raise MCPError(code=INVALID_PARAMS, message=redact_error(str(e))) from e
+    finally:
+        _OPENED.reset(token)
 
 
 class _LiteralGit(git.Git):
@@ -1542,9 +1599,13 @@ def create_server(repository: Path | None) -> MCPServer:
         # nothing for it to expand.
         path = validate_repo_path(Path(repo_path), repository)
         repo = _LiteralRepo(path.absolute(), expand_vars=False)
+        # Recorded for the call that opened it: a tool's `reports_failures`
+        # closes it when the call ends, and both it and a prompt's
+        # `reported_as_invalid_params` read its configuration to redact an
+        # error (`redact_error`).
         opened = _OPENED.get()
-        if opened is not None:
-            opened.append(repo)  # a tool call's, closed when it ends
+        if opened is not None:  # pragma: no branch  # every tool and prompt sets it
+            opened.append(repo)
         configure_repo(repo)
         return repo
 
