@@ -35,7 +35,8 @@ def no_credential_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     """Make a fetch that needs a credential fail at once, as on a server.
 
     No terminal prompt, no askpass program, and no global or system config, so
-    no credential helper on the test machine answers the 401.
+    no credential helper on the test machine answers the 401. No proxy either,
+    so the fetch reaches the local stub and fails the way the test expects.
     """
     empty = tmp_path / "empty-gitconfig"
     empty.write_text("")
@@ -44,6 +45,11 @@ def no_credential_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
     monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.delenv("SSH_ASKPASS", raising=False)
+    for proxy in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(proxy, raising=False)
+        monkeypatch.delenv(proxy.upper(), raising=False)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
 
 
 class _Unauthorized(http.server.BaseHTTPRequestHandler):
