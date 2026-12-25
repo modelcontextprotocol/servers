@@ -324,8 +324,9 @@ checkout's build, against the same server built from the merge-base with
 server was selected; a change that touches no server prints
 `no server changed` and passes. What selects a server is in
 [`docs/quality-gate.md`](../../../docs/quality-gate.md). **A changed interface does not fail it**: the report is
-what the PR's sticky comment will show, so read it, and if a change is not
-one you meant, that is the finding. It fails only when the diff cannot run,
+what CI publishes as the PR's artifact for that server, with a short summary
+in its sticky comment, so read it, and if a change is not one you meant, that
+is the finding. It fails only when the diff cannot run,
 with `❌ The interface diff could not run` and the reason:
 
 - **"origin/v2/main is not available"**: `git fetch origin v2/main`.
