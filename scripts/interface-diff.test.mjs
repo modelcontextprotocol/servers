@@ -19,6 +19,7 @@ import {
   renderReport,
   resolveBase,
   startCommand,
+  toJsonReport,
 } from "./interface-diff.mjs";
 import { SERVERS } from "./lib/interface-diff-servers.mjs";
 
@@ -227,6 +228,43 @@ test("the report leads with the verdict and shows each changed part", () => {
     renderReport({ status: "error", error: "boom", diffs: [] }, labels),
     /could not run[\s\S]*boom/,
   );
+});
+
+test("the JSON report has the shape mcp-server-diff's comment action summarizes", () => {
+  const labels = { server: "time", base: "`base`", head: "`head`" };
+  const more = { ...counts, tools: 14 };
+  assert.deepEqual(
+    toJsonReport(
+      {
+        status: "changed",
+        diffs: [{ endpoint: "tools", diff: "+ x" }],
+        baseCounts: counts,
+        headCounts: more,
+      },
+      labels,
+    ),
+    {
+      currentBranch: "`head`",
+      compareRef: "`base`",
+      results: [
+        {
+          configName: "time",
+          hasDifferences: true,
+          diffs: { tools: "+ x" },
+          baseCounts: counts,
+          branchCounts: more,
+        },
+      ],
+    },
+  );
+  // A failed diff is reported as an error, never as "no changes".
+  const [failed] = toJsonReport(
+    { status: "error", error: "boom", diffs: [] },
+    labels,
+  ).results;
+  assert.equal(failed.hasDifferences, false);
+  assert.equal(failed.error, "boom");
+  assert.equal(failed.diffs.error, "boom");
 });
 
 test("resolveBase: --base wins, then GATE_BASE, so one GATE_BASE scopes every gate stage (#5759)", () => {

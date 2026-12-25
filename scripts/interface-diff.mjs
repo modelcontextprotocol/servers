@@ -60,7 +60,11 @@
 //   npm run interface-diff -- --server <name>      # this server, changed or not (repeatable)
 //   npm run interface-diff -- --all                # every server, changed or not
 //   npm run interface-diff -- --list               # print the selected servers as JSON; diff nothing
-//   npm run interface-diff -- --report-dir <dir>   # also write <dir>/<server>/report.md and result.json
+//   npm run interface-diff -- --report-dir <dir>   # also write <dir>/<server>/report.md and mcp-diff-report.json
+//
+// The report directory is what CI uploads and hands to `mcp-server-diff`'s
+// comment action: `report.md` is the full report, and `mcp-diff-report.json`
+// is the verdict in the shape that action reads for its short summary comment.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -535,14 +539,40 @@ function describe(sha) {
 /** A path relative to the repository root, `/`-separated, for a start command. */
 const fromRoot = (to) => path.relative(repoRoot, to).split(path.sep).join("/");
 
-/** Write one server's report.md and result.json under `<dir>/<server>/`. */
-function writeReport(dir, server, report, verdict) {
+/**
+ * One server's verdict as the `mcp-diff-report.json` the `mcp-server-diff`
+ * comment action reads: one configuration, named after the server, with its
+ * diffs keyed by endpoint. An `error` key marks the configuration as failed.
+ *
+ * @param {ReturnType<typeof classify>} verdict
+ * @param {{ server: string, base: string, head: string }} labels
+ */
+export function toJsonReport(verdict, { server, base, head }) {
+  const diffs = Object.fromEntries(
+    verdict.diffs.map(({ endpoint, diff }) => [endpoint, diff]),
+  );
+  const result = {
+    configName: server,
+    hasDifferences: verdict.status === "changed",
+    diffs,
+  };
+  if (verdict.status === "error") {
+    result.error = verdict.error ?? "The interface diff could not run";
+    diffs.error ??= result.error;
+  }
+  if (verdict.baseCounts) result.baseCounts = verdict.baseCounts;
+  if (verdict.headCounts) result.branchCounts = verdict.headCounts;
+  return { currentBranch: head, compareRef: base, results: [result] };
+}
+
+/** Write one server's report.md and mcp-diff-report.json under `<dir>/<server>/`. */
+function writeReport(dir, server, report, json) {
   const out = path.join(dir, server);
   mkdirSync(out, { recursive: true });
   writeFileSync(path.join(out, "report.md"), `${report}\n`);
   writeFileSync(
-    path.join(out, "result.json"),
-    `${JSON.stringify({ status: verdict.status, diffCount: verdict.diffs.length }, null, 2)}\n`,
+    path.join(out, "mcp-diff-report.json"),
+    `${JSON.stringify(json, null, 2)}\n`,
   );
 }
 
@@ -646,7 +676,13 @@ export async function main(argv = process.argv.slice(2)) {
     const verdict = verdicts.get(server);
     const report = renderReport(verdict, { server, reason, ...labels });
     console.log(report);
-    if (opts.reportDir) writeReport(opts.reportDir, server, report, verdict);
+    if (opts.reportDir)
+      writeReport(
+        opts.reportDir,
+        server,
+        report,
+        toJsonReport(verdict, { server, ...labels }),
+      );
   }
   return [...verdicts.values()].some((v) => v.status === "error") ? 1 : 0;
 }
