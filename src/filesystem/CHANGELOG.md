@@ -1,5 +1,23 @@
 # @modelcontextprotocol/server-filesystem
 
+## 2.6.0
+
+### Minor Changes
+
+- [#5995](https://github.com/modelcontextprotocol/servers/pull/5995) [`1e10a2d`](https://github.com/modelcontextprotocol/servers/commit/1e10a2dd7c32ace6cfebf6548a20968b5d03dd61) [@cliffhall](https://github.com/cliffhall) - Add the `--compact-tree` flag, which makes `directory_tree` return its JSON without indentation or line breaks, costing a model about half as many tokens on a large tree. It is off by default, and the default output is unchanged.
+
+### Patch Changes
+
+- [#6006](https://github.com/modelcontextprotocol/servers/pull/6006) [`f493b2f`](https://github.com/modelcontextprotocol/servers/commit/f493b2fbb2daf8a8bee5c0e58e3821d561ebce3a) [@cliffhall](https://github.com/cliffhall) - `read_text_file` (and the deprecated `read_file`) without `head` or `tail` refuses a file over 4 MiB, with an error that gives its size and points at `head` and `tail`, instead of loading it whole and returning it twice over in one message. `read_multiple_files` returns at most 4 MiB of files per call and reports each file that does not fit as an error in its place. Both also refuse a binary file, one with a NUL byte near its start, and point at `read_media_file` ([#5968](https://github.com/modelcontextprotocol/servers/issues/5968)).
+
+- [#5998](https://github.com/modelcontextprotocol/servers/pull/5998) [`6c461cb`](https://github.com/modelcontextprotocol/servers/commit/6c461cb05452788dd0eaf7c9b9b7d89530af93c2) [@cliffhall](https://github.com/cliffhall) - `edit_file` no longer multiplies an indent when an edit mixes tabs and spaces. When only whitespace differs from the file, each line's own indentation is now measured, a tab counting as one indent level and a space as one column, so replacing a tab-indented line with one indented by 8 spaces in a 4-space file writes 8 spaces rather than 32.
+
+- [#5997](https://github.com/modelcontextprotocol/servers/pull/5997) [`ff2e984`](https://github.com/modelcontextprotocol/servers/commit/ff2e9847f402b85617b47032b5770d421e9e4136) [@cliffhall](https://github.com/cliffhall) - `move_file` refuses a source that is itself a symbolic link (on Windows, a junction too), with an error saying neither the link nor its target was moved. It used to follow the link: it moved the target, left the link broken, and reported that the link had been moved ([#5976](https://github.com/modelcontextprotocol/servers/issues/5976)). To move what a link points to, give its real path.
+
+- [#5996](https://github.com/modelcontextprotocol/servers/pull/5996) [`d83aae2`](https://github.com/modelcontextprotocol/servers/commit/d83aae2018cf2c2e5f71bec295dc17b9f23e08e2) [@cliffhall](https://github.com/cliffhall) - `edit_file` refuses an empty `oldText` unless the file is empty, instead of putting `newText` in front of the file and reporting success. The error names the edit, and no edits are applied ([#5977](https://github.com/modelcontextprotocol/servers/issues/5977)).
+
+- [#6000](https://github.com/modelcontextprotocol/servers/pull/6000) [`08d3d9c`](https://github.com/modelcontextprotocol/servers/commit/08d3d9c2e95e59af0721f8ef2395faed21ab878e) [@cliffhall](https://github.com/cliffhall) - Fix `create_directory`, and the first call that touches a file, under Node's permission model (`--permission`). A server granted only its allowed directories failed every `create_directory`, because it went through the filesystem root, and reported its first read or write as failed, because it could not return to the directory it was started in. It now enters only the directories a call works in, and stays in the last of them when it may not go back.
+
 ## 2.5.0
 
 ### Minor Changes
