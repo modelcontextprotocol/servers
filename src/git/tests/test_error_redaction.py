@@ -145,8 +145,18 @@ async def test_username_token_is_redacted_from_a_failed_lazy_fetch(
     [
         (f"?private_token={SECRET}", "?private_token=<redacted>"),
         (f"#{SECRET}", "#<redacted>"),
+        # Whitespace in the token ends neither the URL nor its redaction.
+        (f"?private_token=x {SECRET}", "?private_token=<redacted>"),
+        (f"?private_token=x\u2028{SECRET}", "?private_token=<redacted>"),
+        (f"#x {SECRET}", "#<redacted>"),
     ],
-    ids=["query", "fragment"],
+    ids=[
+        "query",
+        "fragment",
+        "query-space",
+        "query-line-separator",
+        "fragment-space",
+    ],
 )
 async def test_query_and_fragment_tokens_are_redacted_from_a_failed_lazy_fetch(
     partial_clone: git.Repo, refused_port: int, suffix: str, shown: str
@@ -154,6 +164,27 @@ async def test_query_and_fragment_tokens_are_redacted_from_a_failed_lazy_fetch(
     point_origin_at(partial_clone, f"http://127.0.0.1:{refused_port}/r.git{suffix}")
     text = await diff_error(partial_clone)
     assert f"http://127.0.0.1:{refused_port}/r.git{shown}" in text
+    assert SECRET not in text
+
+
+async def test_token_holding_a_newline_is_redacted(
+    partial_clone: git.Repo, refused_port: int
+):
+    # git quotes this URL twice, in a warning and in the error.
+    point_origin_at(
+        partial_clone,
+        f"http://127.0.0.1:{refused_port}/r.git?private_token=x\n{SECRET}",
+    )
+    text = await diff_error(partial_clone)
+    assert "http://<redacted>" in text
+    assert SECRET not in text
+
+
+async def test_scheme_relative_address_is_redacted(partial_clone: git.Repo):
+    # git reads it as a local path, and quotes it when there is none.
+    point_origin_at(partial_clone, f"//{SECRET}@host.invalid/r.git")
+    text = await diff_error(partial_clone)
+    assert "//<redacted>@host.invalid/r.git' does not appear" in text
     assert SECRET not in text
 
 
@@ -184,17 +215,35 @@ async def test_prompt_error_is_redacted(
             "fatal: could not read Password for 'https://tok@host': no prompt",
             "fatal: could not read Password for 'https://<redacted>@host': no prompt",
         ),
-        # A query value runs to the next whitespace, so the closing quote is
-        # withheld with it rather than guessed at.
+        # Where a query value ends in the text cannot be known, so the rest of
+        # the message is withheld with it rather than guessed at.
         (
             "fatal: unable to access 'https://host/r.git?t=tok/': refused",
-            "fatal: unable to access 'https://host/r.git?t=<redacted> refused",
+            "fatal: unable to access 'https://host/r.git?t=<redacted>",
         ),
-        # Every URL in a message, a remote-helper address included.
+        # Whitespace of any kind in the userinfo does not end the URL.
+        ("a 'https://u:to k@host/r': b", "a 'https://<redacted>@host/r': b"),
+        ("a 'https://u:to\tk@host/r': b", "a 'https://<redacted>@host/r': b"),
+        ("a 'https://u:to\nk@host/r': b", "a 'https://<redacted>@host/r': b"),
+        ("a 'https://u:to\u2028k@host/r': b", "a 'https://<redacted>@host/r': b"),
+        # Text after a URL with no credential is kept, later lines included.
         (
-            "a https://u:p@one/x b https::https://tok@two/y",
-            "a https://<redacted>@one/x b https::https://<redacted>@two/y",
+            "unable to access 'https://host/r.git/': refused\nfatal: no fetch",
+            "unable to access 'https://host/r.git/': refused\nfatal: no fetch",
         ),
+        # Several URLs with no sign of a credential are shown as they are.
+        ("a https://one/x b https://two/y", "a https://one/x b https://two/y"),
+        # With one, which URL it belongs to is a guess: all are withheld.
+        ("a https://one/x b https://tok@two/y", "a https://<redacted>"),
+        ("a https://to k://en@one/x", "a https://<redacted>"),
+        ("a https://one/x\nb https://two/y?t=tok", "a https://<redacted>"),
+        ("a https://to 9://en@one/x", "a https://<redacted>"),
+        # A scheme-relative address, but not a '//' inside a path.
+        ("'//u:tok@host/r' is no repo", "'//<redacted>@host/r' is no repo"),
+        ("/srv//r@x: not found", "/srv//r@x: not found"),
+        # A remote-helper address is redacted as git_remote redacts it.
+        ("a https::https://tok@two/y", "a https::https://<redacted>@two/y"),
+        ("a https::https://to k@two/y b", "a https::<redacted>"),
         # An SSH username names an account and stays, as in git_remote.
         ("ssh://git@host/r.git", "ssh://git@host/r.git"),
         # Not a URL: an scp-like address, a path, plain text.

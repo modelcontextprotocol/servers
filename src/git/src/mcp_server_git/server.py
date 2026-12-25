@@ -1158,18 +1158,17 @@ def redact_url(url: str) -> str:
     return head + _redact_query_and_fragment(rest)
 
 
-# A URL inside free text, such as git's stderr in an error message: a scheme
-# and `://`, after an optional remote-helper `<transport>::`, up to the next
-# whitespace. Whatever ends the URL in the text (git quotes it, as
-# `'https://...'`) is taken into it rather than guessed at, which can only
-# widen what `redact_url` withholds.
-_URL_IN_TEXT = re.compile(
-    r"(?:[A-Za-z0-9][A-Za-z0-9+.-]*::)?[A-Za-z][A-Za-z0-9+.-]*://\S*"
+# The start of a URL inside free text, such as git's stderr in an error
+# message: a scheme and `://`, after an optional remote-helper `<transport>::`,
+# or the `//` of a scheme-relative address where a word or a quote opens.
+_URL_START_IN_TEXT = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9+.-]*::)?[A-Za-z][A-Za-z0-9+.-]*://"
+    r"|(?<![^\s'\"])//"
 )
 
 
 def redact_urls_in(text: str) -> str:
-    """`text` with every URL in it passed through `redact_url`.
+    """`text` with any credential in a URL it quotes redacted.
 
     A failed git command's message can quote the remote URL it used: a
     partial clone's lazy fetch from its promisor remote, failing, reports
@@ -1177,8 +1176,24 @@ def redact_urls_in(text: str) -> str:
     `unable to access 'https://host/r.git?private_token=<token>/'`. Error
     messages go to the model as surely as `git_remote`'s output does, so
     they get the same redaction.
+
+    Where the URL ends is not guessed at: git quotes it raw, so a token in it
+    may hold whitespace, a newline or a quote. Everything from the URL's start
+    to the end of `text` is handed to `redact_url` as one URL. Text after a
+    URL with no credential, or with one only in its userinfo, survives that;
+    after a query or a fragment it is withheld. When a second `//` follows,
+    what belongs to which URL is a guess too, so any sign of a credential
+    withholds everything after the first one.
     """
-    return _URL_IN_TEXT.sub(lambda match: redact_url(match[0]), text)
+    start = _URL_START_IN_TEXT.search(text)
+    if start is None:
+        return text
+    before, url = text[: start.start()], text[start.start() :]
+    if "//" not in text[start.end() :]:
+        return before + redact_url(url)
+    if any(sign in url for sign in "@?#"):
+        return before + start[0] + REDACTED
+    return text
 
 
 # The config values `git remote -v` builds its URLs from: each remote's
