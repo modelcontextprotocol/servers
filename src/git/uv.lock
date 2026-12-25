@@ -502,7 +502,7 @@ wheels = [
 
 [[package]]
 name = "mcp-server-git"
-version = "2026.12.18"
+version = "2026.12.25"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
