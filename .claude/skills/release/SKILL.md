@@ -80,6 +80,32 @@ gh issue list --repo modelcontextprotocol/servers --milestone "$MILESTONE" \
 Anything else open is either finished first or moved to the next milestone by
 a maintainer. Do not release around it silently.
 
+**Then check the board for open advisory cards.** The query above cannot show
+one: an advisory is tracked by a draft card, and a draft card cannot carry a
+milestone. v2.10.0 shipped with a follow-up card still in `Todo` for this
+reason (#6035).
+
+```sh
+# Lists the whole board, so run it once. An incomplete listing proves nothing.
+BOARD=$(gh project item-list 43 --owner modelcontextprotocol --format json --limit 2000) || BOARD=
+if jq -e '(.items | length) > 0 and (.items | length) == .totalCount' <<<"$BOARD" >/dev/null; then
+  jq -r '[.items[] | select(.content.type == "DraftIssue" and .status != "Done"
+      and (.title | startswith("[GHSA-")))]
+    | if length == 0 then "no open advisory cards"
+      else .[] | "\(.title) [\(.status)]" end' <<<"$BOARD"
+else
+  echo "BOARD NOT READ IN FULL: this check has not run" >&2
+fi
+```
+
+For each card listed, follow-ups included, **ask the maintainer whether it
+ships in this release or waits**, before anything is prepared. Ask in the
+session only: a card can be for a vulnerability nobody else knows of, so it is
+never named in the release issue, a PR or the ledger. Run the check again
+before drafting the Release (step 5a), since a card can arrive while the
+release is being verified, and never report a release as having no work left
+open without it.
+
 ## 2. Preparation PRs, on `v2/main`
 
 All three are part of the milestone's work, so all three land on the develop
@@ -635,6 +661,9 @@ added to the draft by hand:
 - **Every outside contributor credited on one of the milestone's issues**, as
   `--thank "@login (#PR), <what it prototyped>, for #ISSUE"`, once per line
   of the prototype paragraph. The preview lists each candidate (below).
+
+**Run step 1's advisory-card check again now**, and settle any card it lists
+with the maintainer before going on.
 
 Preview first. The default run prints the notes and creates nothing:
 
