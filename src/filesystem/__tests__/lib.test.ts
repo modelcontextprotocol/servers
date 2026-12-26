@@ -21,7 +21,8 @@ import {
   FsTimeoutError,
   // File operations
   getFileStats,
-  readFileContent,
+  MAX_MEDIA_READ_BYTES,
+  readMediaFileContent,
   writeFileContent,
   createDirectory,
   moveFile,
@@ -758,28 +759,26 @@ describe("Lib Functions", () => {
       });
     });
 
-    describe("readFileContent", () => {
-      it("reads file with default encoding", async () => {
+    describe("readMediaFileContent", () => {
+      it("returns the file's bytes as base64, read under the media limit", async () => {
         mockPinned.readFileInDirectory.mockResolvedValueOnce(
           Buffer.from("file content"),
         );
 
-        const result = await readFileContent("/test/file.txt");
-
-        expect(result).toBe("file content");
+        expect(await readMediaFileContent("/test/file.txt")).toBe(
+          Buffer.from("file content").toString("base64"),
+        );
         expect(mockPinned.readFileInDirectory).toHaveBeenCalledWith(
           "/test/file.txt",
+          MAX_MEDIA_READ_BYTES,
         );
       });
 
-      it("reads file with custom encoding", async () => {
-        mockPinned.readFileInDirectory.mockResolvedValueOnce(
-          Buffer.from("file content"),
+      it("passes on a failure that is not about size", async () => {
+        mockPinned.readFileInDirectory.mockRejectedValueOnce(new Error("EIO"));
+        await expect(readMediaFileContent("/test/file.txt")).rejects.toThrow(
+          "EIO",
         );
-
-        const result = await readFileContent("/test/file.txt", "base64");
-
-        expect(result).toBe(Buffer.from("file content").toString("base64"));
       });
     });
 

@@ -179,6 +179,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Read any file by its absolute `file://` URI, for example `file:///home/user/project/README.md`. A path with spaces or other reserved characters is percent-encoded, as in any `file://` URL.
   - Text files are returned as `text`, with a MIME type from the extension (`text/plain` for an unknown extension whose bytes are UTF-8). Images, audio, PDFs and other binary files are returned as a base64 `blob` with their MIME type (`application/octet-stream` when unknown).
   - Confined exactly as the tools are: a URI outside the allowed directories, or a symlink whose target is outside them, is refused with an `Access denied` error (`-32602`). A missing file is "resource not found" (`-32602` with the URI in the error data), and a directory is not a resource.
+  - A file over 7 MiB is refused (`-32602`) with an error that gives its size.
   - `resources/list` returns nothing: the server never enumerates the disk. Find files with `list_directory`, `directory_tree` or `search_files`, then read them by URI.
   - Results carry a cache hint of `ttlMs: 0`, `cacheScope: "private"` (2026-07-28), since a file can change at any time.
 
@@ -197,6 +198,8 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Without `head` or `tail`, a file over 4 MiB is refused with an error that
     gives its size, rather than read whole or cut short, and so is a binary file
     (one with a NUL byte in its first 8000 bytes, which includes most UTF-16 text)
+  - With `head` or `tail`, the lines asked for may hold up to 4 MiB; more is
+    refused, which includes a single line longer than that
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
@@ -215,6 +218,9 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
     | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
 
+  - A file over 3.5 MiB is refused with an error that gives its size: as base64,
+    carried twice in the result, more would not fit in the 10 MiB message many
+    clients accept
   - To read a UTF-8 text file as text, use `read_text_file`
 
 - **read_multiple_files**
@@ -273,6 +279,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - Line-based and multi-line content matching
     - Whitespace normalization with indentation preservation
     - Edits only files that are valid UTF-8 text, with or without a byte order mark. A file in another encoding (Windows-1252, Shift_JIS or UTF-16 with a byte order mark, for example) is refused with `Cannot edit <path>: the file is not valid UTF-8 text. No changes were made.`, in a dry run too, since writing it back would replace every byte that is not valid UTF-8. Convert the file to UTF-8 first, or edit it with a program that supports its encoding
+    - A file over 32 MiB is refused, and no edits are applied
     - Multiple simultaneous edits with correct positioning
     - Indentation style detection and preservation: when only whitespace differs, each replacement line takes the indentation of the line it replaces
     - Preserves the file's line endings (LF or CRLF), line by line, even in a file with mixed endings: every line the returned diff shows as unchanged keeps its own ending, including context lines repeated in `oldText` and `newText`; lines the diff replaces one for one keep theirs; and any other line an edit adds takes the file's predominant ending. So the diff (and a dry run) shows every line whose ending changes

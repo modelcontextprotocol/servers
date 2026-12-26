@@ -1,4 +1,4 @@
-// Protocol-level tests that a whole-file text read is bounded (#5968): a file
+// Protocol-level tests that every read of a file is bounded (#5968, #6034): a file
 // over the limit, or a binary one, is refused with an error the model can act
 // on, and never truncated. Large files are sparse (truncate), so they cost no
 // disk; where the content must be text, it is written. A file that yields more
@@ -8,9 +8,15 @@
 import fs from "fs/promises";
 import fsSync from "fs";
 import path from "path";
+import { pathToFileURL } from "url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "@modelcontextprotocol/client";
-import { MAX_TEXT_READ_BYTES } from "../lib.js";
+import { MAX_RESOURCE_READ_BYTES } from "../file-resources.js";
+import {
+  MAX_EDIT_BYTES,
+  MAX_MEDIA_READ_BYTES,
+  MAX_TEXT_READ_BYTES,
+} from "../lib.js";
 import {
   call,
   connect,
@@ -219,16 +225,147 @@ describe("read_multiple_files", () => {
   });
 });
 
-it("leaves read_media_file and edit_file able to read a file over the limit", async () => {
-  const file = await write("big.txt", `first\n${lines(LIMIT)}`);
-  const media = await call(client, "read_media_file", { path: file });
-  expect(media.isError).toBeFalsy();
-  const edited = await call(client, "edit_file", {
-    path: file,
-    edits: [{ oldText: "first\n", newText: "changed\n" }],
+/** A sparse file of `bytes` NUL bytes, which costs no disk. */
+async function sparse(name: string, bytes: number): Promise<string> {
+  const file = await write(name, "");
+  await fs.truncate(file, bytes);
+  return file;
+}
+
+/** How many bytes a mocked fs.read was asked for in all. */
+function bytesRequested(read: { mock: { calls: unknown[] } }): number {
+  // fs.read(fd, buffer, offset, length, position, callback)
+  return (read.mock.calls as unknown[][]).reduce(
+    (sum, args) => sum + Number(args[3]),
+    0,
+  );
+}
+
+describe("read_media_file", () => {
+  it("reads a file of exactly the limit, in a message under 10 MiB", async () => {
+    const file = await sparse("at.png", MAX_MEDIA_READ_BYTES);
+    const result = await call(client, "read_media_file", { path: file });
+    expect(result.isError).toBeFalsy();
+    const [item] = result.content as { type: string; data: string }[];
+    expect(item.type).toBe("image");
+    expect(Buffer.from(item.data, "base64").length).toBe(MAX_MEDIA_READ_BYTES);
+    expect(JSON.stringify(result).length).toBeLessThan(10 * 1024 * 1024);
   });
-  expect(edited.isError).toBeFalsy();
-  expect(
-    textOf(await call(client, "read_text_file", { path: file, head: 1 })),
-  ).toBe("changed");
+
+  it("refuses a file one byte over, without reading it", async () => {
+    const file = await sparse("over.png", MAX_MEDIA_READ_BYTES + 1);
+    const read = vi.spyOn(fsSync, "read");
+    const result = await call(client, "read_media_file", { path: file });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `File too large to read: it is ${MAX_MEDIA_READ_BYTES + 1} bytes`,
+    );
+    expect(textOf(result)).toContain(`limit is ${MAX_MEDIA_READ_BYTES} bytes`);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("stops past the limit in a file whose size does not show it", async () => {
+    const file = await sparse("grows.png", MAX_MEDIA_READ_BYTES + 200_000);
+    reportNoSize();
+    const read = vi.spyOn(fsSync, "read");
+    const result = await call(client, "read_media_file", { path: file });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(`more than ${MAX_MEDIA_READ_BYTES} bytes`);
+    expect(bytesRequested(read)).toBe(MAX_MEDIA_READ_BYTES + 1);
+  });
+});
+
+describe("a file resource", () => {
+  const read = (file: string) =>
+    client.readResource({ uri: pathToFileURL(file).href });
+
+  it("is served at exactly the limit, in a message under 10 MiB", async () => {
+    const result = await read(await sparse("at.bin", MAX_RESOURCE_READ_BYTES));
+    const [item] = result.contents as { blob: string }[];
+    expect(Buffer.from(item.blob, "base64").length).toBe(
+      MAX_RESOURCE_READ_BYTES,
+    );
+    expect(JSON.stringify(result).length).toBeLessThan(10 * 1024 * 1024);
+  });
+
+  it("is refused one byte over", async () => {
+    const file = await sparse("over.bin", MAX_RESOURCE_READ_BYTES + 1);
+    await expect(read(file)).rejects.toMatchObject({
+      code: -32602,
+      message: expect.stringContaining(`${MAX_RESOURCE_READ_BYTES + 1} bytes`),
+    });
+  });
+
+  it("is refused when it holds more than its size says", async () => {
+    const file = await sparse("grows.bin", MAX_RESOURCE_READ_BYTES + 200_000);
+    reportNoSize();
+    await expect(read(file)).rejects.toThrow(
+      `more than ${MAX_RESOURCE_READ_BYTES} bytes`,
+    );
+  });
+});
+
+describe("edit_file", () => {
+  const edits = [{ oldText: "first\n", newText: "changed\n" }];
+
+  it("edits a file over the text read limit", async () => {
+    const file = await write("big.txt", `first\n${lines(LIMIT)}`);
+    const edited = await call(client, "edit_file", { path: file, edits });
+    expect(edited.isError).toBeFalsy();
+    expect(
+      textOf(await call(client, "read_text_file", { path: file, head: 1 })),
+    ).toBe("changed");
+  });
+
+  it("refuses a file over its own limit, and leaves it unchanged", async () => {
+    const file = await sparse("huge.txt", MAX_EDIT_BYTES + 1);
+    const result = await call(client, "edit_file", { path: file, edits });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      `File too large to edit: it is ${MAX_EDIT_BYTES + 1} bytes`,
+    );
+    expect(textOf(result)).toContain("No edits were applied");
+    expect((await fs.stat(file)).size).toBe(MAX_EDIT_BYTES + 1);
+  });
+
+  it("refuses a file that holds more than its size says", async () => {
+    const file = await sparse("grows.txt", MAX_EDIT_BYTES + 200_000);
+    reportNoSize();
+    const result = await call(client, "edit_file", { path: file, edits });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(`more than ${MAX_EDIT_BYTES} bytes`);
+  });
+});
+
+describe.each(["head", "tail"])("%s", (end) => {
+  const readLines = (file: string, count: number) =>
+    call(client, "read_text_file", { path: file, [end]: count });
+
+  it("returns a line of exactly the limit", async () => {
+    const line = "a".repeat(LIMIT);
+    const file = await write("line.txt", `${line}\n${line}\n`);
+    const result = await readLines(file, 1);
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result) === line).toBe(true);
+  });
+
+  it.each([
+    ["with a line break after it", "\n"],
+    ["with none in the file", ""],
+  ])("refuses a line over the limit, %s", async (_name, ending) => {
+    const line = "a".repeat(LIMIT + 1);
+    const file = await write("line.txt", `${line}${ending}`);
+    const result = await readLines(file, 1);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain("Too much to return");
+  });
+
+  it("refuses lines that hold more than the limit together, and stops there", async () => {
+    const file = await write("many.txt", lines(3 * LIMIT));
+    const read = vi.spyOn(fsSync, "read");
+    const result = await readLines(file, 1_000_000);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain("Ask for fewer lines");
+    expect(bytesRequested(read)).toBe(LIMIT + 1);
+  });
 });

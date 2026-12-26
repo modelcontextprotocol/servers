@@ -27,7 +27,14 @@ import {
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
 import type { ReadResourceResult } from "@modelcontextprotocol/server";
-import { FsTimeoutError, validatePath } from "./lib.js";
+import { FileTooLargeError } from "./bounded-read.js";
+import {
+  describeBytes,
+  describeRefusedSize,
+  FsTimeoutError,
+  MAX_MEDIA_READ_BYTES,
+  validatePath,
+} from "./lib.js";
 import { readFileInDirectory } from "./pinned-directory.js";
 
 /** The URI template every file resource matches (RFC 6570 reserved expansion). */
@@ -152,6 +159,13 @@ export interface FileResourceContext {
   unavailableReason: () => string | undefined;
 }
 
+/**
+ * The largest file served as a resource (#6034). A resource is sent once, so
+ * this is twice what read_media_file returns, for a message of the same size
+ * (see MAX_MEDIA_READ_BYTES).
+ */
+export const MAX_RESOURCE_READ_BYTES = 2 * MAX_MEDIA_READ_BYTES;
+
 /** Register the `file://{+path}` resource template on `server`. */
 export function registerFileResources(
   server: McpServer,
@@ -166,6 +180,7 @@ export function registerFileResources(
         "A file inside the allowed directories, by its absolute file:// URI " +
         "(for example file:///home/user/project/README.md). Text files are " +
         "returned as text, other files as a base64 blob with their MIME type. " +
+        `A file over ${MAX_RESOURCE_READ_BYTES / (1024 * 1024)} MiB is refused. ` +
         "Directories are not resources; use the list_directory tool to find files.",
       // A file can change at any time, and its contents belong to this user.
       cacheHint: { ttlMs: 0, cacheScope: "private" },
@@ -228,7 +243,7 @@ export function registerFileResources(
       try {
         // Anchored to the validated file's directory, as the tools' reads
         // are (pinned-directory.ts).
-        bytes = await readFileInDirectory(validPath);
+        bytes = await readFileInDirectory(validPath, MAX_RESOURCE_READ_BYTES);
       } catch (error) {
         if (isMissingPathError(error)) {
           throw new ResourceNotFoundError(uri.href);
@@ -237,6 +252,13 @@ export function registerFileResources(
           throw new ResourceNotFoundError(
             uri.href,
             `Not a file: ${uri.href} is a directory; directories are not resources`,
+          );
+        }
+        if (error instanceof FileTooLargeError) {
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `File too large to read: ${uri.href} is ${describeRefusedSize(error)}, ` +
+              `and the limit is ${describeBytes(MAX_RESOURCE_READ_BYTES)}`,
           );
         }
         throw new ProtocolError(

@@ -23,8 +23,10 @@ import {
   formatSize,
   validatePath,
   getFileStats,
-  readFileContent,
+  readMediaFileContent,
   readTextFileContent,
+  MAX_EDIT_BYTES,
+  MAX_MEDIA_READ_BYTES,
   MAX_TEXT_READ_BYTES,
   writeFileContent,
   appendFileContent,
@@ -531,7 +533,8 @@ export function createServer(
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
         "the last N lines of a file. " +
-        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail'. ` +
+        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail', ` +
+        "whose lines may hold as much. " +
         "Without them, a file with a NUL byte near its start is refused as binary. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
@@ -556,6 +559,7 @@ export function createServer(
         "Files with a common image or audio extension are returned as image/audio content. " +
         "Any other file is returned as an embedded resource, as application/octet-stream " +
         "when its extension is missing or not recognized. " +
+        `A file over ${formatSize(MAX_MEDIA_READ_BYTES)} is refused. ` +
         "To read a UTF-8 text file as text, use read_text_file. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMediaFileArgsSchema.shape),
@@ -596,7 +600,7 @@ export function createServer(
       const mimeType =
         MEDIA_FILE_MIME_TYPES[extension] ?? "application/octet-stream";
       // Read through the anchored descriptor, as every read is (lib.ts).
-      const data = await readFileContent(validPath, "base64");
+      const data = await readMediaFileContent(validPath);
 
       // Map the MIME type to a valid MCP content block. The spec only allows
       // text, image, audio, resource_link, and resource — so non-image/audio
@@ -757,7 +761,8 @@ export function createServer(
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
         "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
-        "and left unchanged. Returns a git-style diff showing the changes made. " +
+        `and left unchanged, as is one over ${formatSize(MAX_EDIT_BYTES)}. ` +
+        "Returns a git-style diff showing the changes made. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(EditFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),

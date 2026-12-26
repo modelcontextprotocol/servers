@@ -16,6 +16,7 @@ import {
   NO_READ_ONLY_DIRECTORIES,
   type ReadOnlyDirectories,
 } from "./read-only-directories.js";
+import { FileTooLargeError, readUpTo } from "./bounded-read.js";
 import {
   appendFileInDirectory,
   createDirectoryInPlace,
@@ -1082,16 +1083,46 @@ export async function statListedEntry(
 }
 
 /**
- * The whole file in `encoding`, whatever its size: read_media_file's base64.
- * A tool returning text reads through readTextFileContent, which is bounded.
+ * The largest file read_media_file returns (#6034). Base64 makes the bytes a
+ * third longer and the result carries them twice (the content block and
+ * structuredContent), so 3.5 MiB is a 9.4 MiB message: within the 10 MiB at
+ * which the SDK's stdio transport closes the connection by default.
  */
-export async function readFileContent(
-  filePath: string,
-  encoding: string = "utf-8",
-): Promise<string> {
-  return (await readFileInDirectory(filePath)).toString(
-    encoding as BufferEncoding,
-  );
+export const MAX_MEDIA_READ_BYTES = 3.5 * 1024 * 1024;
+
+/**
+ * The largest file edit_file edits (#6034). Its result is a diff, not the
+ * file, so what a client can receive does not bound it; the server's memory
+ * does, since an edit holds several copies of the text at once.
+ */
+export const MAX_EDIT_BYTES = 32 * 1024 * 1024;
+
+/** `bytes` as an error or a description states it: exactly, then readably. */
+export function describeBytes(bytes: number): string {
+  return `${bytes} bytes (${formatSize(bytes)})`;
+}
+
+/** The size of a refused file, as far as it is known. */
+export function describeRefusedSize(error: FileTooLargeError): string {
+  return error.size === undefined
+    ? `more than ${error.limit} bytes`
+    : describeBytes(error.size);
+}
+
+/** The bytes of the file at `filePath` as base64, for read_media_file. */
+export async function readMediaFileContent(filePath: string): Promise<string> {
+  try {
+    const bytes = await readFileInDirectory(filePath, MAX_MEDIA_READ_BYTES);
+    return bytes.toString("base64");
+  } catch (error) {
+    if (!(error instanceof FileTooLargeError)) throw error;
+    throw new Error(
+      `File too large to read: it is ${describeRefusedSize(error)}, and the ` +
+        `limit is ${describeBytes(MAX_MEDIA_READ_BYTES)}. If it is a text file, ` +
+        "use read_text_file, with head or tail to read part of it",
+      { cause: error },
+    );
+  }
 }
 
 /**
@@ -1112,17 +1143,14 @@ export const MAX_TEXT_READ_BYTES = 4 * 1024 * 1024;
 // the test, and the length, git uses to tell binary files from text.
 const BINARY_CHECK_BYTES = 8000;
 
-const TEXT_READ_CHUNK_SIZE = 64 * 1024;
-
 /**
  * The whole file at `filePath` as UTF-8 text, and how many bytes it holds.
  * Refuses a file over MAX_TEXT_READ_BYTES, or over `available`, what is left of
  * that for a call that has already read other files; nothing is truncated, so
  * a partial file is never taken for a whole one. Refuses a binary file too.
  *
- * The size comes from the descriptor that is read, so it is the opened file's.
- * The read stops one byte past the limit whatever that size was: a file can
- * grow while it is read, and one under /proc reports a size of 0.
+ * The size comes from the descriptor that is read, so it is the opened file's,
+ * and the read is bounded whatever that size was (readUpTo).
  */
 export async function readTextFileContent(
   filePath: string,
@@ -1130,31 +1158,19 @@ export async function readTextFileContent(
 ): Promise<{ text: string; bytes: number }> {
   const file = await openFileForReading(filePath);
   try {
-    if (file.size > available) {
-      throw textReadRefusal(file.size, available);
-    }
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for (;;) {
-      const chunk = Buffer.allocUnsafe(
-        Math.min(TEXT_READ_CHUNK_SIZE, available + 1 - bytes),
-      );
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, bytes);
-      if (bytesRead === 0) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      bytes += bytesRead;
-      if (bytes > available) {
-        throw textReadRefusal(undefined, available);
-      }
-    }
-    const content = Buffer.concat(chunks, bytes);
+    const content = await readUpTo(file, available);
     if (content.subarray(0, BINARY_CHECK_BYTES).includes(0)) {
       throw new Error(
         "Not a text file: it has a NUL byte near its start. " +
           "Use read_media_file, which returns the exact bytes of any file as base64",
       );
     }
-    return { text: content.toString("utf-8"), bytes };
+    return { text: content.toString("utf-8"), bytes: content.length };
+  } catch (error) {
+    if (error instanceof FileTooLargeError) {
+      throw textReadRefusal(error.size, available);
+    }
+    throw error;
   } finally {
     await file.close();
   }
@@ -1166,10 +1182,8 @@ export async function readTextFileContent(
  */
 function textReadRefusal(size: number | undefined, available: number): Error {
   const actual =
-    size === undefined
-      ? `more than ${available} bytes`
-      : `${size} bytes (${formatSize(size)})`;
-  const limit = `${MAX_TEXT_READ_BYTES} bytes (${formatSize(MAX_TEXT_READ_BYTES)})`;
+    size === undefined ? `more than ${available} bytes` : describeBytes(size);
+  const limit = describeBytes(MAX_TEXT_READ_BYTES);
   if (available < MAX_TEXT_READ_BYTES && (size ?? 0) <= MAX_TEXT_READ_BYTES) {
     return new Error(
       `Not read: the file is ${actual}, and the files before it leave ${available} bytes ` +
@@ -1179,6 +1193,15 @@ function textReadRefusal(size: number | undefined, available: number): Error {
   return new Error(
     `File too large to read whole: it is ${actual}, and the limit is ${limit}. ` +
       "Use read_text_file with the head or tail parameter to read its first or last lines",
+  );
+}
+
+/** The refusal of head or tail lines holding over MAX_TEXT_READ_BYTES. */
+function linesRefusal(which: "first" | "last", numLines: number): Error {
+  return new Error(
+    `Too much to return: the ${which} ${numLines} line(s) hold more than ` +
+      `${describeBytes(MAX_TEXT_READ_BYTES)}, the limit. Ask for fewer lines; ` +
+      "a single line longer than the limit cannot be read",
   );
 }
 
@@ -1939,6 +1962,19 @@ export async function applyFileEdits(
   }
 }
 
+async function readForEdit(filePath: string): Promise<Buffer> {
+  try {
+    return await readFileInDirectory(filePath, MAX_EDIT_BYTES);
+  } catch (error) {
+    if (!(error instanceof FileTooLargeError)) throw error;
+    throw new Error(
+      `File too large to edit: it is ${describeRefusedSize(error)}, and the ` +
+        `limit is ${describeBytes(MAX_EDIT_BYTES)}. No edits were applied`,
+      { cause: error },
+    );
+  }
+}
+
 async function applyFileEditsInTurn(
   filePath: string,
   edits: FileEdit[],
@@ -1950,7 +1986,7 @@ async function applyFileEditsInTurn(
   // with (#4991): each line the returned diff keeps keeps its own, even in a
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
-  const rawBytes = await readFileInDirectory(filePath);
+  const rawBytes = await readForEdit(filePath);
   const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
@@ -2094,7 +2130,9 @@ async function applyFileEditsInTurn(
 // How many bytes headFile and tailFile read per call. Both do work linear in
 // the bytes they read: each pass looks only at the bytes that call returned,
 // never back over what came before, so a file with long lines (or none at
-// all) costs time proportional to its size rather than to its square.
+// all) costs time proportional to its size rather than to its square. Neither
+// reads more than a byte or two past MAX_TEXT_READ_BYTES: lines that hold more than
+// that are refused, as a whole file is (#6034).
 const LINE_READ_CHUNK_SIZE = 64 * 1024;
 
 // The last N lines of a file, read backwards from its end in chunks until the
@@ -2115,6 +2153,9 @@ export async function tailFile(
     // is quadratic in the number of chunks.
     const chunks: Buffer[] = [];
     let position = fileSize;
+    let held = 0;
+    // The most the lines may hold, with the final newline that is dropped.
+    let maxHeld = MAX_TEXT_READ_BYTES;
     const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     let newlinesFound = 0;
     // A final newline ends the last line rather than starting an empty one,
@@ -2125,7 +2166,7 @@ export async function tailFile(
     // Read chunks from the end of the file until the start of the first of
     // the last N lines is in hand
     while (position > 0 && newlinesFound < newlinesNeeded) {
-      const size = Math.min(LINE_READ_CHUNK_SIZE, position);
+      const size = Math.min(LINE_READ_CHUNK_SIZE, position, maxHeld + 1 - held);
       const atEnd = position === fileSize;
       position -= size;
 
@@ -2133,8 +2174,12 @@ export async function tailFile(
       if (!bytesRead) break;
 
       const readData = Buffer.from(chunk.subarray(0, bytesRead));
-      if (atEnd && readData[bytesRead - 1] === 0x0a) newlinesNeeded++;
+      if (atEnd && readData[bytesRead - 1] === 0x0a) {
+        newlinesNeeded++;
+        maxHeld++;
+      }
       chunks.push(readData);
+      held += bytesRead;
       // Count the line breaks in this chunk only.
       for (
         let at = readData.indexOf(0x0a);
@@ -2142,6 +2187,9 @@ export async function tailFile(
         at = readData.indexOf(0x0a, at + 1)
       ) {
         newlinesFound++;
+      }
+      if (held > maxHeld && newlinesFound < newlinesNeeded) {
+        throw linesRefusal("last", numLines);
       }
     }
     chunks.reverse();
@@ -2176,7 +2224,11 @@ export async function headFile(
 
     // Read chunks and count lines until we have enough or reach EOF
     while (lines.length < numLines) {
-      const result = await fileHandle.read(chunk, 0, chunk.length, bytesRead);
+      if (bytesRead > MAX_TEXT_READ_BYTES) {
+        throw linesRefusal("first", numLines);
+      }
+      const size = Math.min(chunk.length, MAX_TEXT_READ_BYTES + 1 - bytesRead);
+      const result = await fileHandle.read(chunk, 0, size, bytesRead);
       if (result.bytesRead === 0) break; // End of file
       bytesRead += result.bytesRead;
       const text = decoder.write(chunk.subarray(0, result.bytesRead));

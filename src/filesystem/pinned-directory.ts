@@ -65,6 +65,7 @@ import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
 import { getSystemErrorMessage } from "util";
+import { readUpTo } from "./bounded-read.js";
 import { isWindowsUncRoot } from "./path-validation.js";
 import { readOnlyRefusal } from "./read-only-directories.js";
 
@@ -1372,12 +1373,6 @@ export function removeEntryInDirectory(
 // Reads. The file is opened as the copy source above
 // is, and everything read from it is read through that one descriptor.
 
-function readWhole(fd: number): Promise<Buffer> {
-  return new Promise((resolve, reject) =>
-    fs.readFile(fd, (error, data) => (error ? reject(error) : resolve(data))),
-  );
-}
-
 function readAt(
   fd: number,
   buffer: Buffer,
@@ -1425,14 +1420,18 @@ export async function openFileForReading(
 
 /**
  * Read the whole of the regular file at `filePath`, opened relative to its
- * anchored directory.
+ * anchored directory. One over `limit` bytes is refused with a
+ * FileTooLargeError (bounded-read.ts).
  */
-export async function readFileInDirectory(filePath: string): Promise<Buffer> {
-  const { fd } = openSourceInDirectory(filePath, "read");
+export async function readFileInDirectory(
+  filePath: string,
+  limit: number,
+): Promise<Buffer> {
+  const file = await openFileForReading(filePath);
   try {
-    return await readWhole(fd);
+    return await readUpTo(file, limit);
   } finally {
-    await close(fd);
+    await file.close();
   }
 }
 

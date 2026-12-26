@@ -221,13 +221,10 @@ describe("resources/read", () => {
     await fs.writeFile(file, "x");
     const client = await connectTo([allowed]);
     // The read goes through the descriptor the anchored open returned.
-    vi.spyOn(fsSync, "readFile").mockImplementationOnce(((
-      _fd: number,
-      callback: (error: Error) => void,
-    ) =>
-      callback(
+    vi.spyOn(fsSync, "read").mockImplementationOnce(((...args: unknown[]) =>
+      (args.at(-1) as (error: Error) => void)(
         Object.assign(new Error("permission denied"), { code: "EACCES" }),
-      )) as typeof fsSync.readFile);
+      )) as typeof fsSync.read);
     const error = await readError(client, uriOf(file));
     expect(error.code).toBe(-32603);
     expect(error.message).toContain("permission denied");

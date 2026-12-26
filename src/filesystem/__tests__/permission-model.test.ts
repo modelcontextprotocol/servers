@@ -184,7 +184,7 @@ describe("restoring the working directory when it may not be entered", () => {
   it("returns what the action returned, and stays where it was anchored", async () => {
     refuseOutsideAllowed("ERR_ACCESS_DENIED");
     const file = path.join(allowed, "a.txt");
-    expect((await readFileInDirectory(file)).toString()).toBe("hello");
+    expect((await readFileInDirectory(file, 1024)).toString()).toBe("hello");
     expect(fs.realpathSync(".")).toBe(allowed);
   });
 
@@ -226,13 +226,13 @@ describe("restoring the working directory when it may not be entered", () => {
   it("reports any other failure to enter the root", async () => {
     refuseOutsideAllowed("EIO");
     await expect(
-      readFileInDirectory(path.join(allowed, "a.txt")),
+      readFileInDirectory(path.join(allowed, "a.txt"), 1024),
     ).rejects.toThrow("EIO");
   });
 
   it("names the starting directory, not the one it stayed in, when nothing is allowed", async () => {
     refuseOutsideAllowed("ERR_ACCESS_DENIED");
-    await readFileInDirectory(path.join(allowed, "a.txt"));
+    await readFileInDirectory(path.join(allowed, "a.txt"), 1024);
     expect(process.cwd()).not.toBe(cwd);
     expect(startingDirectory()).toBe(cwd);
     await expect(validatePath("a.txt", [], "read")).rejects.toThrow(
