@@ -1,10 +1,11 @@
 // The one loop that reads a file's whole contents, and it takes a limit (#6034).
 //
-// A file inside an allowed directory can be any size, and the model chooses
-// which one to read, so a read with no limit lets one call take the server's
-// memory to the size of the file and beyond. Every whole-file read goes
-// through readUpTo, which has no default limit: a new caller has to choose
-// one. Nothing is truncated, so a partial file is never taken for a whole one.
+// A file inside an allowed directory can be any size, and a client can only
+// receive a message so large, so a read whose bytes go back to the client is
+// refused with a clear error rather than sent as a message that fails. The
+// limit has no default: each caller says what its own is, or that it has none
+// (Infinity). Nothing is truncated, so a partial file is never taken for a
+// whole one.
 
 import type { ReadableFile } from "./pinned-directory.js";
 
@@ -31,7 +32,7 @@ export class FileTooLargeError extends Error {
  * was asked for, and keeping a mostly empty buffer for each such read would
  * hold far more memory than the bytes read.
  */
-export async function fillFrom(
+async function fillFrom(
   file: ReadableFile,
   buffer: Buffer,
   position: number,

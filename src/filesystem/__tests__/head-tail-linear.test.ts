@@ -16,7 +16,6 @@ import fs from "fs/promises";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "@modelcontextprotocol/client";
-import { MAX_TEXT_READ_BYTES } from "../lib.js";
 import * as pinned from "../pinned-directory.js";
 import {
   call,
@@ -37,6 +36,7 @@ const { openFileForReading: realOpenFileForReading } = await vi.importActual<
   typeof import("../pinned-directory.js")
 >("../pinned-directory.js");
 
+const MIB = 1024 * 1024;
 const CHUNK = 64 * 1024;
 
 /**
@@ -119,8 +119,7 @@ describe("read_text_file head and tail read in linear time", () => {
   }
 
   describe("on a file with no line break", () => {
-    // The most a call returns (#6034), so the longest line it can read.
-    const size = MAX_TEXT_READ_BYTES;
+    const size = 8 * MIB;
     const content = Buffer.alloc(size, "A");
 
     it("head reads it in 64 KiB chunks and returns it whole", async () => {
@@ -139,7 +138,7 @@ describe("read_text_file head and tail read in linear time", () => {
     });
 
     it("head searches only the bytes each read returned", async () => {
-      // Capped at 1 KiB a read, head handles 4096 chunks. Searching all it
+      // Capped at 1 KiB a read, head handles 8192 chunks. Searching all it
       // has accumulated after each one, as it once did, takes many seconds
       // here; searching each chunk alone takes milliseconds.
       const stats = instrumentReads(1024);

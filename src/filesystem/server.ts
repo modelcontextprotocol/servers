@@ -25,8 +25,6 @@ import {
   getFileStats,
   readMediaFileContent,
   readTextFileContent,
-  MAX_EDIT_BYTES,
-  MAX_EDIT_LINES,
   MAX_MEDIA_READ_BYTES,
   MAX_TEXT_READ_BYTES,
   writeFileContent,
@@ -534,8 +532,7 @@ export function createServer(
         "the contents of a single file. Use the 'head' parameter to read only " +
         "the first N lines of a file, or the 'tail' parameter to read only " +
         "the last N lines of a file. " +
-        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail', ` +
-        "whose lines may hold as much. " +
+        `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail'. ` +
         "Without them, a file with a NUL byte near its start is refused as binary. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
@@ -762,8 +759,7 @@ export function createServer(
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
         "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
-        `and left unchanged, as is one over ${formatSize(MAX_EDIT_BYTES)} or ${MAX_EDIT_LINES} lines. ` +
-        "Returns a git-style diff showing the changes made. " +
+        "and left unchanged. Returns a git-style diff showing the changes made. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(EditFileArgsSchema.shape),
       outputSchema: jsonSchema2020({ content: z.string() }),

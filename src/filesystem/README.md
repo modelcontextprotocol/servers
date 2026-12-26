@@ -198,8 +198,6 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Without `head` or `tail`, a file over 4 MiB is refused with an error that
     gives its size, rather than read whole or cut short, and so is a binary file
     (one with a NUL byte in its first 8000 bytes, which includes most UTF-16 text)
-  - With `head` or `tail`, the lines asked for may hold up to 4 MiB; more is
-    refused, which includes a single line longer than that
   - Cannot specify both `head` and `tail` simultaneously
   - Reads only a regular file: a FIFO, socket or device is refused rather
     than read, as it is by every tool and by `resources/read`
@@ -279,7 +277,6 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - Line-based and multi-line content matching
     - Whitespace normalization with indentation preservation
     - Edits only files that are valid UTF-8 text, with or without a byte order mark. A file in another encoding (Windows-1252, Shift_JIS or UTF-16 with a byte order mark, for example) is refused with `Cannot edit <path>: the file is not valid UTF-8 text. No changes were made.`, in a dry run too, since writing it back would replace every byte that is not valid UTF-8. Convert the file to UTF-8 first, or edit it with a program that supports its encoding
-    - A file over 16 MiB is refused, and so is an edit when the file and the new text hold more than 500,000 lines together; no edits are applied
     - Multiple simultaneous edits with correct positioning
     - Indentation style detection and preservation: when only whitespace differs, each replacement line takes the indentation of the line it replaces
     - Preserves the file's line endings (LF or CRLF), line by line, even in a file with mixed endings: every line the returned diff shows as unchanged keeps its own ending, including context lines repeated in `oldText` and `newText`; lines the diff replaces one for one keep theirs; and any other line an edit adds takes the file's predominant ending. So the diff (and a dry run) shows every line whose ending changes
