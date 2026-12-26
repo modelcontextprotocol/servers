@@ -65,6 +65,7 @@ import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
 import { getSystemErrorMessage } from "util";
+import { readUpTo } from "./bounded-read.js";
 import { isWindowsUncRoot } from "./path-validation.js";
 import { readOnlyRefusal } from "./read-only-directories.js";
 
@@ -1433,6 +1434,22 @@ export async function readFileInDirectory(filePath: string): Promise<Buffer> {
     return await readWhole(fd);
   } finally {
     await close(fd);
+  }
+}
+
+/**
+ * readFileInDirectory for a read whose result goes back to the client: a file
+ * over `limit` bytes is refused with a FileTooLargeError (bounded-read.ts).
+ */
+export async function readFileInDirectoryUpTo(
+  filePath: string,
+  limit: number,
+): Promise<Buffer> {
+  const file = await openFileForReading(filePath);
+  try {
+    return await readUpTo(file, limit);
+  } finally {
+    await file.close();
   }
 }
 

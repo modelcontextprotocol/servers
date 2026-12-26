@@ -23,8 +23,9 @@ import {
   formatSize,
   validatePath,
   getFileStats,
-  readFileContent,
+  readMediaFileContent,
   readTextFileContent,
+  MAX_MEDIA_READ_BYTES,
   MAX_TEXT_READ_BYTES,
   writeFileContent,
   appendFileContent,
@@ -556,6 +557,7 @@ export function createServer(
         "Files with a common image or audio extension are returned as image/audio content. " +
         "Any other file is returned as an embedded resource, as application/octet-stream " +
         "when its extension is missing or not recognized. " +
+        `A file over ${formatSize(MAX_MEDIA_READ_BYTES)} is refused. ` +
         "To read a UTF-8 text file as text, use read_text_file. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(ReadMediaFileArgsSchema.shape),
@@ -596,7 +598,7 @@ export function createServer(
       const mimeType =
         MEDIA_FILE_MIME_TYPES[extension] ?? "application/octet-stream";
       // Read through the anchored descriptor, as every read is (lib.ts).
-      const data = await readFileContent(validPath, "base64");
+      const data = await readMediaFileContent(validPath);
 
       // Map the MIME type to a valid MCP content block. The spec only allows
       // text, image, audio, resource_link, and resource — so non-image/audio

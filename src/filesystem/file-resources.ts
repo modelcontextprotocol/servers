@@ -27,8 +27,15 @@ import {
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
 import type { ReadResourceResult } from "@modelcontextprotocol/server";
-import { FsTimeoutError, validatePath } from "./lib.js";
-import { readFileInDirectory } from "./pinned-directory.js";
+import { FileTooLargeError } from "./bounded-read.js";
+import {
+  describeBytes,
+  describeRefusedSize,
+  FsTimeoutError,
+  MAX_MEDIA_READ_BYTES,
+  validatePath,
+} from "./lib.js";
+import { readFileInDirectoryUpTo } from "./pinned-directory.js";
 
 /** The URI template every file resource matches (RFC 6570 reserved expansion). */
 export const FILE_RESOURCE_TEMPLATE = "file://{+path}";
@@ -152,6 +159,20 @@ export interface FileResourceContext {
   unavailableReason: () => string | undefined;
 }
 
+/**
+ * The largest file served as a resource (#6034). A resource is sent once, so
+ * this is twice what read_media_file returns, for a message of the same size
+ * (see MAX_MEDIA_READ_BYTES).
+ */
+export const MAX_RESOURCE_READ_BYTES = 2 * MAX_MEDIA_READ_BYTES;
+
+/**
+ * The most a text file may take as a JSON string: what the largest file takes
+ * as base64. JSON escapes line breaks, quotes and control characters, so a
+ * file made mostly of them grows past the message a client accepts.
+ */
+const MAX_RESOURCE_TEXT_JSON_BYTES = Math.ceil(MAX_RESOURCE_READ_BYTES / 3) * 4;
+
 /** Register the `file://{+path}` resource template on `server`. */
 export function registerFileResources(
   server: McpServer,
@@ -166,6 +187,7 @@ export function registerFileResources(
         "A file inside the allowed directories, by its absolute file:// URI " +
         "(for example file:///home/user/project/README.md). Text files are " +
         "returned as text, other files as a base64 blob with their MIME type. " +
+        `A file over ${MAX_RESOURCE_READ_BYTES / (1024 * 1024)} MiB is refused. ` +
         "Directories are not resources; use the list_directory tool to find files.",
       // A file can change at any time, and its contents belong to this user.
       cacheHint: { ttlMs: 0, cacheScope: "private" },
@@ -228,7 +250,10 @@ export function registerFileResources(
       try {
         // Anchored to the validated file's directory, as the tools' reads
         // are (pinned-directory.ts).
-        bytes = await readFileInDirectory(validPath);
+        bytes = await readFileInDirectoryUpTo(
+          validPath,
+          MAX_RESOURCE_READ_BYTES,
+        );
       } catch (error) {
         if (isMissingPathError(error)) {
           throw new ResourceNotFoundError(uri.href);
@@ -239,12 +264,31 @@ export function registerFileResources(
             `Not a file: ${uri.href} is a directory; directories are not resources`,
           );
         }
+        if (error instanceof FileTooLargeError) {
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `File too large to read: ${uri.href} is ${describeRefusedSize(error)}, ` +
+              `and the limit is ${describeBytes(MAX_RESOURCE_READ_BYTES)}`,
+          );
+        }
         throw new ProtocolError(
           ProtocolErrorCode.InternalError,
           `Failed to read ${uri.href}: ${(error as Error).message}`,
         );
       }
-      return { contents: [fileResourceContents(uri.href, validPath, bytes)] };
+      const contents = fileResourceContents(uri.href, validPath, bytes);
+      if ("text" in contents) {
+        const encoded = Buffer.byteLength(JSON.stringify(contents.text));
+        if (encoded > MAX_RESOURCE_TEXT_JSON_BYTES) {
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `File too large to read: ${uri.href} is ${describeBytes(bytes.length)}, but its ` +
+              `text takes ${describeBytes(encoded)} as JSON, and the limit is ` +
+              describeBytes(MAX_RESOURCE_TEXT_JSON_BYTES),
+          );
+        }
+      }
+      return { contents: [contents] };
     },
   );
 }
