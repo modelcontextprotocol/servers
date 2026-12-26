@@ -26,6 +26,7 @@ import {
   readMediaFileContent,
   readTextFileContent,
   MAX_EDIT_BYTES,
+  MAX_EDIT_LINES,
   MAX_MEDIA_READ_BYTES,
   MAX_TEXT_READ_BYTES,
   writeFileContent,
@@ -761,7 +762,7 @@ export function createServer(
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
         "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
-        `and left unchanged, as is one over ${formatSize(MAX_EDIT_BYTES)}. ` +
+        `and left unchanged, as is one over ${formatSize(MAX_EDIT_BYTES)} or ${MAX_EDIT_LINES} lines. ` +
         "Returns a git-style diff showing the changes made. " +
         "Only works within allowed directories.",
       inputSchema: jsonSchema2020(EditFileArgsSchema.shape),

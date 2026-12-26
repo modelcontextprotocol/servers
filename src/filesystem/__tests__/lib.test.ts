@@ -1333,7 +1333,8 @@ describe("Lib Functions", () => {
         const result = await tailFile("/test/empty.txt", 5);
 
         expect(result).toBe("");
-        expect(mockFileHandle.read).not.toHaveBeenCalled();
+        // One read, to tell an empty file from one that reports no size.
+        expect(mockFileHandle.read).toHaveBeenCalledTimes(1);
         expect(mockFileHandle.close).toHaveBeenCalled();
       });
 

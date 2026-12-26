@@ -26,6 +26,31 @@ export class FileTooLargeError extends Error {
 }
 
 /**
+ * Fill `buffer` from `position` on, and return how many bytes that took: fewer
+ * than it holds only at the end of the file. The kernel may return less than
+ * was asked for, and keeping a mostly empty buffer for each such read would
+ * hold far more memory than the bytes read.
+ */
+export async function fillFrom(
+  file: ReadableFile,
+  buffer: Buffer,
+  position: number,
+): Promise<number> {
+  let filled = 0;
+  while (filled < buffer.length) {
+    const { bytesRead } = await file.read(
+      buffer,
+      filled,
+      buffer.length - filled,
+      position + filled,
+    );
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return filled;
+}
+
+/**
  * The whole of `file`, or a FileTooLargeError when it holds over `limit` bytes.
  *
  * The read stops one byte past the limit whatever size the file reported: it
@@ -42,10 +67,10 @@ export async function readUpTo(
     const chunk = Buffer.allocUnsafe(
       Math.min(READ_CHUNK_SIZE, limit + 1 - bytes),
     );
-    const { bytesRead } = await file.read(chunk, 0, chunk.length, bytes);
-    if (bytesRead === 0) return Buffer.concat(chunks, bytes);
-    chunks.push(chunk.subarray(0, bytesRead));
-    bytes += bytesRead;
+    const filled = await fillFrom(file, chunk, bytes);
+    chunks.push(chunk.subarray(0, filled));
+    bytes += filled;
     if (bytes > limit) throw new FileTooLargeError(undefined, limit);
+    if (filled < chunk.length) return Buffer.concat(chunks, bytes);
   }
 }

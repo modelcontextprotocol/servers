@@ -14,6 +14,7 @@ import type { Client } from "@modelcontextprotocol/client";
 import { MAX_RESOURCE_READ_BYTES } from "../file-resources.js";
 import {
   MAX_EDIT_BYTES,
+  MAX_EDIT_LINES,
   MAX_MEDIA_READ_BYTES,
   MAX_TEXT_READ_BYTES,
 } from "../lib.js";
@@ -317,6 +318,35 @@ describe("edit_file", () => {
     ).toBe("changed");
   });
 
+  it("edits a file of exactly its own limit", async () => {
+    // The padding is outside the diff's context, so the response stays small.
+    const head = "first\n2\n3\n4\n5\n6\n";
+    const file = await write(
+      "at.txt",
+      `${head}${lines(MAX_EDIT_BYTES - head.length)}`,
+    );
+    expect((await fs.stat(file)).size).toBe(MAX_EDIT_BYTES);
+    const result = await call(client, "edit_file", { path: file, edits });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain("+changed");
+  });
+
+  it("counts the lines of the file and the new text together", async () => {
+    const blank = "\n".repeat(MAX_EDIT_LINES - 2);
+    const file = await write("lines.txt", `first\n${blank}`);
+    const dryRun = (newText: string) =>
+      call(client, "edit_file", {
+        path: file,
+        edits: [{ oldText: "first\n", newText }],
+        dryRun: true,
+      });
+    expect((await dryRun("changed\n")).isError).toBeFalsy();
+    const over = await dryRun("changed\n\n");
+    expect(over.isError).toBe(true);
+    expect(textOf(over)).toContain(`${MAX_EDIT_LINES + 1} lines`);
+    expect(textOf(over)).toContain("No edits were applied");
+  });
+
   it("refuses a file over its own limit, and leaves it unchanged", async () => {
     const file = await sparse("huge.txt", MAX_EDIT_BYTES + 1);
     const result = await call(client, "edit_file", { path: file, edits });
@@ -341,16 +371,50 @@ describe.each(["head", "tail"])("%s", (end) => {
   const readLines = (file: string, count: number) =>
     call(client, "read_text_file", { path: file, [end]: count });
 
-  it("returns a line of exactly the limit", async () => {
+  it.each([
+    ["LF", "\n", 1],
+    ["CRLF", "\r\n", 1],
+    ["no line break", "", 1],
+    // More lines than the file has: its end has to be found.
+    ["LF, asked for two", "\n", 2],
+    ["CRLF, asked for two", "\r\n", 2],
+  ])("returns a line of exactly the limit, ending in %s", async (...row) => {
+    const [, ending, count] = row;
     const line = "a".repeat(LIMIT);
-    const file = await write("line.txt", `${line}\n${line}\n`);
-    const result = await readLines(file, 1);
+    const file = await write("line.txt", `${line}${ending}`);
+    const result = await readLines(file, count);
     expect(result.isError).toBeFalsy();
     expect(textOf(result) === line).toBe(true);
   });
 
+  it("returns a line of exactly the limit from among others", async () => {
+    const line = "a".repeat(LIMIT);
+    const file = await write("line.txt", `${line}\r\n${line}\r\n`);
+    expect(textOf(await readLines(file, 1)) === line).toBe(true);
+  });
+
+  it("reads a file that reports no size", async () => {
+    const file = await write("proc.txt", "one\r\ntwo\r\nthree\r\n");
+    reportNoSize();
+    expect(textOf(await readLines(file, 2))).toBe(
+      end === "head" ? "one\ntwo" : "two\nthree",
+    );
+  });
+
+  it("refuses an oversized line in a file that reports no size", async () => {
+    const file = await write("proc.txt", "a".repeat(LIMIT + 200_000));
+    reportNoSize();
+    const result = await readLines(file, 1);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      end === "head" ? "Too much to return" : "does not report its size",
+    );
+    expect(textOf(result)).toContain("4.00 MB");
+  });
+
   it.each([
     ["with a line break after it", "\n"],
+    ["with a CRLF after it", "\r\n"],
     ["with none in the file", ""],
   ])("refuses a line over the limit, %s", async (_name, ending) => {
     const line = "a".repeat(LIMIT + 1);
@@ -366,6 +430,7 @@ describe.each(["head", "tail"])("%s", (end) => {
     const result = await readLines(file, 1_000_000);
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("Ask for fewer lines");
-    expect(bytesRequested(read)).toBe(LIMIT + 1);
+    // Three bytes over: a final CRLF, and one byte of a line past it.
+    expect(bytesRequested(read)).toBe(LIMIT + 3);
   });
 });

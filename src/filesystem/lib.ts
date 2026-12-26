@@ -2,7 +2,6 @@ import { isUtf8 } from "buffer";
 import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
-import { StringDecoder } from "string_decoder";
 import { createTwoFilesPatch, diffLines } from "diff";
 import { minimatch } from "minimatch";
 import {
@@ -16,7 +15,7 @@ import {
   NO_READ_ONLY_DIRECTORIES,
   type ReadOnlyDirectories,
 } from "./read-only-directories.js";
-import { FileTooLargeError, readUpTo } from "./bounded-read.js";
+import { FileTooLargeError, fillFrom, readUpTo } from "./bounded-read.js";
 import {
   appendFileInDirectory,
   createDirectoryInPlace,
@@ -1091,11 +1090,15 @@ export async function statListedEntry(
 export const MAX_MEDIA_READ_BYTES = 3.5 * 1024 * 1024;
 
 /**
- * The largest file edit_file edits (#6034). Its result is a diff, not the
- * file, so what a client can receive does not bound it; the server's memory
- * does, since an edit holds several copies of the text at once.
+ * The largest file edit_file edits, and the most lines the file and the edits'
+ * new text may hold together (#6034). Its result is a diff, not the file, so
+ * what a client can receive does not bound it; the server's memory does. An
+ * edit holds several copies of the text, and the diff an entry for every line,
+ * which is most of the cost when lines are short: 4 MiB of blank lines took
+ * nearly 1 GB, and 32 MiB of ordinary text 0.75 GB.
  */
-export const MAX_EDIT_BYTES = 32 * 1024 * 1024;
+export const MAX_EDIT_BYTES = 16 * 1024 * 1024;
+export const MAX_EDIT_LINES = 500_000;
 
 /** `bytes` as an error or a description states it: exactly, then readably. */
 export function describeBytes(bytes: number): string {
@@ -1987,6 +1990,17 @@ async function applyFileEditsInTurn(
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
   const rawBytes = await readForEdit(filePath);
+  // Counted before anything is allocated for each line.
+  const lineCount = edits.reduce(
+    (sum, edit) => sum + countLineFeeds(Buffer.from(edit.newText)),
+    countLineFeeds(rawBytes),
+  );
+  if (lineCount > MAX_EDIT_LINES) {
+    throw new Error(
+      `Too many lines to edit: the file and the edits' newText hold ${lineCount} ` +
+        `lines, and the limit is ${MAX_EDIT_LINES}. No edits were applied`,
+    );
+  }
   const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
@@ -2130,10 +2144,55 @@ async function applyFileEditsInTurn(
 // How many bytes headFile and tailFile read per call. Both do work linear in
 // the bytes they read: each pass looks only at the bytes that call returned,
 // never back over what came before, so a file with long lines (or none at
-// all) costs time proportional to its size rather than to its square. Neither
-// reads more than a byte or two past MAX_TEXT_READ_BYTES: lines that hold more than
-// that are refused, as a whole file is (#6034).
+// all) costs time proportional to its size rather than to its square.
 const LINE_READ_CHUNK_SIZE = 64 * 1024;
+
+// The most headFile and tailFile read (#6034). The lines they return may hold
+// MAX_TEXT_READ_BYTES, as a whole file may, not counting the last one's line
+// break, which is dropped. Three bytes more settle whether they do: a CRLF
+// after the last line, and one byte of a line past it.
+const LINE_READ_LIMIT = MAX_TEXT_READ_BYTES + 3;
+
+const LF = 0x0a;
+const CR = 0x0d;
+
+function countLineFeeds(bytes: Buffer): number {
+  let count = 0;
+  for (let at = bytes.indexOf(LF); at !== -1; at = bytes.indexOf(LF, at + 1)) {
+    count++;
+  }
+  return count;
+}
+
+/** `bytes` without the line break (LF or CRLF) they end in, if they do. */
+function withoutFinalLineBreak(bytes: Buffer): Buffer {
+  if (bytes.at(-1) !== LF) return bytes;
+  return bytes.subarray(0, bytes.at(-2) === CR ? -2 : -1);
+}
+
+/** The text of the lines head or tail selected, refused when over the limit. */
+function linesText(
+  lines: Buffer,
+  which: "first" | "last",
+  numLines: number,
+): string {
+  if (lines.length > MAX_TEXT_READ_BYTES) throw linesRefusal(which, numLines);
+  return normalizeLineEndings(lines.toString("utf-8"));
+}
+
+/** The last `numLines` lines of `bytes`, without a final line break. */
+function lastLines(bytes: Buffer, numLines: number): Buffer {
+  const lines = withoutFinalLineBreak(bytes);
+  let start = lines.length;
+  for (let n = 0; n < numLines; n++) {
+    // lastIndexOf reads a negative offset as one from the end.
+    const lineFeed = start === 0 ? -1 : lines.lastIndexOf(LF, start - 1);
+    if (lineFeed === -1) return lines;
+    if (n === numLines - 1) return lines.subarray(lineFeed + 1);
+    start = lineFeed;
+  }
+  return lines.subarray(start);
+}
 
 // The last N lines of a file, read backwards from its end in chunks until the
 // start of the first of those lines is in hand.
@@ -2144,9 +2203,25 @@ export async function tailFile(
   // Open file for reading; its size is the opened file's.
   const fileHandle = await openFileForReading(filePath);
   try {
+    // Zero lines is an empty result, but only of a file that can be opened.
+    if (numLines === 0) return "";
     const fileSize = fileHandle.size;
-    // Zero lines is an empty result; slice(-0) below would return every line.
-    if (fileSize === 0 || numLines === 0) return "";
+    if (fileSize === 0) {
+      // Empty, or a file that reports no size, as those under /proc do: there
+      // is no end to read back from, so it is read whole, under the limit.
+      const whole = await readUpTo(fileHandle, MAX_TEXT_READ_BYTES).catch(
+        (error: unknown) => {
+          if (!(error instanceof FileTooLargeError)) throw error;
+          throw new Error(
+            "Cannot find the last lines: the file does not report its size, and " +
+              `it holds more than ${describeBytes(MAX_TEXT_READ_BYTES)}, the limit. ` +
+              "Use head to read its first lines",
+            { cause: error },
+          );
+        },
+      );
+      return linesText(lastLines(whole, numLines), "last", numLines);
+    }
 
     // Collected last chunk first and reversed once at the end: inserting each
     // chunk at the front instead would move every chunk already held, which
@@ -2154,9 +2229,6 @@ export async function tailFile(
     const chunks: Buffer[] = [];
     let position = fileSize;
     let held = 0;
-    // The most the lines may hold, with the final newline that is dropped.
-    let maxHeld = MAX_TEXT_READ_BYTES;
-    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
     let newlinesFound = 0;
     // A final newline ends the last line rather than starting an empty one,
     // so it is not one of the N line breaks the loop needs to see. Set from
@@ -2166,40 +2238,26 @@ export async function tailFile(
     // Read chunks from the end of the file until the start of the first of
     // the last N lines is in hand
     while (position > 0 && newlinesFound < newlinesNeeded) {
-      const size = Math.min(LINE_READ_CHUNK_SIZE, position, maxHeld + 1 - held);
+      if (held === LINE_READ_LIMIT) throw linesRefusal("last", numLines);
       const atEnd = position === fileSize;
-      position -= size;
+      const chunk = Buffer.allocUnsafe(
+        Math.min(LINE_READ_CHUNK_SIZE, position, LINE_READ_LIMIT - held),
+      );
+      position -= chunk.length;
+      const readData = chunk.subarray(
+        0,
+        await fillFrom(fileHandle, chunk, position),
+      );
+      if (readData.length === 0) break;
 
-      const { bytesRead } = await fileHandle.read(chunk, 0, size, position);
-      if (!bytesRead) break;
-
-      const readData = Buffer.from(chunk.subarray(0, bytesRead));
-      if (atEnd && readData[bytesRead - 1] === 0x0a) {
-        newlinesNeeded++;
-        maxHeld++;
-      }
+      if (atEnd && readData.at(-1) === LF) newlinesNeeded++;
       chunks.push(readData);
-      held += bytesRead;
+      held += readData.length;
       // Count the line breaks in this chunk only.
-      for (
-        let at = readData.indexOf(0x0a);
-        at !== -1;
-        at = readData.indexOf(0x0a, at + 1)
-      ) {
-        newlinesFound++;
-      }
-      if (held > maxHeld && newlinesFound < newlinesNeeded) {
-        throw linesRefusal("last", numLines);
-      }
+      newlinesFound += countLineFeeds(readData);
     }
-    chunks.reverse();
-
-    // Drop one trailing newline so it does not count as an empty last line,
-    // and so the result ends the way headFile's does: without one.
-    const text = normalizeLineEndings(
-      Buffer.concat(chunks).toString("utf-8"),
-    ).replace(/\n$/, "");
-    return text.split("\n").slice(-numLines).join("\n");
+    const lines = lastLines(Buffer.concat(chunks.reverse(), held), numLines);
+    return linesText(lines, "last", numLines);
   } finally {
     await fileHandle.close();
   }
@@ -2213,51 +2271,31 @@ export async function headFile(
 ): Promise<string> {
   const fileHandle = await openFileForReading(filePath);
   try {
-    const lines: string[] = [];
-    // The start of a line whose "\n" has not been read yet. Each chunk's text
-    // is appended to it, and only that chunk's text is searched for a line
-    // break, so a line that spans many chunks is never rescanned.
-    let partial = "";
-    let bytesRead = 0;
-    const chunk = Buffer.alloc(LINE_READ_CHUNK_SIZE);
-    const decoder = new StringDecoder("utf-8");
-
-    // Read chunks and count lines until we have enough or reach EOF
-    while (lines.length < numLines) {
-      if (bytesRead > MAX_TEXT_READ_BYTES) {
-        throw linesRefusal("first", numLines);
+    if (numLines === 0) return "";
+    const chunks: Buffer[] = [];
+    let held = 0;
+    let linesLeft = numLines;
+    for (;;) {
+      if (held === LINE_READ_LIMIT) throw linesRefusal("first", numLines);
+      const chunk = Buffer.allocUnsafe(
+        Math.min(LINE_READ_CHUNK_SIZE, LINE_READ_LIMIT - held),
+      );
+      const filled = await fillFrom(fileHandle, chunk, held);
+      // Look for line breaks in this chunk only, up to the last line's.
+      let end = 0;
+      while (linesLeft > 0) {
+        const lineFeed = chunk.subarray(0, filled).indexOf(LF, end);
+        if (lineFeed === -1) break;
+        end = lineFeed + 1;
+        linesLeft--;
       }
-      const size = Math.min(chunk.length, MAX_TEXT_READ_BYTES + 1 - bytesRead);
-      const result = await fileHandle.read(chunk, 0, size, bytesRead);
-      if (result.bytesRead === 0) break; // End of file
-      bytesRead += result.bytesRead;
-      const text = decoder.write(chunk.subarray(0, result.bytesRead));
-
-      let lineStart = 0;
-      let newLineIndex = text.indexOf("\n");
-      while (newLineIndex !== -1) {
-        const line = partial + text.slice(lineStart, newLineIndex);
-        partial = "";
-        // Each of these lines ended in "\n"; drop the "\r" of a CRLF ending
-        // so head normalizes line endings the way tailFile does. A "\r"
-        // whose "\n" is still in the next chunk stays in `partial` until
-        // that "\n" arrives, so a pair split across chunks is handled too.
-        lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
-        if (lines.length >= numLines) break;
-        lineStart = newLineIndex + 1;
-        newLineIndex = text.indexOf("\n", lineStart);
-      }
-      if (newLineIndex === -1) partial += text.slice(lineStart);
+      const wanted = chunk.subarray(0, linesLeft === 0 ? end : filled);
+      chunks.push(wanted);
+      held += wanted.length;
+      if (linesLeft === 0 || filled < chunk.length) break;
     }
-
-    partial += decoder.end();
-
-    // If there is leftover content and we still need lines, add it
-    if (partial.length > 0 && lines.length < numLines) {
-      lines.push(partial);
-    }
-
-    return lines.join("\n");
+    const lines = withoutFinalLineBreak(Buffer.concat(chunks, held));
+    return linesText(lines, "first", numLines);
   } finally {
     await fileHandle.close();
   }
