@@ -484,6 +484,25 @@ it is the `security-advisory` skill.
   (#5839); a report that it is missing is answered under the out-of-scope
   class, not by putting it back.
 
+### The filesystem server promises where, not how much
+
+**`filesystem` promises to stay inside its allowed directories. It does not
+promise a limit on the time or memory an operation takes on the files inside
+them** (#6038). `SECURITY.md` and the filesystem README state the boundary; the
+triage of a report against it is the `security-advisory` skill.
+
+- **In scope**: reading, writing or revealing anything outside the allowed
+  directories or the client's Roots, and writing where `--read-only` or
+  `--read-only-dir` forbids it.
+- **Out of scope**: a large or unusual file inside them making a call slow or
+  memory-hungry. That is an ordinary bug: a public issue, fixed on its merits
+  in a normal release, with no advisory.
+- **A limit that refuses calls which work today needs a benefit to the user**,
+  such as an error in place of a result the client cannot receive. Bounding
+  the server's own memory is not enough on its own.
+- **This is `filesystem` only.** `fetch` reads content other people control and
+  enforces limits it documents, so a way past one of those is in scope.
+
 ## Maintenance rules
 
 - When adding, removing, renaming, or changing the purpose of a file or folder,
