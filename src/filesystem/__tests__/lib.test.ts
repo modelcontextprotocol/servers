@@ -761,21 +761,23 @@ describe("Lib Functions", () => {
 
     describe("readMediaFileContent", () => {
       it("returns the file's bytes as base64, read under the media limit", async () => {
-        mockPinned.readFileInDirectory.mockResolvedValueOnce(
+        mockPinned.readFileInDirectoryUpTo.mockResolvedValueOnce(
           Buffer.from("file content"),
         );
 
         expect(await readMediaFileContent("/test/file.txt")).toBe(
           Buffer.from("file content").toString("base64"),
         );
-        expect(mockPinned.readFileInDirectory).toHaveBeenCalledWith(
+        expect(mockPinned.readFileInDirectoryUpTo).toHaveBeenCalledWith(
           "/test/file.txt",
           MAX_MEDIA_READ_BYTES,
         );
       });
 
       it("passes on a failure that is not about size", async () => {
-        mockPinned.readFileInDirectory.mockRejectedValueOnce(new Error("EIO"));
+        mockPinned.readFileInDirectoryUpTo.mockRejectedValueOnce(
+          new Error("EIO"),
+        );
         await expect(readMediaFileContent("/test/file.txt")).rejects.toThrow(
           "EIO",
         );

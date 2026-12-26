@@ -35,7 +35,7 @@ import {
   MAX_MEDIA_READ_BYTES,
   validatePath,
 } from "./lib.js";
-import { readFileInDirectory } from "./pinned-directory.js";
+import { readFileInDirectoryUpTo } from "./pinned-directory.js";
 
 /** The URI template every file resource matches (RFC 6570 reserved expansion). */
 export const FILE_RESOURCE_TEMPLATE = "file://{+path}";
@@ -166,6 +166,13 @@ export interface FileResourceContext {
  */
 export const MAX_RESOURCE_READ_BYTES = 2 * MAX_MEDIA_READ_BYTES;
 
+/**
+ * The most a text file may take as a JSON string: what the largest file takes
+ * as base64. JSON escapes line breaks, quotes and control characters, so a
+ * file made mostly of them grows past the message a client accepts.
+ */
+const MAX_RESOURCE_TEXT_JSON_BYTES = Math.ceil(MAX_RESOURCE_READ_BYTES / 3) * 4;
+
 /** Register the `file://{+path}` resource template on `server`. */
 export function registerFileResources(
   server: McpServer,
@@ -243,7 +250,10 @@ export function registerFileResources(
       try {
         // Anchored to the validated file's directory, as the tools' reads
         // are (pinned-directory.ts).
-        bytes = await readFileInDirectory(validPath, MAX_RESOURCE_READ_BYTES);
+        bytes = await readFileInDirectoryUpTo(
+          validPath,
+          MAX_RESOURCE_READ_BYTES,
+        );
       } catch (error) {
         if (isMissingPathError(error)) {
           throw new ResourceNotFoundError(uri.href);
@@ -266,7 +276,19 @@ export function registerFileResources(
           `Failed to read ${uri.href}: ${(error as Error).message}`,
         );
       }
-      return { contents: [fileResourceContents(uri.href, validPath, bytes)] };
+      const contents = fileResourceContents(uri.href, validPath, bytes);
+      if ("text" in contents) {
+        const encoded = Buffer.byteLength(JSON.stringify(contents.text));
+        if (encoded > MAX_RESOURCE_TEXT_JSON_BYTES) {
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `File too large to read: ${uri.href} is ${describeBytes(bytes.length)}, but its ` +
+              `text takes ${describeBytes(encoded)} as JSON, and the limit is ` +
+              describeBytes(MAX_RESOURCE_TEXT_JSON_BYTES),
+          );
+        }
+      }
+      return { contents: [contents] };
     },
   );
 }

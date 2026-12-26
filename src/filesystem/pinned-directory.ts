@@ -1373,6 +1373,12 @@ export function removeEntryInDirectory(
 // Reads. The file is opened as the copy source above
 // is, and everything read from it is read through that one descriptor.
 
+function readWhole(fd: number): Promise<Buffer> {
+  return new Promise((resolve, reject) =>
+    fs.readFile(fd, (error, data) => (error ? reject(error) : resolve(data))),
+  );
+}
+
 function readAt(
   fd: number,
   buffer: Buffer,
@@ -1420,10 +1426,22 @@ export async function openFileForReading(
 
 /**
  * Read the whole of the regular file at `filePath`, opened relative to its
- * anchored directory. One over `limit` bytes is refused with a
- * FileTooLargeError (bounded-read.ts).
+ * anchored directory.
  */
-export async function readFileInDirectory(
+export async function readFileInDirectory(filePath: string): Promise<Buffer> {
+  const { fd } = openSourceInDirectory(filePath, "read");
+  try {
+    return await readWhole(fd);
+  } finally {
+    await close(fd);
+  }
+}
+
+/**
+ * readFileInDirectory for a read whose result goes back to the client: a file
+ * over `limit` bytes is refused with a FileTooLargeError (bounded-read.ts).
+ */
+export async function readFileInDirectoryUpTo(
   filePath: string,
   limit: number,
 ): Promise<Buffer> {

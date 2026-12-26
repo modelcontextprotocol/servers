@@ -1351,7 +1351,7 @@ describe("the anchored reads", () => {
   it("reads a whole file and restores the working directory", async () => {
     const file = path.join(dir, "r.txt");
     fs.writeFileSync(file, "content");
-    expect((await readFileInDirectory(file, 1024)).toString()).toBe("content");
+    expect((await readFileInDirectory(file)).toString()).toBe("content");
     expect(process.cwd()).toBe(cwd);
   });
 
@@ -1372,10 +1372,12 @@ describe("the anchored reads", () => {
   it("reports a read failure, and closes the file", async () => {
     const file = path.join(dir, "r.txt");
     fs.writeFileSync(file, "content");
-    vi.spyOn(fs, "read").mockImplementationOnce(((...args: unknown[]) =>
-      (args.at(-1) as (error: Error) => void)(errno("EIO"))) as typeof fs.read);
+    vi.spyOn(fs, "readFile").mockImplementationOnce(((
+      _fd: number,
+      callback: (error: Error) => void,
+    ) => callback(errno("EIO"))) as typeof fs.readFile);
     const close = vi.spyOn(fs, "close");
-    await expect(readFileInDirectory(file, 1024)).rejects.toThrow("EIO");
+    await expect(readFileInDirectory(file)).rejects.toThrow("EIO");
     expect(close).toHaveBeenCalled();
   });
 
@@ -1406,7 +1408,7 @@ describe("the anchored reads", () => {
       ino: -1n,
     }));
     const closeSync = vi.spyOn(fs, "closeSync");
-    await expect(readFileInDirectory(file, 1024)).rejects.toThrow(
+    await expect(readFileInDirectory(file)).rejects.toThrow(
       `Refusing to read: ${file} was replaced while it was being opened`,
     );
     expect(closeSync).toHaveBeenCalled();
@@ -1418,7 +1420,7 @@ describe("the anchored reads", () => {
       fs.writeFileSync(path.join(outside, "s.txt"), "SECRET");
       fs.symlinkSync(outside, path.join(dir, "link"));
       await expect(
-        readFileInDirectory(path.join(dir, "link", "s.txt"), 1024),
+        readFileInDirectory(path.join(dir, "link", "s.txt")),
       ).rejects.toThrow(
         "Access denied - a directory on the path changed during the operation",
       );

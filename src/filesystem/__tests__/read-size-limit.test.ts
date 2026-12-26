@@ -136,6 +136,8 @@ describe("read_text_file", () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain(BINARY);
     expect(textOf(result)).toContain("read_media_file");
+    expect(textOf(result)).toContain("3.50 MB");
+    expect(textOf(result)).toContain("file:// resource");
   });
 
   it("reads a file whose only NUL byte is further in", async () => {
@@ -299,6 +301,23 @@ describe("a file resource", () => {
       `more than ${MAX_RESOURCE_READ_BYTES} bytes`,
     );
   });
+});
+
+it("serves a text resource by what it takes as JSON, not only its size", async () => {
+  // Every line break is two bytes in JSON, so 6 MiB of them is 12 MiB.
+  const blank = await write("blank.txt", "\n".repeat(6 * 1024 * 1024));
+  await expect(
+    client.readResource({ uri: pathToFileURL(blank).href }),
+  ).rejects.toMatchObject({
+    code: -32602,
+    message: expect.stringContaining("as JSON"),
+  });
+  const text = await write("text.txt", lines(MAX_RESOURCE_READ_BYTES));
+  const result = await client.readResource({ uri: pathToFileURL(text).href });
+  expect((result.contents[0] as { text: string }).text.length).toBe(
+    MAX_RESOURCE_READ_BYTES,
+  );
+  expect(JSON.stringify(result).length).toBeLessThan(10 * 1024 * 1024);
 });
 
 it("leaves edit_file able to edit a file over every read limit", async () => {

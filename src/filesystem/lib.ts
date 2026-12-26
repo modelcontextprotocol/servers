@@ -27,6 +27,7 @@ import {
   overwriteFileInDirectory,
   readDirectoryInPlace,
   readFileInDirectory,
+  readFileInDirectoryUpTo,
   removeEntryInDirectory,
   renameIntoDirectory,
   startingDirectory,
@@ -1105,7 +1106,7 @@ export function describeRefusedSize(error: FileTooLargeError): string {
 /** The bytes of the file at `filePath` as base64, for read_media_file. */
 export async function readMediaFileContent(filePath: string): Promise<string> {
   try {
-    const bytes = await readFileInDirectory(filePath, MAX_MEDIA_READ_BYTES);
+    const bytes = await readFileInDirectoryUpTo(filePath, MAX_MEDIA_READ_BYTES);
     return bytes.toString("base64");
   } catch (error) {
     if (!(error instanceof FileTooLargeError)) throw error;
@@ -1155,7 +1156,8 @@ export async function readTextFileContent(
     if (content.subarray(0, BINARY_CHECK_BYTES).includes(0)) {
       throw new Error(
         "Not a text file: it has a NUL byte near its start. " +
-          "Use read_media_file, which returns the exact bytes of any file as base64",
+          `Use read_media_file, which returns a file's exact bytes as base64, up to ${formatSize(MAX_MEDIA_READ_BYTES)}; ` +
+          "a larger one can be read as a file:// resource",
       );
     }
     return { text: content.toString("utf-8"), bytes: content.length };
@@ -1957,10 +1959,7 @@ async function applyFileEditsInTurn(
   // with (#4991): each line the returned diff keeps keeps its own, even in a
   // file with mixed endings (#5829, #5909), and new ones take the predominant
   // ending (see carryLineBreaks).
-  const rawBytes = await readFileInDirectory(
-    filePath,
-    Number.POSITIVE_INFINITY, // The caller names the text to change, so any size.
-  );
+  const rawBytes = await readFileInDirectory(filePath);
   const rawContent = decodeForEdit(rawBytes, filePath);
   const eol = detectLineEnding(rawContent);
   const breaks = lineBreaksOf(rawContent);
