@@ -107,10 +107,12 @@ the next one.
 
 ### 4. A tracker per server
 
-Every server with an open issue in the milestone gets one tracker, and those
-issues become its sub-issues. A server with a single issue still gets one; a
-server with none gets none. Repository-wide issues (no `server-…` label) go
-under `Tracker: Chores <milestone>`, which has no scope label.
+Every server with an open issue of its own in the milestone gets one tracker,
+and those issues become its sub-issues. A server with a single issue still gets one; a
+server with none gets none. An issue with no `server-…` label, or with more
+than one, goes under `Tracker: Chores <milestone>`, which has no scope label:
+an issue can have only one parent, and one that spans servers belongs with the
+work that can affect any of them.
 
 Search for existing trackers first (`Tracker: … <milestone>`): an issue
 approved later joins the tracker that is already there. File a new one with
@@ -215,8 +217,8 @@ Share the places out across the trackers: at least one each, never more than a
 tracker has issues, the rest to the trackers with the most work. With fewer
 places than trackers, start as many managers as there are places, taking the
 trackers with the highest Priorities first, and the others as places come free.
-A `Chores` tracker often changes repository-wide configuration, which interacts
-with every server, so its manager runs last, unless other work depends on it.
+A `Chores` tracker changes several servers or repository-wide configuration,
+which interacts with the other trackers' work, so its manager runs last, unless other work depends on it.
 
 An issue holds a place **from when its worker starts until its Copilot review
 has converged**, and again while its worker fixes a conflict. It does not hold
