@@ -1,6 +1,6 @@
 ---
 name: work-milestone
-description: "Run a milestone's weekly work: triage, closure review, approval and a tracker per server, then a PR for each open issue, a machine-sized number at a time, each merged once its Copilot review has converged and its CI is green."
+description: "Run a milestone's weekly work: triage, closure review, approval and a tracker per server, then a manager agent per tracker whose workers open a PR for each issue, a machine-sized number at a time, merged once the tracker's PRs pass the gate together."
 disable-model-invocation: true
 ---
 
@@ -37,9 +37,9 @@ Part 1 on its own authorizes no merge at all. The release that follows is the
 
 ## How many at once
 
-An issue being worked costs a worktree with its own `node_modules`, an agent,
-and gate runs, so the number depends on the machine, not on the milestone. In
-order:
+Each issue being worked costs an agent, builds and gate runs, so the number
+depends on the machine, not on the milestone. It is the total **across every
+tracker**, not a number for each. In order:
 
 1. the number in the request;
 2. `SERVERS_MILESTONE_WORKERS`, exported from the machine's shell profile;
@@ -148,9 +148,18 @@ moving it.
 
 ## Part 2 — Work the issues
 
-One session coordinates. It chooses the issues, gives each to a background
-agent (a **worker**), makes every board change, and does every merge. A worker
-takes **one issue** from branch to converged review and never merges.
+Three levels of agent, each with its own job:
+
+| | Does | Never |
+| --- | --- | --- |
+| **Coordinator** (this session) | Asks the maintainer, starts a manager per tracker, shares out the places, does **every merge** | Works an issue itself |
+| **Manager**, one per tracker | Plans its tracker so its PRs do not conflict, starts and directs workers, proves the PRs work [together](#4-prove-the-tracker-together) | Writes the fixes, or merges into `v2/main` |
+| **Worker**, one per issue (or per stack of issues) | Takes its issue from branch to converged review, and fixes its own PR when it conflicts | Merges, touches the board, starts agents |
+
+Trackers are worked in parallel, since servers rarely share code. **None of a
+tracker's PRs merges until its manager has shown that all of them pass the gate
+together.** Each is green alone long before that, and green alone is how
+`v2/main` was broken before (#5569).
 
 ### 1. List the work
 
@@ -165,7 +174,7 @@ OPEN=$(gh api graphql --paginate --slurp -f query='query($endCursor:String){
       pageInfo{hasNextPage endCursor}
       nodes{number title milestone{title}
         assignees(first:10){nodes{login}} labels(first:20){nodes{name}}
-        subIssues(first:1){totalCount}
+        parent{number} subIssues(first:1){totalCount}
         closedByPullRequestsReferences(first:10){nodes{number state}}
         projectItems(first:20){nodes{project{number owner{... on Organization{login}}}
           status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
@@ -176,7 +185,7 @@ OPEN=$(gh api graphql --paginate --slurp -f query='query($endCursor:String){
     | select(.title | test("^(Tracker: |Release v|\\[GHSA-)") | not)
     | ([.projectItems.nodes[] | select(.project.number == 43
          and .project.owner.login == "modelcontextprotocol")][0]) as $card
-    | [.number, ($card.status.name // "NO CARD"), ($card.priority.name // "-"),
+    | [("T#\(.parent.number // "none")"), .number, ($card.status.name // "NO CARD"), ($card.priority.name // "-"),
        ([.labels.nodes[].name | select(startswith("server-"))] | join(",") | dash),
        ([.assignees.nodes[].login] | join(",") | dash),
        ([.closedByPullRequestsReferences.nodes[] | select(.state == "OPEN")
@@ -185,7 +194,10 @@ OPEN=$(gh api graphql --paginate --slurp -f query='query($endCursor:String){
   || echo "LISTING FAILED: this says nothing about what is left" >&2
 ```
 
-That leaves out trackers, the release issue, and anything titled `[GHSA-`,
+The first column is the issue's tracker. An issue with `T#none` joins one first
+(Part 1, [step 4](#4-a-tracker-per-server)).
+
+The listing leaves out trackers, the release issue, and anything titled `[GHSA-`,
 which this skill does not handle. From what is listed:
 
 - **`Todo`, unassigned, no open PR**: work it.
@@ -197,48 +209,36 @@ which this skill does not handle. From what is listed:
   and ask about all of them at once, before starting. Work the others
   meanwhile.
 
-### 2. Order it
+### 2. Start a manager per tracker
 
-Highest Priority first, with two adjustments:
+Share the places out across the trackers: at least one each, never more than a
+tracker has issues, the rest to the trackers with the most work. With fewer
+places than trackers, start as many managers as there are places, taking the
+trackers with the highest Priorities first, and the others as places come free.
+A `Chores` tracker often changes repository-wide configuration, which interacts
+with every server, so its manager runs last, unless other work depends on it.
 
-- **Issues that change the same code run one after the other.** Two fixes in
-  one function would conflict, and the second PR would be reviewed against code
-  about to change. Start the second when the first has merged.
-- **A change to a server's configuration** (a language floor, lint settings, a
-  dependency major) runs alone for that server, first or last (`pr-flow` step
-  10, **Fan-outs**).
+An issue holds a place **from when its worker starts until its Copilot review
+has converged**, and again while its worker fixes a conflict. It does not hold
+one while it waits for the rest of its tracker, or a tracker with more issues
+than places could never finish. A manager keeps one place until it reports
+ready, for those fixes; the coordinator gives the others to another manager as
+they come free, by message.
 
-Otherwise spread the issues in progress across servers. Tell the maintainer the
-order and the worker count, then start; it is information, not a question.
+Tell the maintainer the places and the managers, then start; it is information,
+not a question. Each manager is a background agent whose brief holds:
 
-### 3. Start workers
+- the tracker, its issues to work, and its number of places;
+- "read `AGENTS.md` and the `work-milestone` and `pr-flow` skills in full; you
+  are the manager in Part 2, steps 3 and 4";
+- the maintainer's answers, and the scope settled in triage;
+- the write wrapper below, and its rules;
+- what to report: [ready](#4-prove-the-tracker-together), or what is stopping
+  it.
 
-Keep up to the worker count in progress. **An issue counts from the moment its
-worker starts until its PR merges or it is [parked](#when-one-gets-stuck)**, so
-a finished worker's place is free only once its PR has merged: PRs piling up
-unmerged is what makes every later catch-up slower.
-
-Before each worker starts, assign the issue and move its card to **In
-Progress**. Then start a background agent with a brief that holds:
-
-- the issue number, and "read it in full, comments included";
-- "read `AGENTS.md` and `.claude/skills/pr-flow/SKILL.md` in your worktree, and
-  do its steps 2 to 9": branch, signed-off commits, tests, the gate, client
-  evidence, the PR, and the Copilot loop until it converges;
-- what the coordinator has already decided: the maintainer's answers, the scope
-  settled in triage, and which other issues in progress touch the same server;
-- what it must **not** do: merge, change the board, close the issue, work on
-  anything outside the issue, or start agents of its own;
-- what to report: the PR number, its worktree, the head commit, which exit
-  ended the Copilot loop, anything declined that deserves its own issue, and
-  anything it could not do.
-
-A worker that finds the issue wrong, already fixed, or in need of a decision
-stops and reports that instead of guessing.
-
-**GitHub's limits are per account, so the workers and the coordinator share
+**GitHub's limits are per account, so every agent in the run shares
 them.** Each one pacing itself is not enough, since they would still write at
-the same time. Before the first worker starts, make one wrapper that every
+the same time. Before the first manager starts, make one wrapper that every
 GitHub write goes through:
 
 ```sh
@@ -261,8 +261,8 @@ SH
 chmod +x "$GHW"; echo "$GHW"
 ```
 
-The coordinator uses it for its own writes, and each worker's brief gives its
-path and these rules:
+Every agent uses it, the coordinator included. Each manager's brief gives its
+path and these rules, and the manager passes them to its workers:
 
 - Put it in front of **every** `gh` command that writes, those in the other
   skills' recipes included: `<GHW> gh pr comment …`,
@@ -270,28 +270,132 @@ path and these rules:
   it.
 - After a refusal, wait as `AGENTS.md` **Pacing GitHub calls** says, and look
   before retrying.
-- Never list the board. Only the coordinator reads or writes it.
+- Never list the board. A manager moves its own issues' cards by looking each
+  one up from its issue (`board-ops`, Move an existing card); workers do not
+  touch the board.
 - With more than 10 workers, poll for reviews and checks every 60 s, not 30.
 
-### 4. When a worker reports
+### 3. The manager runs its workers
 
-Move the card to **In Review** when its PR opens, or now if that was missed.
-Then **check the report rather than trust it**: the PR targets `v2/main`, its
-first line is `Closes #<N>`, it is linked to the issue, every review thread has
-a reply, and the last round is one of the three exits in `pr-flow` step 9.
-Where something is missing, send the worker back to finish it.
+**Plan before starting any.** Read every issue in the tracker, comments
+included, and the code each will change, and settle for each one the files and
+functions it touches. Then:
 
-File what it declined and thought worth doing as new issues (`issue-create`).
-They go in the **next** milestone, unless the maintainer puts them in this one:
-a milestone that grows while it is worked never finishes.
+- **Issues that change different code** go to separate workers, in parallel.
+- **Issues that substantially change the same code go to one worker**, which
+  makes both PRs. It knows both changes, so it can write them to fit. It takes
+  them in turn, cutting the second branch from the first (`pr-flow` step 2,
+  **Stacking**), and every issue still gets its own PR.
+- **A small overlap** (neighbouring lines, one shared helper) can stay with
+  separate workers. Tell each what the other is changing there.
+- **A change to the server's configuration** (a language floor, lint settings,
+  a dependency major) goes first, and the tracker's other branches are stacked
+  on it, since it changes what every one of them is checked against.
+- **A shared file with room for both** (a README, a test file) is fine in
+  parallel. Tell each worker which part is its own.
+
+Highest Priority goes first where the plan leaves a choice. The plan also fixes
+the **merge order**: a stack from the bottom up, then the rest by Priority.
+
+For each issue, assign it and move its card to **In Progress**, then start its
+worker with a brief that holds:
+
+- the issue number, and "read it in full, comments included";
+- "read `AGENTS.md` and `.claude/skills/pr-flow/SKILL.md` in your worktree, and
+  do its steps 2 to 9": branch, signed-off commits, tests, the gate, client
+  evidence, the PR, and the Copilot loop until it converges;
+- its base branch, the code that is its own, and what the workers beside it are
+  changing;
+- what it must **not** do: merge, change the board, close the issue, work on
+  anything outside the issue, or start agents of its own;
+- the wrapper and its rules;
+- what to report: the PR number, its worktree, the head commit, which exit
+  ended the Copilot loop, anything declined that deserves its own issue, and
+  anything it could not do.
+
+A worker that needs code another one owns, or finds its issue wrong, already
+fixed, or in need of a decision, stops and reports that instead of guessing.
+The manager then changes the plan and tells every worker it affects.
+
+**Check each report rather than trusting it**: the PR's base is `v2/main` (or
+the branch below it in a stack), its first line is `Closes #<N>`, it is linked
+to the issue, every review thread has a reply, and the last round is one of the
+three exits in `pr-flow` step 9. Where something is missing, send the worker
+back. Move the card to **In Review** once the PR is open.
+
+File what a worker declined and thought worth doing as new issues
+(`issue-create`). They go in the **next** milestone, unless the maintainer puts
+them in this one: a milestone that grows while it is worked never finishes.
+
+### 4. Prove the tracker together
+
+When every PR in the tracker has converged, the manager merges them all into a
+**throwaway branch** and runs the gate on the result. The branch exists only to
+find conflicts: it is never pushed, never gets a PR, and nothing is fixed on it.
+
+```sh
+# From the primary checkout. <server> names the tracker: git, filesystem, …
+git fetch origin
+git worktree add --no-track "../$(basename "$PWD")-together-<server>" \
+  -b throwaway/<milestone>-<server> origin/v2/main
+cd "../$(basename "$PWD")-together-<server>" && npm install
+
+# One PR at a time, in merge order.
+git merge --no-ff --no-edit origin/<PR branch> \
+  || { git diff --name-only --diff-filter=U; git merge --abort; }
+
+# When every PR is in:
+npm install && npm run local:gate; echo "EXIT=$?"
+```
+
+Then loop:
+
+1. **A merge that conflicts** prints the files and is undone, so note which PRs
+   met there and go on to the next PR. **A red gate** with every PR in is a
+   conflict git could not see: find which PRs cause it from the failing stage
+   and what each one changed.
+2. **The workers of those PRs fix it on their own branches**, never here. Send
+   each the conflict, the other PR's branch, and what the combined code must
+   still do for both issues. Continue the original workers with `SendMessage` (load
+   it with `ToolSearch` if it is not listed), since they know the change; when two are involved, name the one that edits. Where both PRs must
+   change the same lines, the **later** in merge order merges the earlier one's
+   branch into its own and resolves it there, which stacks it: from then on it
+   merges after that PR.
+3. **A fix is a change to the PR**, so its worker runs the gate, pushes, and
+   takes the PR through Copilot again (`pr-flow` steps 4, 8 and 9).
+4. **Merge the changed PRs' new heads into the throwaway branch** and run the
+   gate again.
+
+The tracker is **ready** when all of these hold at once: every PR has
+converged, the throwaway branch holds every PR's **current head**, and the gate
+exits 0 on it. A push after the last gate run, a Copilot fix included, means
+another turn of the loop. This prints each PR the branch lacks:
+
+```sh
+git fetch origin
+for B in <PR branches>; do
+  git merge-base --is-ancestor "origin/$B" HEAD || echo "not in: $B"
+done
+```
+
+If a PR is dropped after it was merged here, start the throwaway branch again
+from `origin/v2/main` without it; its code cannot be taken back out reliably.
+
+Report ready with the PRs **in merge order**, each with its head commit and
+worktree, then remove the throwaway worktree and its branch.
 
 ### 5. Merge, one at a time
 
-Merges are never parallel: each one moves `v2/main` under all the others. Take
-converged PRs in the order they converged, and for each:
+Only the coordinator merges, and never two at once: each merge moves `v2/main`
+under all the others. Take trackers in the order they report ready, and finish
+one before starting the next. Within it, follow the manager's merge order. For
+each PR:
 
-1. **Catch up if `v2/main` has moved at all.** Run `pr-flow` step 10, **Catch
-   up**, whenever this prints anything:
+1. **Check that its head is the one reported.** If it moved, it was not in the
+   gate run that proved the tracker: send it back to the manager.
+
+2. **Catch up if `v2/main` has moved at all.** Run `pr-flow` step 10, **Catch
+   up**, in the PR's worktree, whenever this prints anything:
 
    ```sh
    git fetch origin v2/main "refs/pull/<PR>/head"
@@ -301,26 +405,29 @@ converged PRs in the order they converged, and for each:
 
    `pr-flow` lets a PR skip this when what landed cannot interact with it. Here
    it is always done: with several PRs merging in a row, one gate run costs
-   less than finding out which of them broke `v2/main`.
+   less than finding out which of them broke `v2/main`. A conflict or a red
+   gate here comes from another tracker's work, and goes back to the PR's
+   manager, whose worker fixes it.
 
-2. **Wait for green CI on the head that will merge**, with one backgrounded
+3. **Wait for green CI on the head that will merge**, with one backgrounded
    command (`pr-flow` step 10). If the catch-up needed a conflict resolved or a
    fix, the PR changed, so it also needs another Copilot round first.
 
-3. **Check once more that `v2/main` has not moved** (the command above). If it
-   has, go back to 1.
+4. **Check once more that `v2/main` has not moved** (the command above). If it
+   has, go back to 2.
 
-4. **Merge that exact head.** `--match-head-commit` refuses if anything was
-   pushed after the checks passed:
+5. **Merge that exact head.** The base must be `v2/main` by now (GitHub
+   retargets a stacked PR when the branch below it is deleted; check it).
+   `--match-head-commit` refuses if anything was pushed after the checks
+   passed:
 
    ```sh
    <GHW> gh pr merge <PR> --repo modelcontextprotocol/servers --merge \
      --match-head-commit <HEAD_SHA>
    ```
 
-5. **Close out** (`pr-flow` step 10, **After the merge**): close the issue as
+6. **Close out** (`pr-flow` step 10, **After the merge**): close the issue as
    completed, move its card to `Done`, remove the worktree and local branch.
-   Then start the next issue in the place it frees.
 
 A PR waiting its turn is left alone. Catching up all of them after every merge
 runs a gate and CI for each, and the next merge undoes it.
@@ -336,6 +443,11 @@ maintainer can make, a red gate or CI the worker could not fix, a Copilot loop
 that ended in silent rounds. Comment on its PR (or its issue, if it has no PR)
 with what is blocking it, leave its card where it is, and give its place to the
 next issue. Tell the maintainer when it happens, not only at the end.
+
+A parked issue must not hold up its tracker. The manager leaves its PR, and any
+stacked on it, out of the throwaway branch, and reports the tracker ready
+without them. Two PRs that still conflict after three turns of the loop are a
+question about the design: park the later one and ask.
 
 ### 6. Finish
 
@@ -354,6 +466,7 @@ release, are the maintainer's.
 ### If the session ends partway
 
 Nothing is lost, because the state is on GitHub: run the listing in step 1
-again. An issue `In Progress` or `In Review` with a branch or PR from the
+again. Rebuild a throwaway branch from scratch rather than trusting one that was
+left behind. An issue `In Progress` or `In Review` with a branch or PR from the
 earlier session is resumed from there, not started over. Ask the maintainer
 before taking over any that you cannot tell came from it.
