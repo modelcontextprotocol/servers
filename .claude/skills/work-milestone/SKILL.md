@@ -390,11 +390,13 @@ worktree, then remove the throwaway worktree and its branch.
 
 Only the coordinator merges, and never two at once: each merge moves `v2/main`
 under all the others. Take trackers in the order they report ready, and finish
-one before starting the next. Within it, follow the manager's merge order. For
+one before starting the next, unless it is sent back. Within it, follow the manager's merge order. For
 each PR:
 
-1. **Check that its head is the one reported.** If it moved, it was not in the
-   gate run that proved the tracker: send it back to the manager.
+1. **Check that every unmerged PR in the tracker still has the head reported**,
+   not only this one. The gate proved those heads together, so if any has moved,
+   the tracker is no longer ready: merge nothing more from it, and send it back
+   to its manager.
 
 2. **Catch up if `v2/main` has moved at all.** Run `pr-flow` step 10, **Catch
    up**, in the PR's worktree, whenever this prints anything:
@@ -408,12 +410,13 @@ each PR:
    `pr-flow` lets a PR skip this when what landed cannot interact with it. Here
    it is always done: with several PRs merging in a row, one gate run costs
    less than finding out which of them broke `v2/main`. A conflict or a red
-   gate here comes from another tracker's work, and goes back to the PR's
-   manager, whose worker fixes it.
+   gate here comes from another tracker's work. It goes back to the PR's
+   manager, whose worker fixes it, and **the tracker is no longer ready**: the
+   fix is new code that the other PRs were never tested with. A catch-up that
+   merges cleanly and passes the gate leaves it ready.
 
 3. **Wait for green CI on the head that will merge**, with one backgrounded
-   command (`pr-flow` step 10). If the catch-up needed a conflict resolved or a
-   fix, the PR changed, so it also needs another Copilot round first.
+   command (`pr-flow` step 10).
 
 4. **Check once more that `v2/main` has not moved** (the command above). If it
    has, go back to 2.
@@ -430,6 +433,11 @@ each PR:
 
 6. **Close out** (`pr-flow` step 10, **After the merge**): close the issue as
    completed, move its card to `Done`, remove the worktree and local branch.
+
+**A tracker sent back** goes through [step 4](#4-prove-the-tracker-together)
+again for the PRs it has left, on a new throwaway branch cut from the current
+`origin/v2/main`, which holds the ones already merged. A PR that changed
+converges again first. Meanwhile, merge from another tracker that is ready.
 
 A PR waiting its turn is left alone. Catching up all of them after every merge
 runs a gate and CI for each, and the next merge undoes it.
