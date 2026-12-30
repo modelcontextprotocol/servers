@@ -157,8 +157,9 @@ takes **one issue** from branch to converged review and never merges.
 ```sh
 MILESTONE=<vX.Y.Z>
 # Every open issue, filtered here: GitHub's search index can lag a milestone
-# that was only just set.
-gh api graphql --paginate --slurp -f query='query($endCursor:String){
+# that was only just set. Captured first: jq exits 0 on the empty output of a
+# failed call, which would read as a milestone with no work.
+OPEN=$(gh api graphql --paginate --slurp -f query='query($endCursor:String){
   repository(owner:"modelcontextprotocol",name:"servers"){
     issues(states:OPEN,first:100,after:$endCursor){
       pageInfo{hasNextPage endCursor}
@@ -168,8 +169,8 @@ gh api graphql --paginate --slurp -f query='query($endCursor:String){
         closedByPullRequestsReferences(first:10){nodes{number state}}
         projectItems(first:20){nodes{project{number owner{... on Organization{login}}}
           status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{name}}
-          priority:fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}}' \
-  | jq -r --arg m "$MILESTONE" 'def dash: if . == "" then "-" else . end;
+          priority:fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}}') \
+  && jq -r --arg m "$MILESTONE" 'def dash: if . == "" then "-" else . end;
     .[].data.repository.issues.nodes[]
     | select(.milestone.title == $m and .subIssues.totalCount == 0)
     | select(.title | test("^(Tracker: |Release v|\\[GHSA-)") | not)
@@ -180,7 +181,8 @@ gh api graphql --paginate --slurp -f query='query($endCursor:String){
        ([.assignees.nodes[].login] | join(",") | dash),
        ([.closedByPullRequestsReferences.nodes[] | select(.state == "OPEN")
          | "PR#\(.number)"] | join(",") | dash),
-       .title] | @tsv'
+       .title] | @tsv' <<<"$OPEN" \
+  || echo "LISTING FAILED: this says nothing about what is left" >&2
 ```
 
 That leaves out trackers, the release issue, and anything titled `[GHSA-`,
@@ -234,11 +236,40 @@ Progress**. Then start a background agent with a brief that holds:
 A worker that finds the issue wrong, already fixed, or in need of a decision
 stops and reports that instead of guessing.
 
-**GitHub's limits are per account, so all the workers share them.** Give each
-worker these too:
+**GitHub's limits are per account, so the workers and the coordinator share
+them.** Each one pacing itself is not enough, since they would still write at
+the same time. Before the first worker starts, make one wrapper that every
+GitHub write goes through:
 
-- One write at a time, a second apart, and after a refusal wait as `AGENTS.md`
-  **Pacing GitHub calls** says.
+```sh
+GHW=$(mktemp -d)/gh-write
+cat > "$GHW" <<'SH'
+#!/bin/sh
+# Runs one GitHub write at a time across every agent on this machine, then
+# waits 8 s before letting the next one go, which stays inside the limits in
+# AGENTS.md, "Pacing GitHub calls". The lock is the kernel's, so an agent that
+# is killed releases it.
+exec perl -MFcntl=:flock -e '
+  my $path = shift;
+  open(my $lock, ">>", $path) or die "cannot open $path: $!";
+  flock($lock, LOCK_EX) or die "cannot lock $path: $!";
+  my $rc = system(@ARGV);
+  sleep 8;
+  exit($rc == 0 ? 0 : (($rc >> 8) & 255) || 1);
+' "${TMPDIR:-/tmp}/servers-gh-write.lock" "$@"
+SH
+chmod +x "$GHW"; echo "$GHW"
+```
+
+The coordinator uses it for its own writes, and each worker's brief gives its
+path and these rules:
+
+- Put it in front of **every** `gh` command that writes, those in the other
+  skills' recipes included: `<GHW> gh pr comment …`,
+  `<GHW> gh api graphql -f query='mutation…'`. Reads and `git push` go without
+  it.
+- After a refusal, wait as `AGENTS.md` **Pacing GitHub calls** says, and look
+  before retrying.
 - Never list the board. Only the coordinator reads or writes it.
 - With more than 10 workers, poll for reviews and checks every 60 s, not 30.
 
@@ -283,7 +314,7 @@ converged PRs in the order they converged, and for each:
    pushed after the checks passed:
 
    ```sh
-   gh pr merge <PR> --repo modelcontextprotocol/servers --merge \
+   <GHW> gh pr merge <PR> --repo modelcontextprotocol/servers --merge \
      --match-head-commit <HEAD_SHA>
    ```
 
