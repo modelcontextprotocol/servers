@@ -230,9 +230,9 @@ places than trackers, start as many managers as there are places, taking the
 trackers with the highest Priorities first, and the others as places come free.
 Chores change several servers or repository-wide configuration, which interacts
 with the other trackers' work, so they run after the servers unless other work
-depends on them. **Guidance merges last of all**: it changes the rules and
-skills this session is following, and after that the session's own copy is
-stale (`AGENTS.md`, **Issue-driven work style**).
+depends on them. **Guidance merges last of all**, once nothing else is left to
+merge: it changes the rules and skills this session is following, so each of
+its merges can [end the session](#5-merge-one-at-a-time).
 
 **An issue with no tracker needs no manager.** The coordinator starts its worker
 directly, doing for it what [step 3](#3-the-manager-runs-its-workers) has a
@@ -456,6 +456,15 @@ one. For each PR:
 6. **Close out** (`pr-flow` step 10, **After the merge**): close the issue as
    completed, move its card to `Done`, remove the worktree and local branch.
 
+7. **Check that this session's instructions are still current**, from the
+   revision the session started at (`AGENTS.md`, **Issue-driven work style**;
+   the `SessionStart` hook printed the command). Any PR can change them, not
+   only a Guidance one. On `STALE` with work left, stop: merge nothing more,
+   let workers already running finish and report, and hand over. Tell the
+   maintainer which PRs have converged, their merge order, and what is
+   unfinished, and ask for `/work-milestone work` in a session started in a
+   fresh worktree, which [resumes from GitHub](#if-the-session-ends-partway).
+
 **A tracker sent back** goes through [step 4](#4-prove-the-tracker-together)
 again for the PRs it has left, on a new throwaway branch cut from the current
 `origin/v2/main`, which holds the ones already merged. A PR that changed
@@ -499,6 +508,7 @@ release, are the maintainer's.
 
 Nothing is lost, because the state is on GitHub: run the listing in step 1
 again. Rebuild a throwaway branch from scratch rather than trusting one that was
-left behind. An issue `In Progress` or `In Review` with a branch or PR from the
+left behind, and **prove every tracker with unmerged PRs again** before merging
+from it: a ready report does not outlive the session it was made to. An issue `In Progress` or `In Review` with a branch or PR from the
 earlier session is resumed from there, not started over. Ask the maintainer
 before taking over any that you cannot tell came from it.
