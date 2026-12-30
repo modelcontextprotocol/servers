@@ -1,6 +1,6 @@
 ---
 name: work-milestone
-description: "Run a milestone's weekly work: triage, closure review, approval and a tracker per server, then a manager agent per tracker whose workers open a PR for each issue, a machine-sized number at a time, merged once the tracker's PRs pass the gate together."
+description: "Run a milestone's weekly work: triage, closure review, approval and trackers, then a manager agent per tracker whose workers open a PR for each issue, a machine-sized number at a time, merged once the tracker's PRs pass the gate together."
 disable-model-invocation: true
 ---
 
@@ -105,22 +105,29 @@ An issue they do not approve stays in `Incoming` with no milestone. Point out a
 milestone that looks too full for its due date, and which Lows could move to
 the next one.
 
-### 4. A tracker per server
+### 4. Trackers
 
-Every server with an open issue of its own in the milestone gets one tracker,
-and those issues become its sub-issues. A server with a single issue still gets one; a
-server with none gets none. An issue with no `server-…` label, or with more
-than one, goes under `Tracker: Chores <milestone>`, which has no scope label:
-an issue can have only one parent, and one that spans servers belongs with the
-work that can affect any of them.
+Sort the milestone's open issues into groups, each issue into exactly one,
+taking the first row that fits:
+
+| Group | Holds | Extra label on its tracker |
+| --- | --- | --- |
+| **Guidance** | Work on how agents and maintainers work here: `AGENTS.md`, skills, their docs (the `agent guidance` label) | `agent guidance` |
+| **A server**, by name | Issues with that server's scope label and no other server's | `server-<name>` |
+| **Chores** | Everything else: dependencies, CI, scripts, releases, and an issue that spans several servers | None |
+
+**A group gets a tracker only when it holds more than one issue**, which then
+become the tracker's sub-issues. A group of one gets none: its issue is worked
+on its own, and a tracker would add a card that says nothing.
 
 Search for existing trackers first (`Tracker: … <milestone>`): an issue
-approved later joins the tracker that is already there. File a new one with
-`issue-create`:
+approved later joins the tracker that is already there, and a group that grows
+to two issues gets its tracker then. File a new one with `issue-create`:
 
-- **Title**: `Tracker: <Server> <milestone>`, with the server's display name:
-  Everything, Filesystem, Memory, Sequential Thinking, Fetch, Git, Time.
-- **Labels**: `v2`, `enhancement`, and the server's scope label.
+- **Title**: `Tracker: <Group> <milestone>`, with the group's display name:
+  Everything, Filesystem, Memory, Sequential Thinking, Fetch, Git, Time, Chores
+  or Guidance.
+- **Labels**: `v2`, `enhancement`, and the group's extra label.
 - **Milestone**: this one. **Status** `Todo`, **Priority** `Medium`.
 - **Body**:
 
@@ -133,6 +140,9 @@ approved later joins the tracker that is already there. File a new one with
 
   - #<N> <title>
   ```
+
+  For Chores and Guidance, name the work instead of a server: "Tracks the
+  repository maintenance work" or "Tracks the agent guidance work".
 
 Then link each issue. The list in the body is only text; the sub-issue link is
 what GitHub tracks, so an issue that joins or leaves the milestone changes both.
@@ -154,7 +164,7 @@ Three levels of agent, each with its own job:
 
 | | Does | Never |
 | --- | --- | --- |
-| **Coordinator** (this session) | Asks the maintainer, starts a manager per tracker, shares out the places, does **every merge** | Works an issue itself |
+| **Coordinator** (this session) | Asks the maintainer, starts a manager per tracker and a worker for each issue without one, shares out the places, does **every merge** | Works an issue itself |
 | **Manager**, one per tracker | Plans its tracker so its PRs do not conflict, starts and directs workers, proves the PRs work [together](#4-prove-the-tracker-together) | Writes the fixes, or merges into `v2/main` |
 | **Worker**, one per issue (or per stack of issues) | Takes its issue from branch to converged review, and fixes its own PR when it conflicts | Merges, touches the board, starts agents |
 
@@ -196,8 +206,9 @@ OPEN=$(gh api graphql --paginate --slurp -f query='query($endCursor:String){
   || echo "LISTING FAILED: this says nothing about what is left" >&2
 ```
 
-The first column is the issue's tracker. An issue with `T#none` joins one first
-(Part 1, [step 4](#4-a-tracker-per-server)).
+The first column is the issue's tracker. `T#none` is right only for an issue
+alone in its group; two or more of one group need their tracker first (Part 1,
+[step 4](#4-trackers)).
 
 The listing leaves out trackers, the release issue, and anything titled `[GHSA-`,
 which this skill does not handle. From what is listed:
@@ -217,8 +228,16 @@ Share the places out across the trackers: at least one each, never more than a
 tracker has issues, the rest to the trackers with the most work. With fewer
 places than trackers, start as many managers as there are places, taking the
 trackers with the highest Priorities first, and the others as places come free.
-A `Chores` tracker changes several servers or repository-wide configuration,
-which interacts with the other trackers' work, so its manager runs last, unless other work depends on it.
+Chores change several servers or repository-wide configuration, which interacts
+with the other trackers' work, so they run after the servers unless other work
+depends on them. **Guidance merges last of all**: it changes the rules and
+skills this session is following, and after that the session's own copy is
+stale (`AGENTS.md`, **Issue-driven work style**).
+
+**An issue with no tracker needs no manager.** The coordinator starts its worker
+directly, doing for it what [step 3](#3-the-manager-runs-its-workers) has a
+manager do, and it counts as one place. It has nothing to be proved together
+with, so it is ready to merge once its review has converged.
 
 An issue holds a place **from when its worker starts until its Copilot review
 has converged**, and again while its worker fixes a conflict. It does not hold
@@ -336,11 +355,11 @@ When every PR in the tracker has converged, the manager merges them all into a
 find conflicts: it is never pushed, never gets a PR, and nothing is fixed on it.
 
 ```sh
-# From the primary checkout. <server> names the tracker: git, filesystem, …
+# From the primary checkout. <group> names the tracker: git, chores, …
 git fetch origin
-git worktree add --no-track "../$(basename "$PWD")-together-<server>" \
-  -b throwaway/<milestone>-<server> origin/v2/main
-cd "../$(basename "$PWD")-together-<server>" && npm install
+git worktree add --no-track "../$(basename "$PWD")-together-<group>" \
+  -b throwaway/<milestone>-<group> origin/v2/main
+cd "../$(basename "$PWD")-together-<group>" && npm install
 
 # One PR at a time, in merge order.
 git merge --no-ff --no-edit origin/<PR branch> \
@@ -359,10 +378,11 @@ Then loop:
 2. **The workers of those PRs fix it on their own branches**, never here. Send
    each the conflict, the other PR's branch, and what the combined code must
    still do for both issues. Continue the original workers with `SendMessage` (load
-   it with `ToolSearch` if it is not listed), since they know the change; when two are involved, name the one that edits. Where both PRs must
-   change the same lines, the **later** in merge order merges the earlier one's
-   branch into its own and resolves it there, which stacks it: from then on it
-   merges after that PR.
+   it with `ToolSearch` if it is not listed), since they know the change; when
+   two are involved, name the one that edits. Where both PRs must change the
+   same lines, the **later** in merge order merges the earlier one's branch into
+   its own and resolves it there, which stacks it: from then on it merges after
+   that PR.
 3. **A fix is a change to the PR**, so its worker runs the gate, pushes, and
    takes the PR through Copilot again (`pr-flow` steps 4, 8 and 9).
 4. **Merge the changed PRs' new heads into the throwaway branch** and run the
@@ -390,8 +410,9 @@ worktree, then remove the throwaway worktree and its branch.
 
 Only the coordinator merges, and never two at once: each merge moves `v2/main`
 under all the others. Take trackers in the order they report ready, and finish
-one before starting the next, unless it is sent back. Within it, follow the manager's merge order. For
-each PR:
+one before starting the next, unless it is sent back. Within it, follow the
+manager's merge order. An issue with no tracker takes its turn as a tracker of
+one. For each PR:
 
 1. **Check that every unmerged PR in the tracker still has the head reported**,
    not only this one. The gate proved those heads together, so if any has moved,
@@ -411,7 +432,8 @@ each PR:
    it is always done: with several PRs merging in a row, one gate run costs
    less than finding out which of them broke `v2/main`. A conflict or a red
    gate here comes from another tracker's work. It goes back to the PR's
-   manager, whose worker fixes it, and **the tracker is no longer ready**: the
+   manager (or straight to its worker, with no tracker), who has it fixed, and
+   **the tracker is no longer ready**: the
    fix is new code that the other PRs were never tested with. A catch-up that
    merges cleanly and passes the gate leaves it ready.
 
