@@ -1,6 +1,6 @@
 ---
 name: work-milestone
-description: "Run a milestone's weekly work: triage, closure review, approval and trackers, then a manager agent per tracker whose workers open a PR for each issue, a machine-sized number at a time, merged once the tracker's PRs pass the gate together."
+description: "Run a milestone's weekly work: triage, closure review, approval and trackers, then a merged PR for each open issue in Priority order, a machine-sized number at a time. Issues that share a tracker go through a manager agent that proves their PRs together; an issue that stands alone is worked by itself."
 disable-model-invocation: true
 ---
 
@@ -160,18 +160,22 @@ moving it.
 
 ## Part 2 — Work the issues
 
-Three levels of agent, each with its own job:
+Issues are worked **in Priority order across the whole milestone**, whether they
+stand alone or share a tracker:
+
+- **An issue that stands alone** (no tracker, since nothing else in the
+  milestone is like it) is worked by itself: one worker, one PR, merged once
+  its review has converged and its CI is green.
+- **Issues that share a tracker** are worked in parallel under a manager, which
+  keeps their PRs from conflicting. **None of them merges until the manager has
+  shown that all of them pass the gate together.** Each is green alone long
+  before that, and green alone is how `v2/main` was broken before (#5569).
 
 | | Does | Never |
 | --- | --- | --- |
-| **Coordinator** (this session) | Asks the maintainer, starts a manager per tracker and a worker for each issue without one, shares out the places, does **every merge** | Works an issue itself |
-| **Manager**, one per tracker | Plans its tracker so its PRs do not conflict, starts and directs workers, proves the PRs work [together](#4-prove-the-tracker-together) | Writes the fixes, or merges into `v2/main` |
+| **Coordinator** (this session) | Asks the maintainer, decides which issue starts next, starts the managers and the workers of standalone issues, does **every merge** | Works an issue itself |
+| **Manager**, one per tracker | Plans its tracker so its PRs do not conflict, starts and directs its workers, proves the PRs work [together](#4-prove-the-tracker-together) | Writes the fixes, or merges into `v2/main` |
 | **Worker**, one per issue (or per stack of issues) | Takes its issue from branch to converged review, and fixes its own PR when it conflicts | Merges, touches the board, starts agents |
-
-Trackers are worked in parallel, since servers rarely share code. **None of a
-tracker's PRs merges until its manager has shown that all of them pass the gate
-together.** Each is green alone long before that, and green alone is how
-`v2/main` was broken before (#5569).
 
 ### 1. List the work
 
@@ -222,40 +226,52 @@ which this skill does not handle. From what is listed:
   and ask about all of them at once, before starting. Work the others
   meanwhile.
 
-### 2. Start a manager per tracker
+### 2. Start the work, by Priority
 
-Share the places out across the trackers: at least one each, never more than a
-tracker has issues, the rest to the trackers with the most work. With fewer
-places than trackers, start as many managers as there are places, taking the
-trackers with the highest Priorities first, and the others as places come free.
-Chores change several servers or repository-wide configuration, which interacts
-with the other trackers' work, so they run after the servers unless other work
-depends on them. **Guidance merges last of all**, once nothing else is left to
-merge: it changes the rules and skills this session is following, so each of
-its merges can [end the session](#5-merge-one-at-a-time).
+**Start a manager for each tracker**, to plan and nothing more yet. Planning
+holds no place. Each reports its plan: which issues are stacked, and on what.
 
-**An issue with no tracker needs no manager.** The coordinator starts its worker
-directly, doing for it what [step 3](#3-the-manager-runs-its-workers) has a
-manager do, and it counts as one place. It has nothing to be proved together
-with, so it is ready to merge once its review has converged.
+**Then keep one queue for the whole milestone**, standalone issues and tracker
+issues together:
+
+- Urgent first, then High, Medium and Low. Equal Priorities are spread across
+  servers, then taken oldest first.
+- An issue stacked on another waits for that one's review to converge, and the
+  one below it moves up to the higher of the two Priorities.
+
+Whenever a place is free, start the next issue in the queue: a worker of the
+coordinator's own for a standalone issue, or a message to the tracker's manager
+naming the issue to start. A tracker has no claim to a place: a Low in one
+waits while a Medium anywhere is still to start.
 
 An issue holds a place **from when its worker starts until its Copilot review
-has converged**, and again while its worker fixes a conflict. It does not hold
-one while it waits for the rest of its tracker, or a tracker with more issues
-than places could never finish. A manager keeps one place until it reports
-ready, for those fixes; the coordinator gives the others to another manager as
-they come free, by message.
+has converged**. It does not hold one while it waits for the rest of its
+tracker, or a tracker with more issues than places could never finish. A
+worker called back to fix a conflict takes the next free place, ahead of the
+queue, since finished work is waiting on it.
 
-Tell the maintainer the places and the managers, then start; it is information,
-not a question. Each manager is a background agent whose brief holds:
+**Guidance is worked by Priority like the rest, but merges last**, once nothing
+else is left to merge: it changes the rules and skills this session is
+following, so each of its merges can [end the
+session](#5-merge-one-at-a-time).
 
-- the tracker, its issues to work, and its number of places;
+**For a standalone issue the coordinator does what a manager would**: the card,
+the worker's brief and the check of its report, all in [step
+3](#3-the-manager-runs-its-workers). There is nothing to prove it together
+with, so step 4 does not apply.
+
+Tell the maintainer the number of places and the queue, then start; it is
+information, not a question. Each manager is a background agent whose brief
+holds:
+
+- the tracker and its issues to work, and that it plans first, then starts an
+  issue only when the coordinator names it;
 - "read `AGENTS.md` and the `work-milestone` and `pr-flow` skills in full; you
   are the manager in Part 2, steps 3 and 4";
 - the maintainer's answers, and the scope settled in triage;
 - the write wrapper below, and its rules;
-- what to report: [ready](#4-prove-the-tracker-together), or what is stopping
-  it.
+- what to report: its plan, each issue whose review has converged (which frees
+  a place), [ready](#4-prove-the-tracker-together), or what is stopping it.
 
 **GitHub's limits are per account, so every agent in the run shares
 them.** Each one pacing itself is not enough, since they would still write at
@@ -298,7 +314,7 @@ path and these rules, and the manager passes them to its workers:
 
 ### 3. The manager runs its workers
 
-**Plan before starting any.** Read every issue in the tracker, comments
+**Plan first.** Read every issue in the tracker, comments
 included, and the code each will change, and settle for each one the files and
 functions it touches. Then:
 
@@ -315,10 +331,10 @@ functions it touches. Then:
 - **A shared file with room for both** (a README, a test file) is fine in
   parallel. Tell each worker which part is its own.
 
-Highest Priority goes first where the plan leaves a choice. The plan also fixes
-the **merge order**: a stack from the bottom up, then the rest by Priority.
+The plan also fixes the **merge order**: a stack from the bottom up, then the
+rest by Priority. Report the plan to the coordinator.
 
-For each issue, assign it and move its card to **In Progress**, then start its
+For each issue the coordinator names, assign it and move its card to **In Progress**, then start its
 worker with a brief that holds:
 
 - the issue number, and "read it in full, comments included";
@@ -409,13 +425,14 @@ worktree, then remove the throwaway worktree and its branch.
 ### 5. Merge, one at a time
 
 Only the coordinator merges, and never two at once: each merge moves `v2/main`
-under all the others. Take trackers in the order they report ready, and finish
-one before starting the next, unless it is sent back. Within it, follow the
-manager's merge order. An issue with no tracker takes its turn as a tracker of
-one. For each PR:
+under all the others. A standalone PR is ready once it has converged, a tracker
+once its manager reports it. When several are ready, take the highest Priority
+first (a tracker counts as its highest unmerged issue). Finish a tracker before
+starting anything else, unless it is sent back, and follow its manager's merge
+order. For each PR:
 
 1. **Check that every unmerged PR in the tracker still has the head reported**,
-   not only this one. The gate proved those heads together, so if any has moved,
+   not only this one (for a standalone PR, just its own). The gate proved those heads together, so if any has moved,
    the tracker is no longer ready: merge nothing more from it, and send it back
    to its manager.
 

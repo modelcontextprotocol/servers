@@ -135,9 +135,10 @@ a machine-wide lease (`scripts/gate-lease.mjs`) and queues rather than racing;
 a machine with cores to spare can grant more than one slot.
 
 A whole milestone can be worked from one session instead: `/work-milestone`
-gives each tracker to a manager agent, whose own agents work its issues in
-parallel, as many at a time as the machine is set for. A tracker's PRs merge,
-one by one, only after they have passed the gate together on a throwaway branch.
+works its issues in Priority order, as many at a time as the machine is set
+for. An issue that stands alone gets an agent of its own. Issues that share a
+tracker go through a manager agent, and their PRs merge only after they have
+passed the gate together on a throwaway branch.
 
 ## The quality gate
 
