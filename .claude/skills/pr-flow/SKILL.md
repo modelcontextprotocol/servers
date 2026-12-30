@@ -421,6 +421,8 @@ the PR shows why the loop ended.
 ## 10. Merge and close out
 
 Merging is a maintainer's decision. Do not merge on your own initiative.
+A maintainer who starts `/work-milestone` on a milestone's issues has made it for
+the PRs that run opens, under that skill's conditions.
 
 ### Before the merge: catch up if `v2/main` moved
 
