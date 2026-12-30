@@ -108,13 +108,14 @@ the next one.
 ### 4. Trackers
 
 Sort the milestone's open issues into groups, each issue into exactly one,
-taking the first row that fits:
+taking the first row that fits. The `Release vX.Y.Z` issue joins none: it stays
+open until the release is published, and would hold its tracker open with it.
 
 | Group | Holds | Extra label on its tracker |
 | --- | --- | --- |
 | **Guidance** | Work on how agents and maintainers work here: `AGENTS.md`, skills, their docs (the `agent guidance` label) | `agent guidance` |
 | **A server**, by name | Issues with that server's scope label and no other server's | `server-<name>` |
-| **Chores** | Everything else: dependencies, CI, scripts, releases, and an issue that spans several servers | None |
+| **Chores** | Everything else: dependencies, CI, scripts, release tooling, and an issue that spans several servers | None |
 
 **A group gets a tracker only when it holds more than one issue**, which then
 become the tracker's sub-issues. A group of one gets none: its issue is worked
@@ -431,8 +432,9 @@ first (a tracker counts as its highest unmerged issue). Finish a tracker before
 starting anything else, unless it is sent back, and follow its manager's merge
 order. For each PR:
 
-1. **Check that every unmerged PR in the tracker still has the head reported**,
-   not only this one (for a standalone PR, just its own). The gate proved those heads together, so if any has moved,
+1. **Check that every unmerged PR in the ready report still has the head
+   reported**, not only this one (for a standalone PR, just its own). A parked
+   PR is not in the report, so it holds nothing up. The gate proved those heads together, so if any has moved,
    the tracker is no longer ready: merge nothing more from it, and send it back
    to its manager.
 
