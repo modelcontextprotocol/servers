@@ -189,8 +189,8 @@ the request was user initiated (via a prompt). Every redirect hop of a tool fetc
 the host it leads to, the same way as the requested URL. A path is matched against the rules as it is spelled, as an
 origin typically resolves it (`%2F` and `%2E` decoded, repeated slashes merged, `.` and `..` segments removed), as an
 origin with Windows path semantics resolves it (the same, with a backslash or `%5C` also read as a separator, both with
-each segment as it is and with the trailing dots, trailing spaces and default NTFS stream suffix, such as `::$DATA`,
-that Windows ignores dropped from it), and as a servlet container resolves it (the same, with a `;` parameter dropped
+each segment as it is and with any trailing dots, trailing spaces and default NTFS stream suffix, such as `::$DATA`,
+dropped from it, since Windows or software on it may ignore them), and as a servlet container resolves it (the same, with a `;` parameter dropped
 from each segment). The fetch is refused if any of these is disallowed, so `//private`, `/x/../private`,
 `/x%5C..%5Cprivate` or `/x/..;/private` cannot get past `Disallow: /private`, nor `/private./page` past
 `Disallow: /private/`.

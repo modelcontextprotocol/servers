@@ -592,7 +592,8 @@ async def test_robots_disallow_matches_each_resolution_on_its_own(
 @pytest.mark.parametrize(
     ("rule", "path"),
     [
-        # Windows drops trailing dots and spaces from a name...
+        # Windows, or software on it, drops trailing dots and spaces from a
+        # name...
         ("/private/", "/private./page"),
         ("/private/", "/private%2e/page"),
         ("/private/", "/private%20/page"),
@@ -610,7 +611,16 @@ async def test_robots_disallow_matches_each_resolution_on_its_own(
         # Together with the separators and dot segments it also resolves.
         ("/private/", "/x%5c..%5cprivate.%5cpage"),
         ("/private/", "/x/..%20/private./page"),
-        # Escapes and other characters in a trimmed name still match.
+        # Dot segments are resolved before a name is trimmed to nothing.
+        ("/private/", "/private./...%5c..%5cpage"),
+        ("/private/", "/private./.../%2e%2e/page"),
+        ("/private/", "/private./%20/%2e%2e/page"),
+        ("/private/", "/private./x/..%20/%2e%2e/page"),
+        # Escapes and other characters in a trimmed name still match, and so
+        # does a "%" that starts no escape.
+        ("/100%/", "/100%./page"),
+        ("/%zz/", "/%zz./page"),
+        ("/100%25/", "/100%25./page"),
         ("/pri%20v%C3%A4te/", "/pri%20v%C3%A4te./page"),
         # A rule naming the dot is matched by the untrimmed spelling.
         ("/a./", "/x%5c..%5ca./page"),

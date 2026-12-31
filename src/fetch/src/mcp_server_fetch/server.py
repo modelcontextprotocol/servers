@@ -865,20 +865,27 @@ def _remove_dot_segments(path: str) -> str:
     return "/" + "/".join(resolved) + trailing
 
 
+# One byte of a path as it is spelled: an escape, or a byte on its own.
+_SPELLED_BYTE = re.compile(rb"%[0-9a-f]{2}|.", re.IGNORECASE | re.DOTALL)
+
+
 def _windows_file_name(segment: str) -> str:
     """The name of the file that Windows opens for a path ``segment``.
 
     Trailing dots and spaces are dropped, and so is a suffix naming the
     default stream, in whatever mix of escapes they are spelled. Windows keeps
     some of these (a space before a separator, for one), but software on it
-    differs, and dropping one too many only adds a refusal. A segment with
-    none of them is returned as it is.
+    differs. What is left keeps its spelling. The caller resolves real dot
+    segments first, so that a name trimmed to nothing cannot shift them.
     """
     name = unquote_to_bytes(segment)
     if name.rstrip(b" ") in (b".", b".."):
         return name.rstrip(b" ").decode("ascii")
     trimmed = _DEFAULT_STREAM.sub(b"", name.rstrip(b". ")).rstrip(b". ")
-    return segment if trimmed == name else quote(trimmed, safe="")
+    if trimmed == name:
+        return segment
+    spelled = _SPELLED_BYTE.findall(segment.encode())
+    return b"".join(spelled[: len(trimmed)]).decode()
 
 
 def _resolved_path_url(
@@ -913,6 +920,8 @@ def _resolved_path_url(
     if drop_parameters:
         path = "/".join(segment.split(";", 1)[0] for segment in path.split("/"))
     if windows_file_names:
+        # Windows resolves dot segments before it trims names.
+        path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
         path = "/".join(_windows_file_name(segment) for segment in path.split("/"))
     path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
     return urlunsplit(parts._replace(path=path))
