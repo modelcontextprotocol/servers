@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 import git
-from git.exc import BadName
+from git.exc import BadName, UnmergedEntriesError
 from gitdb.exc import ODBError
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
@@ -381,19 +381,47 @@ def _has_staged_changes(repo: git.Repo) -> bool:
 
     Mirrors `git commit`, which refuses to create an empty commit unless
     --allow-empty is given, but permits one while a merge is in progress.
+
+    Git compares the index itself, because GitPython cannot read one that
+    holds a path that is not valid UTF-8: its diff comes back empty (#6014).
+    On an unborn branch git compares with the empty tree. As in `git commit`,
+    a submodule's staged commit counts whatever `submodule.<name>.ignore` or
+    `diff.ignoreSubmodules` says.
     """
     if (Path(repo.git_dir) / "MERGE_HEAD").exists():
         return True
-    if not repo.head.is_valid():
-        # Unborn branch: the first commit, so anything in the index counts.
-        return bool(repo.index.entries)
-    return bool(repo.index.diff(repo.head.commit))
+    try:
+        repo.git.diff(*_DIFF_FLAGS, "--ignore-submodules=none", "--cached", "--quiet")
+    except git.GitCommandError as e:
+        # --quiet exits 1 for a difference, and higher for a failure.
+        if e.status == 1:
+            return True
+        raise
+    return False
+
+
+def _write_index_tree(repo: git.Repo) -> str:
+    """Write the index as a tree object, and return the tree's hash.
+
+    The part of GitPython's `index.commit()` that reads the index, done by git
+    because GitPython decodes every path in it as strict UTF-8 (#6014).
+    Two of its behaviors are kept: `--missing-ok`, since it does not check that
+    the objects the index names are there, and no hook runs. Without
+    `core.hooksPath` git would run `post-index-change`, because write-tree also
+    caches the hashes of the trees it wrote in the index.
+    """
+    # Git would refuse unmerged entries too, but names their paths as raw
+    # bytes; `_git_text` returns them in a form that can reach the client.
+    unmerged = _git_text(repo, "ls_files", "--unmerged", "-z")
+    if unmerged:
+        raise UnmergedEntriesError(unmerged.split("\0", 1)[0])
+    return repo.git(c="core.hooksPath=/dev/null").write_tree("--missing-ok")
 
 
 def _commit_date(repo: git.Repo, role: str) -> str | None:
     """`GIT_<role>_DATE`, as git itself reads it (#5690); None when unset.
 
-    GitPython's `index.commit()` parses these variables with its own
+    GitPython's `Commit.create_from_tree()` parses these variables with its own
     `parse_date()`, which rejects formats `git commit` accepts (ISO-8601 with
     `Z`, `+02:00` or `-0500` offsets, fractional seconds). `git var` parses
     them with git's own date parser, so every format and every rejection
@@ -431,8 +459,8 @@ def git_commit(repo: git.Repo, message: str) -> str:
             "was changed. Conclude the merge with `git commit`, which "
             "reapplies the autostash."
         )
-    # repo.index.commit() writes a tree unconditionally, so without this check
-    # a caller that forgot to stage gets a hash back for an empty commit and no
+    # A tree is written whatever the index holds, so without this check a
+    # caller that forgot to stage gets a hash back for an empty commit and no
     # way to tell it apart from a real one.
     if not _has_staged_changes(repo):
         raise ValueError(
@@ -441,32 +469,30 @@ def git_commit(repo: git.Repo, message: str) -> str:
         )
     author_date = _commit_date(repo, "AUTHOR")
     commit_date = _commit_date(repo, "COMMITTER")
-    if merge_head.exists():
-        # Conclude the merge as `git commit` does: HEAD plus every MERGE_HEAD
-        # commit as parents, then clear the merge state. index.commit() alone
-        # records only HEAD and leaves the repository mid-merge.
+    # None makes HEAD the only parent, or none on an unborn branch. A merge is
+    # concluded as `git commit` does: HEAD plus every MERGE_HEAD commit as
+    # parents, then the merge state cleared.
+    merging = merge_head.exists()
+    parents = None
+    if merging:
         parents = [repo.head.commit] + [
             repo.commit(sha) for sha in merge_head.read_text().split()
         ]
-        commit = repo.index.commit(
-            message,
-            parent_commits=parents,
-            skip_hooks=True,
-            author_date=author_date,
-            commit_date=commit_date,
-        )
+    # What repo.index.commit(skip_hooks=True) does, except that git writes the
+    # tree (#6014). It runs no commit hook; whether git_commit should, as
+    # `git commit` does, is a separate decision from #5839.
+    commit = git.Commit.create_from_tree(
+        repo,
+        _write_index_tree(repo),
+        message,
+        parent_commits=parents,
+        head=True,
+        author_date=author_date,
+        commit_date=commit_date,
+    )
+    if merging:
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
-    else:
-        # skip_hooks: GitPython would run the repository's commit hooks
-        # itself; git_commit has never run them, and whether it should, as
-        # `git commit` does, is a separate decision from #5839.
-        commit = repo.index.commit(
-            message,
-            skip_hooks=True,
-            author_date=author_date,
-            commit_date=commit_date,
-        )
     return f"Changes committed successfully with hash {commit.hexsha}"
 
 

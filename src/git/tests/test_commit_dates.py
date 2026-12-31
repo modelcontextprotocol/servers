@@ -1,6 +1,6 @@
 """How `git_commit` reads `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` (#5690).
 
-GitPython's `index.commit()` parses these variables with its own
+GitPython parses these variables with its own
 `parse_date()`, which rejected ISO-8601 forms `git commit` accepts, so a
 server started with `GIT_AUTHOR_DATE=2026-01-01T00:00:00Z` failed every
 commit. `git_commit` now has git parse them (`git var`), so these tests drive

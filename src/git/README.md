@@ -72,6 +72,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `message` (string): Commit message
    - Returns: Confirmation with new commit hash; an error if nothing is staged (as `git commit` without `--allow-empty`), except while a merge is in progress (`MERGE_HEAD` present), where git also allows an empty commit. While a merge is in progress the commit concludes it: its parents are `HEAD` and every `MERGE_HEAD` commit, and the merge state is cleared
+   - A staged file whose name is not valid UTF-8 is committed like any other. A file added with `git add --intent-to-add` has no staged content, so it is left out of the commit, as under `git commit`
    - Refuses to conclude a merge that has an autostash (`.git/MERGE_AUTOSTASH`, left by `git merge --autostash`), and changes nothing: it does not reapply the stashed changes, so conclude that merge with `git commit`, which does
 
 7. `git_add`
@@ -228,7 +229,7 @@ The server runs Git in a repository the way you would run it yourself (see [Secu
 - Diffs pass `--no-ext-diff` and `--no-textconv`, so a diff is Git's own patch of the stored content, not what `diff.external`, `diff.<driver>.command` or a `diff.<driver>.textconv` filter would print.
 - `git_status`, `git_diff_unstaged`, `git_diff` and `git_diff_summary` (except with scope `staged`) pass `--ignore-submodules=dirty`, and `status.submoduleSummary` is `false` and `diff.submodule` is `short` (through `GIT_CONFIG_COUNT`), so a submodule is reported by its commit alone: one whose checked-out commit moved is still reported, as a `Subproject commit` line in a diff, but changes inside one are not, so run the tool on the submodule's path to see them.
 - `core.pager` is `cat`; `submodule.recurse` and `merge.autoStash` are `false`, so `git_checkout` and `git_merge` do not carry into submodules or stash local changes behind the tool's back; `git_merge` also empties the target branch's `branch.<name>.mergeOptions`, so it cannot add a strategy of its own. `git_merge` also passes `--no-gpg-sign`, `--no-verify-signatures` and `--no-log`, so a merge never waits on a signing prompt the model cannot answer and its message is the one line the tool writes.
-- `git_commit` skips the hooks GitPython would run itself (`pre-commit`, `commit-msg`, `post-commit`), as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
+- `git_commit` runs no hooks and signs nothing, whatever `commit.gpgSign` says, as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
 
 Git older than 2.31 ignores `GIT_CONFIG_COUNT`, so there the repository's own values of those settings apply. Git LFS files check out as their content, as under `git checkout`, and a partial clone fetches a missing object from its promisor remote as Git does.
 
