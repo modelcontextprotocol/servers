@@ -618,10 +618,11 @@ def git_create_branch(
     # GitPython's create_head accepts a name that already points at the base
     # commit, so check first rather than report a branch that was not created.
     # Compare names: `in repo.heads` also matches IterableList attributes
-    # such as "append".
-    if any(head.name == branch_name for head in repo.heads):
+    # such as "append". Heads are named without "refs/heads/", so compare the
+    # short name (#6043).
+    if any(head.name == short_name for head in repo.heads):
         raise ValueError(
-            f"Cannot create branch '{branch_name}': refs/heads/{branch_name} already exists"
+            f"Cannot create branch '{branch_name}': refs/heads/{short_name} already exists"
         )
     repo.create_head(branch_name, base)
     return f"Created branch '{branch_name}' from {base_label}"

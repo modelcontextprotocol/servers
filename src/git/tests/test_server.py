@@ -798,6 +798,36 @@ def test_git_create_branch_from_sha_keeps_existing_branch_check(test_repository)
         git_create_branch(test_repository, "taken", sha)
 
 
+@pytest.mark.parametrize("name", ["taken", "refs/heads/taken"])
+@pytest.mark.parametrize("base", [None, "HEAD~1"])
+def test_git_create_branch_refuses_existing_branch(test_repository, name, base):
+    # #6043. create_head accepts an existing branch that is already at the base
+    # and raises a bare OSError for one that is not, so try both.
+    test_repository.index.commit("second")
+    test_repository.git.branch("taken")
+    taken = test_repository.commit("refs/heads/taken")
+
+    with pytest.raises(ValueError) as error:
+        git_create_branch(test_repository, name, base)
+
+    assert (
+        str(error.value)
+        == f"Cannot create branch '{name}': refs/heads/taken already exists"
+    )
+    assert test_repository.commit("refs/heads/taken") == taken
+
+
+def test_git_create_branch_prefixed_name_beside_nested_branch(test_repository):
+    # git allows a branch named "refs/heads/x", which is not the branch "x"
+    # that the full ref path "refs/heads/x" names.
+    test_repository.git.update_ref("refs/heads/refs/heads/x", "HEAD")
+
+    result = git_create_branch(test_repository, "refs/heads/x")
+
+    assert result.startswith("Created branch 'refs/heads/x' from ")
+    assert {"x", "refs/heads/x"} <= {head.name for head in test_repository.heads}
+
+
 def test_git_show(test_repository):
     file_path = Path(test_repository.working_dir) / "show_test.txt"
     file_path.write_text("show content")
