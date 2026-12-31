@@ -20,6 +20,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from unittest import mock
 
 import git
 import pytest
@@ -29,6 +30,7 @@ from mcp.types import INVALID_PARAMS
 from test_eras import ERAS
 from test_eras import connect as connect_era
 
+from mcp_server_git import server
 from mcp_server_git.server import _withheld_helper_addresses, redact_urls_in
 
 SECRET = "PROBETOKEN123"
@@ -419,3 +421,45 @@ def test_remote_named_only_by_the_partial_clone_extension_is_resolved(
     (legacy / "legacy").write_text(f"URL: http::{SECRET}@host/r.git\n")
     repo.git.config("extensions.partialClone", named)
     assert _withheld_helper_addresses([repo]) == [f"{SECRET}@host/r.git"]
+
+
+@pytest.mark.parametrize("key", ["promisor", "partialCloneFilter"])
+def test_either_promisor_key_makes_a_remote_resolved(repo: git.Repo, key: str):
+    # The remote is in a legacy file, so only resolving it by name finds it.
+    legacy = Path(repo.git_dir) / "remotes"
+    legacy.mkdir(exist_ok=True)
+    (legacy / "legacy").write_text(f"URL: http::{SECRET}@host/r.git\n")
+    value = {"promisor": "true", "partialCloneFilter": "blob:none"}[key]
+    repo.git.config(f"remote.legacy.{key}", value)
+    with mock.patch.object(server, "_listed_urls", return_value=[]):
+        assert _withheld_helper_addresses([repo]) == [f"{SECRET}@host/r.git"]
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "command"),
+    [("insteadOf", "fetch origin"), ("pushInsteadOf", "push origin HEAD")],
+    ids=["fetch", "push"],
+)
+async def test_helper_address_in_a_failed_hook_is_redacted(
+    repo: git.Repo, refused_port: int, rewrite: str, command: str
+):
+    # A hook can contact a remote that is no promisor, and git reports what the
+    # hook printed when it fails.
+    repo.git.config(f"url.http::.{rewrite}", "alias:")
+    repo.git.remote("add", "origin", f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git")
+    repo.git.branch("other")
+    hook = Path(repo.git_dir) / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ngit {command} || exit 1\n")
+    hook.chmod(0o755)
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_checkout",
+                {"repo_path": str(repo.working_dir), "branch_name": "other"},
+            )
+        )
+    text = result["content"][0]["text"]
+    assert result["isError"] is True
+    assert "<redacted>" in text
+    assert SECRET not in text

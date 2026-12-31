@@ -1350,9 +1350,9 @@ _PROMISOR_KEYS = (
 def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
     """The URL git resolves for each remote a lazy fetch in `repo` can use.
 
-    A lazy fetch is the only thing here that contacts a remote, so only its
-    promisor remotes are resolved. Only git knows the URL: an `insteadOf` base
-    is joined to the rest of the remote's own URL, a remote can be defined in a
+    `git remote -v` (`_listed_urls`) misses some of these, so each promisor
+    remote is resolved by name. Only git knows the URL: an `insteadOf` base is
+    joined to the rest of the remote's own URL, a remote can be defined in a
     legacy `.git/remotes/<name>` or `.git/branches/<name>` file, which `git
     config` does not read, and `extensions.partialClone` can hold a URL in
     place of a name. `ls-remote --get-url` answers for all of these, and for a
@@ -1385,6 +1385,19 @@ def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
     ]
 
 
+def _listed_urls(repo: git.Repo) -> list[str]:
+    """Every fetch and push URL `git remote -v` lists, as git resolves it.
+
+    A hook or filter that git runs can fetch from or push to any remote, and
+    its stderr is in the error when it fails. One command covers them all, so
+    the cost does not grow with the number of remotes. The URL follows the
+    last tab, since a remote's name can hold one.
+    """
+    listed = repo.git.remote("-v", with_exceptions=False).split("\n")
+    entries = (_REMOTE_ENTRY.match(line.rpartition("\t")[2]) for line in listed)
+    return [entry["url"] for entry in entries if entry is not None]
+
+
 def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     """The remote-helper addresses `git_remote` withholds whole, in `repos`.
 
@@ -1393,15 +1406,15 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     an `ext::` command line). git quotes such an address without its
     `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
     the text marks it as a URL. So the address is taken from the URL git
-    resolves for a lazy fetch (`_lazy_fetch_urls`) and from the repository's
-    own configuration, from every value and `insteadOf` base `git remote -v`
+    resolves (`_lazy_fetch_urls`, `_listed_urls`) and from the repository's own
+    configuration, from every value and `insteadOf` base `git remote -v`
     builds a URL from, and found in the text literally, whatever git's
     wording or locale. Longest first, so one address inside another is never
     left half shown.
     """
     addresses: set[str] = set()
     for repo in repos:
-        urls = _lazy_fetch_urls(repo)
+        urls = _lazy_fetch_urls(repo) + _listed_urls(repo)
         entries = repo.git.config(
             "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
         )
