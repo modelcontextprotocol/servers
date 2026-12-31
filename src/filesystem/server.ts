@@ -68,9 +68,38 @@ import { SERVER_VERSION } from "./version.js";
 // keyword ever appears under it.
 const JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema";
 
-/** A tool's input or output shape as an object schema declaring 2020-12. */
-function jsonSchema2020<Shape extends z.ZodRawShape>(shape: Shape) {
+/** A tool's output shape as an object schema declaring 2020-12. */
+function outputSchema2020<Shape extends z.ZodRawShape>(shape: Shape) {
   return z.object(shape).meta({ $schema: JSON_SCHEMA_DIALECT });
+}
+
+/**
+ * An object of arguments that refuses a name `shape` does not declare (#6045).
+ * z.object() drops such a name instead, so `dry_run: true` left `dryRun` at its
+ * default and edit_file made the edit the caller had asked only to preview. The
+ * error lists the names that are accepted, because a caller told only that its
+ * name is wrong can retry without it, which makes the real edit. It never
+ * guesses which one was meant.
+ */
+function strictArgs<Shape extends z.ZodRawShape>(shape: Shape) {
+  const accepted = Object.keys(shape).join(", ") || "none";
+  return z.strictObject(shape, {
+    error: (issue) => {
+      // Undefined leaves every other issue to zod's own message.
+      if (issue.code !== "unrecognized_keys") return undefined;
+      const names = issue.keys.map((key) => JSON.stringify(key)).join(", ");
+      return `Unrecognized argument${issue.keys.length === 1 ? "" : "s"} ${names} (accepted: ${accepted})`;
+    },
+  });
+}
+
+/**
+ * A tool's input shape as a strict object schema declaring 2020-12. The SDK
+ * validates a call against it before the handler runs, so a refused call has
+ * touched nothing. Every tool's inputSchema is built here.
+ */
+function inputSchema2020<Shape extends z.ZodRawShape>(shape: Shape) {
+  return strictArgs(shape).meta({ $schema: JSON_SCHEMA_DIALECT });
 }
 
 // How every path argument is resolved, appended to its description: a model
@@ -192,7 +221,7 @@ const AppendFileArgsSchema = z.object({
     ),
 });
 
-const EditOperation = z.object({
+const EditOperation = strictArgs({
   oldText: z
     .string()
     .describe(
@@ -507,8 +536,8 @@ export function createServer(
       title: "Read File (Deprecated)",
       description:
         "Read the complete contents of a file as UTF-8 text. DEPRECATED: Use read_text_file instead.",
-      inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(ReadTextFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -536,8 +565,8 @@ export function createServer(
         `A file over ${formatSize(MAX_TEXT_READ_BYTES)} is not read whole: use 'head' or 'tail'. ` +
         "Without them, a file with a NUL byte near its start is refused as binary. " +
         "Only works within allowed directories.",
-      inputSchema: jsonSchema2020(ReadTextFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(ReadTextFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -561,8 +590,8 @@ export function createServer(
         `A file over ${formatSize(MAX_MEDIA_READ_BYTES)} is refused. ` +
         "To read a UTF-8 text file as text, use read_text_file. " +
         "Only works within allowed directories.",
-      inputSchema: jsonSchema2020(ReadMediaFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({
+      inputSchema: inputSchema2020(ReadMediaFileArgsSchema.shape),
+      outputSchema: outputSchema2020({
         content: z.array(
           z.union([
             z.object({
@@ -635,8 +664,8 @@ export function createServer(
         "path as a reference. Failed reads for individual files won't stop " +
         `the entire operation. One call returns at most ${formatSize(MAX_TEXT_READ_BYTES)} of files: ` +
         "a file that does not fit is reported as an error, as is a binary file. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(ReadMultipleFilesArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(ReadMultipleFilesArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -687,8 +716,8 @@ export function createServer(
         "Create a new file or completely overwrite an existing file with new content. " +
         "Use with caution as it will overwrite existing files without warning. " +
         "Handles text content with proper encoding. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(WriteFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(WriteFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -721,8 +750,8 @@ export function createServer(
         "The existing content is never changed or replaced. The text is appended exactly " +
         "as given, with no newline added before or after it, so end it with a newline " +
         "if the next append should start on a new line. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(AppendFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(AppendFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: false,
@@ -760,10 +789,11 @@ export function createServer(
         "Whitespace inside a line must match. If any edit has no match, nothing is " +
         "written and the error shows the closest lines of the file, numbered, to " +
         "copy oldText from. The file must be valid UTF-8 text: any other is refused " +
-        "and left unchanged. Returns a git-style diff showing the changes made. " +
+        "and left unchanged. Returns a git-style diff of the changes, after a line " +
+        "saying whether they were applied or, with dryRun, only previewed. " +
         "Only works within allowed directories.",
-      inputSchema: jsonSchema2020(EditFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(EditFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: false,
@@ -778,12 +808,19 @@ export function createServer(
         "write",
         readOnlyDirectories,
       );
-      const result = await applyFileEdits(
+      const diff = await applyFileEdits(
         validPath,
         args.edits,
         args.dryRun,
         readOnlyDirectories,
       );
+      // A preview's diff is the same as a real edit's, so the result says
+      // which one this was (#6045).
+      const result =
+        (args.dryRun
+          ? "Dry run: the file was not changed. The edits would make these changes:"
+          : "Applied: the file was edited. The edits made these changes:") +
+        `\n\n${diff}`;
       return {
         content: [{ type: "text" as const, text: result }],
         structuredContent: { content: result },
@@ -800,8 +837,8 @@ export function createServer(
         "nested directories in one operation. If the directory already exists, " +
         "this operation will succeed silently. Perfect for setting up directory " +
         "structures for projects or ensuring required paths exist. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(CreateDirectoryArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(CreateDirectoryArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -836,8 +873,8 @@ export function createServer(
         "recursive view use directory_tree. Returns one line per entry. A symlink is marked " +
         "[DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. " +
         "Only works within allowed directories.",
-      inputSchema: jsonSchema2020(ListDirectoryArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(ListDirectoryArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -884,8 +921,8 @@ export function createServer(
         "list_directory, which returns less text. Returns one line per entry, followed by " +
         "the totals. A symlink is marked [DIR] when it leads to a directory within the " +
         "allowed directories, [FILE] otherwise. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(ListDirectoryWithSizesArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(ListDirectoryWithSizesArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1000,8 +1037,8 @@ export function createServer(
           ? "The output is compact JSON, without indentation or line breaks. "
           : "The output is formatted with 2-space indentation for readability. ") +
         "Only works within allowed directories.",
-      inputSchema: jsonSchema2020(DirectoryTreeArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(DirectoryTreeArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1093,8 +1130,8 @@ export function createServer(
         "operation will fail. Works across different directories and can be used " +
         "for simple renaming within the same directory. A source that is itself a symbolic " +
         "link is refused. Both source and destination must be within allowed directories.",
-      inputSchema: jsonSchema2020(MoveFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(MoveFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: false,
@@ -1134,8 +1171,8 @@ export function createServer(
         "Copies one regular file, keeping its permissions and modification time; directories " +
         "are not copied. If the destination exists, the operation will fail: it never " +
         "overwrites. Both source and destination must be within allowed directories.",
-      inputSchema: jsonSchema2020(CopyFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(CopyFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -1207,8 +1244,8 @@ export function createServer(
         "cannot ask the user, the delete is refused unless the server was started to allow it. " +
         "Refuses a directory (use delete_directory) and a symbolic link, whose target is never " +
         "deleted. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(DeleteFileArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(DeleteFileArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -1229,8 +1266,8 @@ export function createServer(
         "first, and anything but a confirmation deletes nothing. If the client cannot ask the " +
         "user, the delete is refused unless the server was started to allow it. An allowed " +
         "directory itself and a symbolic link are refused. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(DeleteDirectoryArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(DeleteDirectoryArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
@@ -1251,8 +1288,8 @@ export function createServer(
         "Use '*.ext' to match entries directly under 'path', and '**/*.ext' or '**/name' to match at any depth. " +
         "Returns full paths to all matching items. Great for finding files when you don't know their exact location. " +
         "Only searches within allowed directories.",
-      inputSchema: jsonSchema2020(SearchFilesArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(SearchFilesArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1322,8 +1359,8 @@ export function createServer(
         "information including size, creation time, last modified time, permissions, " +
         "type and hard-link count. This tool is perfect for understanding file characteristics " +
         "without reading the actual content. Only works within allowed directories.",
-      inputSchema: jsonSchema2020(GetFileInfoArgsSchema.shape),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020(GetFileInfoArgsSchema.shape),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1357,8 +1394,8 @@ export function createServer(
         "Subdirectories within these allowed directories are also accessible. " +
         "Use this to understand which directories and their nested paths are available " +
         "before trying to access files.",
-      inputSchema: jsonSchema2020({}),
-      outputSchema: jsonSchema2020({ content: z.string() }),
+      inputSchema: inputSchema2020({}),
+      outputSchema: outputSchema2020({ content: z.string() }),
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
