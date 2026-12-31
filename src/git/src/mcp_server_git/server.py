@@ -31,11 +31,12 @@
 
 import logging
 import os
+import posixpath
 import re
 import stat
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from enum import Enum
 from functools import wraps
@@ -838,6 +839,17 @@ def git_merge(
     )
 
 
+def _is_gitlink(obj: git.Object) -> bool:
+    """Whether a path resolved to a submodule's entry, a commit of another
+    repository. GitPython gives a Submodule for one found in a tree, and a
+    Blob with a gitlink's mode for one found in the index (`:<path>`). A Blob
+    looked up by its id alone has no mode, and raises when asked for it."""
+    return isinstance(obj, git.Submodule) or (
+        isinstance(obj, git.Blob)
+        and getattr(obj, "mode", None) == git.Submodule.k_default_mode
+    )
+
+
 def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     """Resolve git_show's revision, taking `<rev>:<path>` paths as git does.
 
@@ -848,6 +860,10 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     a spec with a path, git's own rev-parse resolves it to an object id
     instead, so git_show accepts exactly the paths git does. A spec git
     refuses too raises GitPython's original error.
+
+    A submodule's path is looked for first, in the same two forms: git gives
+    only the SHA it records, which says nothing of being a submodule's, and
+    refuses the trailing slash (#6022).
     """
     try:
         return repo.rev_parse(revision)
@@ -856,6 +872,11 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         # in the tree; ValueError for a spec GitPython cannot apply.
         if ":" not in revision:
             raise
+        rev, _, path = revision.partition(":")
+        with suppress(ODBError, ValueError, KeyError):
+            entry = repo.rev_parse(f"{rev}:{posixpath.normpath(path)}")
+            if _is_gitlink(entry):
+                return entry
         try:
             # The caller already refused a leading '-', so the spec cannot be
             # read as an option.
@@ -870,6 +891,21 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         return obj
 
 
+def _parents(repo: git.Repo, commit: git.Commit) -> tuple[list[str], str]:
+    """A commit's parents as git sees them: their full SHAs, and the
+    abbreviated ones `git show` prints on its `Merge:` line.
+
+    Git is asked, not `commit.parents`, for two reasons. It alone abbreviates
+    as `git show` does (`core.abbrev`, and longer where a prefix is
+    ambiguous). And at the edge of a shallow clone the commit still names
+    parents that were never fetched; git treats it as having none.
+    """
+    # rev-list prints a `commit <sha>` line above the format's own.
+    line = repo.git.rev_list("--no-walk", "--format=%P:%p", commit.hexsha)
+    full, _, short = line.splitlines()[-1].partition(":")
+    return full.split(), short
+
+
 def git_show(repo: git.Repo, revision: str) -> str:
     # Defense in depth: reject revisions starting with '-' to prevent flag injection,
     # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
@@ -878,11 +914,22 @@ def git_show(repo: git.Repo, revision: str) -> str:
             f"Invalid revision: '{revision}' - cannot start with '-'"
         )
     obj = _resolve_show_revision(repo, revision)
+    if _is_gitlink(obj):
+        # Never looked up here, even when this repository happens to hold a
+        # commit with that SHA: it would read as this repository's own.
+        raise ValueError(
+            f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+            f"records commit {obj.hexsha} of the submodule's own repository, "
+            "which git_show does not read"
+        )
     if isinstance(obj, git.Blob):
         return obj.data_stream.read().decode("utf-8", errors="replace")
     if isinstance(obj, git.Tree):
+        # The name comes from the path: a Submodule's `name` is the one its
+        # configuration gives it, and raises when there is none (#6022).
         return "\n".join(
-            f"{item.name}/" if isinstance(item, git.Tree) else item.name for item in obj
+            posixpath.basename(item.path) + ("/" if isinstance(item, git.Tree) else "")
+            for item in obj
         )
     commit = repo.commit(revision)
     message = commit.message
@@ -890,16 +937,39 @@ def git_show(repo: git.Repo, revision: str) -> str:
         # GitPython already decodes the message, falling back to errors="replace".
         message = message.decode("utf-8", errors="replace")
     # The header follows `git show --date=iso`: the sha, `Name <email>`, an
-    # ISO date, and the message indented by four spaces.
+    # ISO date, and the message indented by four spaces. A merge commit names
+    # its parents under the sha.
+    parents, short_parents = _parents(repo, commit)
+    is_merge = len(parents) > 1
     output = [
         f"commit {commit.hexsha}\n"
-        f"Author: {commit.author.name} <{commit.author.email}>\n"
+        + (f"Merge: {short_parents}\n" if is_merge else "")
+        + f"Author: {commit.author.name} <{commit.author.email}>\n"
         f"Date:   {commit.authored_datetime.strftime('%Y-%m-%d %H:%M:%S %z')}\n"
         "\n" + "".join(f"    {line}\n" for line in message.rstrip("\n").split("\n"))
     ]
-    if commit.parents:
-        parent = commit.parents[0]
-        diff = parent.diff(commit, create_patch=True)
+    if is_merge:
+        # A diff against the first parent would present everything the merge
+        # brought in as its own change (#6026). Show git's combined diff, as
+        # `git show` does: only the hunks that differ from every parent (a
+        # resolved conflict, an edit made while merging, or edits from two
+        # parents that git merged close together), so usually nothing for a
+        # clean merge. diff-tree ignores the display settings (color, prefixes)
+        # `git show` would take from the configuration.
+        combined = _git_text(
+            repo,
+            "diff_tree",
+            "--cc",
+            "-M",
+            "--no-commit-id",
+            *_DIFF_FLAGS,
+            commit.hexsha,
+        )
+        # GitPython drops the output's last newline.
+        output.append(f"\n{combined}\n" if combined else "\n")
+        return "".join(output)
+    if parents:
+        diff = repo.commit(parents[0]).diff(commit, create_patch=True)
     else:
         diff = commit.diff(git.NULL_TREE, create_patch=True)
     for d in diff:
@@ -1983,7 +2053,13 @@ def create_server(repository: Path | None) -> MCPServer:
 
     @server.tool(
         name=GitTools.SHOW.value,
-        description="Shows the contents of a commit, or of a file or directory given as <revision>:<path>",
+        description=(
+            "Shows the contents of a commit, or of a file or directory given as "
+            "<revision>:<path>. A merge commit names its parents on a Merge line "
+            "and shows only the hunks that differ from every parent, so a clean "
+            "merge usually shows no patch; git_diff with target <merge>^..<merge> shows "
+            "what the merge brought in"
+        ),
         annotations=READ_ONLY,
         structured_output=False,
     )
