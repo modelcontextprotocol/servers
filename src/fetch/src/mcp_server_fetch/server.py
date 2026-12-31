@@ -41,7 +41,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated, Any
-from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
+from urllib.parse import (
+    quote,
+    unquote_to_bytes,
+    urlparse,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 
 import httpx
 from mcp.server import MCPServer, ServerRequestContext
@@ -830,6 +837,12 @@ _REPEATED_SLASHES = re.compile("/{2,}")
 # A backslash, literal or escaped, which some origins (IIS, Windows-backed
 # servers) read as a path separator.
 _BACKSLASH = re.compile(r"\\|%5c", re.IGNORECASE)
+# The NTFS spellings of a file's or a directory's own default stream, which
+# open the file or directory itself. A named stream (``page:notes``) is other
+# content, and its colon is common in ordinary URLs, so it is left alone.
+_DEFAULT_STREAM = re.compile(
+    rb"(?:::\$DATA|:(?:\$I30)?:\$INDEX_ALLOCATION)\Z", re.IGNORECASE
+)
 
 
 def _remove_dot_segments(path: str) -> str:
@@ -851,8 +864,28 @@ def _remove_dot_segments(path: str) -> str:
     return "/" + "/".join(resolved) + trailing
 
 
+def _windows_file_name(segment: str) -> str:
+    """The name of the file that Windows opens for a path ``segment``.
+
+    Trailing dots and spaces are dropped, and so is a suffix naming the
+    default stream, in whatever mix of escapes they are spelled. Windows keeps
+    some of these (a space before a separator, for one), but software on it
+    differs, and dropping one too many only adds a refusal. A segment with
+    none of them is returned as it is.
+    """
+    name = unquote_to_bytes(segment)
+    if name.rstrip(b" ") in (b".", b".."):
+        return name.rstrip(b" ").decode("ascii")
+    trimmed = _DEFAULT_STREAM.sub(b"", name.rstrip(b". ")).rstrip(b". ")
+    return segment if trimmed == name else quote(trimmed, safe="")
+
+
 def _resolved_path_url(
-    url: str, *, backslash_separator: bool = False, drop_parameters: bool = False
+    url: str,
+    *,
+    backslash_separator: bool = False,
+    drop_parameters: bool = False,
+    windows_file_names: bool = False,
 ) -> str:
     """``url`` with its path spelled the way a typical origin resolves it.
 
@@ -869,7 +902,8 @@ def _resolved_path_url(
     or ``%5C``) is a separator, as on IIS; with ``drop_parameters`` a ``;``
     path parameter is dropped from each segment, as in a Java servlet
     container. They are separate spellings because no origin is assumed to
-    do both.
+    do both. With ``windows_file_names`` each segment is read as the file name
+    Windows opens for it (`_windows_file_name`).
     """
     parts = urlsplit(url)
     path = _ENCODED_DOT.sub(".", _ENCODED_SLASH.sub("/", parts.path))
@@ -877,6 +911,8 @@ def _resolved_path_url(
         path = _BACKSLASH.sub("/", path)
     if drop_parameters:
         path = "/".join(segment.split(";", 1)[0] for segment in path.split("/"))
+    if windows_file_names:
+        path = "/".join(_windows_file_name(segment) for segment in path.split("/"))
     path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
     return urlunsplit(parts._replace(path=path))
 
@@ -942,6 +978,7 @@ async def check_may_autonomously_fetch_url(
         url,
         _resolved_path_url(url),
         _resolved_path_url(url, backslash_separator=True),
+        _resolved_path_url(url, backslash_separator=True, windows_file_names=True),
         _resolved_path_url(url, drop_parameters=True),
     )
     if not all(robot_parser.can_fetch(spelling, user_agent) for spelling in spellings):

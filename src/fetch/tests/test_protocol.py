@@ -591,6 +591,74 @@ async def test_robots_disallow_matches_each_resolution_on_its_own(
     assert web.urls() == [ROBOTS]
 
 
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # Windows drops trailing dots and spaces from a name...
+        ("/private/", "/private./page"),
+        ("/private/", "/private%2e/page"),
+        ("/private/", "/private%20/page"),
+        ("/private/", "/private%20.%20./page"),
+        ("/private.txt$", "/private.txt."),
+        ("/private.txt$", "/private.txt%20"),
+        ("/private/$", "/private/..."),
+        # ...and opens the file or directory itself for its default stream.
+        ("/private.txt$", "/private.txt::$DATA"),
+        ("/private.txt$", "/private.txt::$data"),
+        ("/private.txt$", "/private.txt%3A%3a%24D%41TA"),
+        ("/private.txt$", "/private.txt.::$DATA."),
+        ("/private/", "/private::$INDEX_ALLOCATION/page"),
+        ("/private/", "/private:$I30:$INDEX_ALLOCATION/page"),
+        # Together with the separators and dot segments it also resolves.
+        ("/private/", "/x%5c..%5cprivate.%5cpage"),
+        ("/private/", "/x/..%20/private./page"),
+        # Escapes and other characters in a trimmed name still match.
+        ("/pri%20v%C3%A4te/", "/pri%20v%C3%A4te./page"),
+        # A rule naming the dot is matched by the untrimmed spelling.
+        ("/a./", "/x%5c..%5ca./page"),
+    ],
+)
+async def test_robots_disallow_matches_the_windows_file_name(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    # A redirect carries the path as it is spelled.
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(PAGE, httpx.Response(302, headers={"location": path}))
+    web.add(f"https://example.com{path}", plain("private-page"))
+    async with connect() as (session, _):
+        redirected = await call(session, {"url": PAGE})
+        requested = await call(session, {"url": f"https://example.com{path}"})
+    for result in (redirected, requested):
+        assert wire(result)["isError"] is True
+        assert "specifies that autonomous fetching" in text_of(result)
+        assert "private-page" not in text_of(result)
+    assert web.urls() == [ROBOTS, PAGE, ROBOTS, ROBOTS]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # A named stream is not the file's own content.
+        "/private.txt:notes",
+        "/private.txt:notes:$DATA",
+        # Only the end of a name is trimmed.
+        "/private.txt::$DATA.bak",
+        "/private%20.txt",
+        "/public.",
+    ],
+)
+async def test_robots_allows_a_windows_file_name_outside_the_rule(
+    web: FakeWeb, path: str
+) -> None:
+    url = f"https://example.com{path}"
+    web.add(ROBOTS, plain("User-agent: *\nDisallow: /private.txt$"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
+
+
 async def test_robots_disallow_still_matches_the_literal_spelling(
     web: FakeWeb,
 ) -> None:
