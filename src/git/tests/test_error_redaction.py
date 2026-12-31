@@ -492,3 +492,33 @@ async def test_legacy_remote_in_a_failed_hook_is_redacted(
     text = await checkout_hook_error(repo, command)
     assert "<redacted>" in text
     assert SECRET not in text
+
+
+@pytest.mark.parametrize(
+    ("key", "command"),
+    [
+        ("branch.other.remote", "fetch"),
+        ("branch.other.pushRemote", "push"),
+        ("remote.pushDefault", "push"),
+    ],
+)
+async def test_url_in_place_of_a_remote_name_is_redacted(
+    repo: git.Repo, refused_port: int, key: str, command: str
+):
+    # `git push -u <url>` writes the URL as the branch's remote.
+    repo.git.config("url.http::.insteadOf", "alias:")
+    repo.git.config("push.default", "current")
+    repo.git.config(key, f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git")
+    text = await checkout_hook_error(repo, command)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+def test_legacy_remote_is_found_from_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    # The files are in the main repository's directory, not the worktree's own.
+    legacy = Path(repo.git_dir) / "remotes"
+    legacy.mkdir(exist_ok=True)
+    (legacy / "origin").write_text(f"URL: http::{SECRET}@host/r.git\n")
+    repo.git.worktree("add", str(tmp_path / "linked"), "-b", "linked")
+    with git.Repo(tmp_path / "linked") as linked:
+        assert _withheld_helper_addresses([linked]) == [f"{SECRET}@host/r.git"]

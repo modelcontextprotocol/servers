@@ -1406,19 +1406,28 @@ def _legacy_remote_urls(repo: git.Repo) -> list[str]:
     return urls
 
 
+# The config keys that name the remote to use, each of which can hold a URL in
+# place of a name (`git push -u <url>` writes one).
+_REMOTE_NAME_KEYS = r"^(branch\..*\.(remote|pushremote)|remote\.pushdefault)$"
+
+
 def _configured_urls(repo: git.Repo) -> list[str]:
     """Every URL the configuration can give a remote, raw and rewritten.
 
     A hook or filter that git runs can fetch from or push to any remote, and
     its stderr is in the error when it fails. So this holds each remote's `url`
-    and `pushurl`, each `insteadOf` and `pushInsteadOf` base, and each URL
+    and `pushurl`, each value that can be a URL in place of a remote's name
+    (`_REMOTE_NAME_KEYS`), each `insteadOf` and `pushInsteadOf` base, and each URL
     joined with every base whose prefix it starts with. git uses only the
     longest prefix, but one address too many hides nothing it should not. They
     are joined here, from NUL-separated values, because `git remote -v` prints
     them in lines and columns that a newline or a tab in a URL breaks.
     """
     entries = repo.git.config(
-        "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
+        "-z",
+        "--get-regexp",
+        f"{_REMOTE_URL_KEYS}|{_REMOTE_NAME_KEYS}",
+        with_exceptions=False,
     )
     urls: list[str] = []
     rewrites: list[tuple[str, str]] = []
