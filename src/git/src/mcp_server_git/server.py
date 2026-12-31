@@ -1341,24 +1341,46 @@ def redact_urls_in(text: str) -> str:
     return before + redacted
 
 
-def _fetch_urls(repo: git.Repo) -> list[str]:
-    """The URL git fetches from for each of `repo`'s remotes, as git resolves it.
+# The config keys that make a remote a promisor, one a lazy fetch uses.
+_PROMISOR_KEYS = (
+    r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$"
+)
 
-    Only git knows it: an `insteadOf` base is joined to the rest of the
-    remote's own URL, and a remote can be defined in a legacy
-    `.git/remotes/<name>` or `.git/branches/<name>` file, which `git config`
-    does not read. `git remote` does not list a remote that only
-    `extensions.partialClone` names, though a lazy fetch uses it, so that name
-    is added. Each URL is asked for alone, without `--all`, so one holding a
-    newline is not mistaken for two: a fetch uses only a remote's first URL.
+
+def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
+    """The URL git resolves for each remote a lazy fetch in `repo` can use.
+
+    A lazy fetch is the only thing here that contacts a remote, so only its
+    promisor remotes are resolved. Only git knows the URL: an `insteadOf` base
+    is joined to the rest of the remote's own URL, a remote can be defined in a
+    legacy `.git/remotes/<name>` or `.git/branches/<name>` file, which `git
+    config` does not read, and `extensions.partialClone` can hold a URL in
+    place of a name. `ls-remote --get-url` answers for all of these, and for a
+    remote defined outside the repository's own config, which `git remote
+    get-url` refuses. It prints the one URL a fetch uses and contacts nothing,
+    so GitPython's refusal of a `<transport>::` argument is lifted.
     `with_exceptions=False`, since this runs while an error is being reported.
     """
-    names = set(repo.git.remote(with_exceptions=False).split("\n"))
-    names.add(
-        repo.git.config("--get", "extensions.partialClone", with_exceptions=False)
+    entries = repo.git.config(
+        "-z", "--get-regexp", _PROMISOR_KEYS, with_exceptions=False
     )
+    names: set[str] = set()
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("remote."):
+            names.add(key[len("remote.") : key.rindex(".")])
+        else:
+            names.add(value)
     return [
-        repo.git.remote("get-url", "--", name, with_exceptions=False)
+        str(
+            repo.git.ls_remote(
+                "--get-url",
+                "--",
+                name,
+                with_exceptions=False,
+                allow_unsafe_protocols=True,
+            )
+        )
         for name in sorted(filter(None, names))
     ]
 
@@ -1371,15 +1393,15 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     an `ext::` command line). git quotes such an address without its
     `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
     the text marks it as a URL. So the address is taken from the URL git
-    resolves for each remote (`_fetch_urls`) and from the repository's own
-    configuration, from every value and `insteadOf` base `git remote -v`
+    resolves for a lazy fetch (`_lazy_fetch_urls`) and from the repository's
+    own configuration, from every value and `insteadOf` base `git remote -v`
     builds a URL from, and found in the text literally, whatever git's
     wording or locale. Longest first, so one address inside another is never
     left half shown.
     """
     addresses: set[str] = set()
     for repo in repos:
-        urls = _fetch_urls(repo)
+        urls = _lazy_fetch_urls(repo)
         entries = repo.git.config(
             "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
         )
