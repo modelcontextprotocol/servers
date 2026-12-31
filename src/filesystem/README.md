@@ -385,7 +385,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string): Starting directory
     - `pattern` (string): Glob matched, case-sensitively, against each entry's
       path relative to `path`: `*.ext` matches entries directly under `path`,
-      `**/*.ext` or `**/name` matches at any depth
+      `**/*.ext` or `**/name` matches at any depth. A leading `#` or `!` is
+      part of the name, so `#*` finds names starting with `#` and
+      `!important.txt` finds that file; to leave entries out, use
+      `excludePatterns`. (`!( )` is an extglob: `!(a|b).txt` matches every
+      `.txt` name but those two)
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
       `directory_tree`'s. A bare name such as `node_modules` excludes an entry
       of that name at any depth and everything below it; it matches whole

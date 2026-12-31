@@ -10,8 +10,8 @@
 //
 // A pattern with no "*" is a literal name (#6012). It used to reach minimatch
 // unescaped, so "[id]" excluded a directory called "i" and kept the one called
-// "[id]", and "!old" (a negation) excluded everything but itself. A wildcard
-// pattern starting with "#" (a comment) excluded nothing.
+// "[id]", and "!old" (a negation) excluded every entry not called "old". A
+// wildcard pattern starting with "#" (a comment) excluded nothing.
 
 import fs from "fs/promises";
 import path from "path";

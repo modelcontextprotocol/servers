@@ -289,7 +289,8 @@ const SearchFilesArgsSchema = z.object({
     .string()
     .describe(
       "Glob matched against each entry's path relative to path, never its content: " +
-        "'*.ts' matches directly under path, '**/*.ts' at any depth.",
+        "'*.ts' matches directly under path, '**/*.ts' at any depth. " +
+        "A leading '#' or '!' is part of the name, not a comment or a negation: to leave entries out, use excludePatterns.",
     ),
   excludePatterns: z
     .array(z.string())
