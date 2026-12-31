@@ -10,6 +10,7 @@ means changing that test.
 
 import json
 import re
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -439,6 +440,238 @@ async def test_git_diff_range_endpoints_are_validated(
     assert await call(
         None, "git_diff", {"repo_path": str(root_of(repo)), "target": target}
     ) == tool_error("git_diff", message)
+
+
+def _diffed(result: dict[str, Any]) -> list[str]:
+    """The `diff --git` header lines of a git_diff result."""
+    assert result["isError"] is False
+    lines = result["content"][0]["text"].splitlines()
+    return [line for line in lines if line.startswith("diff --git ")]
+
+
+def _change_files(repo: git.Repo, *names: str) -> None:
+    """Commit each named file, then change each in the working tree."""
+    root = root_of(repo)
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("before\n", newline="\n")
+    repo.git.add("--all")
+    repo.index.commit("add files")
+    for name in names:
+        (root / name).write_text("after\n", newline="\n")
+
+
+@pytest.mark.parametrize(
+    ("paths", "selected"),
+    [
+        # The case the issue reports: one package's file, without the others'.
+        (["packages/chart/legend.js"], ["packages/chart/legend.js"]),
+        # A directory, with and without a trailing slash, takes all under it.
+        (["packages/chart"], ["packages/chart/legend.js", "packages/chart/sub/a.js"]),
+        (["packages/chart/"], ["packages/chart/legend.js", "packages/chart/sub/a.js"]),
+        # Several paths, in git's order; one that repeats another adds nothing.
+        (
+            ["packages/table/labels.js", "packages/chart/sub", "packages/chart/sub"],
+            ["packages/chart/sub/a.js", "packages/table/labels.js"],
+        ),
+        # "." is every change, and ".." is fine while it stays inside.
+        (
+            ["."],
+            [
+                "packages/chart/legend.js",
+                "packages/chart/sub/a.js",
+                "packages/table/labels.js",
+            ],
+        ),
+        (["packages/chart/../table"], ["packages/table/labels.js"]),
+        # Unchanged, unknown, or below a file: nothing to show, not an error.
+        (["test.txt"], []),
+        (["nope.txt"], []),
+        (["test.txt/below"], []),
+    ],
+)
+async def test_git_diff_limited_to_paths(
+    repo: git.Repo, paths: list[str], selected: list[str]
+):
+    """`paths` limits the patch to the files and directories named (#6023)."""
+    _change_files(
+        repo,
+        "packages/chart/legend.js",
+        "packages/chart/sub/a.js",
+        "packages/table/labels.js",
+    )
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root_of(repo)), "target": "HEAD", "paths": paths},
+    )
+    assert _diffed(result) == [f"diff --git a/{f} b/{f}" for f in selected]
+
+
+async def test_git_diff_with_no_paths_is_the_whole_diff(repo: git.Repo):
+    _change_files(repo, "a.txt", "b/c.txt")
+    args = {"repo_path": str(root_of(repo)), "target": "HEAD"}
+    omitted = await call(None, "git_diff", args)
+    assert omitted == text_result(
+        "Diff with HEAD:\n" + repo.git.diff("--unified=3", "HEAD")
+    )
+    assert await call(None, "git_diff", {**args, "paths": []}) == omitted
+
+
+async def test_git_diff_paths_are_literal_names(repo: git.Repo):
+    """No glob and no `:` magic: a name selects the file that has it, even one
+    that would be read as a pattern, magic or an option, and nothing else."""
+    odd = ["[a].txt", "--output=evil.txt"]
+    if sys.platform != "win32":  # Windows allows no "*" or ":" in a name
+        odd += ["*.txt", ":!a.txt", ":x"]
+    _change_files(repo, "a.txt", *odd)
+    args = {"repo_path": str(root_of(repo)), "target": "HEAD"}
+    for name in odd:
+        result = await call(None, "git_diff", {**args, "paths": [name]})
+        assert _diffed(result) == [f"diff --git a/{name} b/{name}"]
+    # With no file of that name, a pattern matches nothing.
+    result = await call(None, "git_diff", {**args, "paths": ["[a-z].txt", ":/", "**"]})
+    assert _diffed(result) == []
+    assert not (root_of(repo) / "evil.txt").exists()
+
+
+async def test_git_diff_paths_deleted_or_only_in_the_target(repo: git.Repo):
+    root = root_of(repo)
+    _diverge(repo)
+    (root / "test.txt").unlink()
+    args = {"repo_path": str(root), "paths": ["test.txt", "feature.txt"]}
+    # test.txt is gone from the working tree; feature.txt was never on main.
+    result = await call(None, "git_diff", {**args, "target": "feature"})
+    assert _diffed(result) == [
+        "diff --git a/feature.txt b/feature.txt",
+        "diff --git a/test.txt b/test.txt",
+    ]
+    assert result["content"][0]["text"].count("deleted file mode") == 2
+    # A range is limited in the same way: main.txt changed in it too.
+    result = await call(None, "git_diff", {**args, "target": "main..feature"})
+    assert _diffed(result) == ["diff --git a/feature.txt b/feature.txt"]
+
+
+async def test_git_diff_takes_the_paths_git_diff_summary_lists(repo: git.Repo):
+    """A summary's paths select the same files, a rename's two included."""
+    root = root_of(repo)
+    # Windows allows no tab in a name.
+    names = ["日本語.txt"] + (["tab\tname.txt"] if sys.platform != "win32" else [])
+    _change_files(repo, *names, "other.txt")
+    repo.git.mv("test.txt", "renamed.txt")
+    args = {"repo_path": str(root), "target": "HEAD"}
+    summary = await call(None, "git_diff_summary", {**args, "scope": "revision"})
+    files = {f["path"]: f for f in summary["structuredContent"]["files"]}
+    assert files["renamed.txt"]["old_path"] == "test.txt"
+
+    for name in names:
+        assert name in files
+        result = await call(None, "git_diff", {**args, "paths": [name]})
+        assert len(_diffed(result)) == 1
+        assert "-before\n+after" in result["content"][0]["text"]
+    both = await call(None, "git_diff", {**args, "paths": ["test.txt", "renamed.txt"]})
+    assert "rename from test.txt\nrename to renamed.txt" in both["content"][0]["text"]
+    # git pairs a rename only within the paths it is given.
+    new = await call(None, "git_diff", {**args, "paths": ["renamed.txt"]})
+    assert "new file mode" in new["content"][0]["text"]
+
+
+@pytest.mark.parametrize("extra", [[], ["test.txt"], ["../another.txt"]])
+async def test_git_diff_refuses_paths_outside_the_repository(
+    repo: git.Repo, extra: list[str]
+):
+    """git's own refusal, relative or absolute, alone or beside other paths:
+    two outside paths do not become a comparison of two files (--no-index)."""
+    root = root_of(repo)
+    outside = root.parent / "outside.txt"
+    outside.write_text("SECRET\n", newline="\n")
+    (root.parent / "another.txt").write_text("ANOTHER\n", newline="\n")
+    for path in ("../outside.txt", str(outside)):
+        result = await call(
+            root,
+            "git_diff",
+            {"repo_path": str(root), "target": "HEAD", "paths": [path, *extra]},
+        )
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "is outside repository" in text
+        assert "SECRET" not in text
+
+
+async def test_git_diff_absolute_path_inside_the_repository(repo: git.Repo):
+    _change_files(repo, "a.txt", "b.txt")
+    root = root_of(repo)
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root), "target": "HEAD", "paths": [str(root / "a.txt")]},
+    )
+    assert _diffed(result) == ["diff --git a/a.txt b/a.txt"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="creating a symbolic link needs a privilege"
+)
+async def test_git_diff_path_of_a_link_is_the_link_itself(repo: git.Repo):
+    """A link is selected by its own name wherever it points, and a path never
+    goes through one, so what lies behind it is not read."""
+    root = root_of(repo)
+    outside = root.parent / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET\n", newline="\n")
+    (root / "link").symlink_to("test.txt")
+    repo.git.add("link")
+    repo.index.commit("add link")
+    (root / "link").unlink()
+    (root / "link").symlink_to(outside)
+
+    args = {"repo_path": str(root), "target": "HEAD"}
+    result = await call(root, "git_diff", {**args, "paths": ["link"]})
+    assert _diffed(result) == ["diff --git a/link b/link"]
+    assert (
+        f"-test.txt\n\\ No newline at end of file\n+{outside}"
+        in (result["content"][0]["text"])
+    )
+    result = await call(root, "git_diff", {**args, "paths": ["link/secret.txt"]})
+    assert result == text_result("Diff with HEAD:\n")
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("", "empty string is not a valid pathspec"),
+        # Python's own words: "null byte", or "null character" on Windows.
+        ("a\0b", "embedded null "),
+    ],
+)
+async def test_git_diff_refuses_a_path_that_names_nothing(
+    repo: git.Repo, path: str, message: str
+):
+    # An empty entry is refused, not read as the whole repository.
+    _change_files(repo, "a.txt")
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root_of(repo)), "target": "HEAD", "paths": ["a.txt", path]},
+    )
+    assert result["isError"] is True
+    assert message in result["content"][0]["text"]
+
+
+async def test_git_diff_paths_in_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    """Paths are relative to the worktree `repo_path` names, not the main one."""
+    _change_files(repo, "a.txt", "b.txt")
+    linked = tmp_path / "linked"
+    repo.git.worktree("add", "--detach", str(linked))
+    (linked / "a.txt").write_text("linked\n", newline="\n")
+    args = {"repo_path": str(linked), "target": "HEAD"}
+    result = await call(None, "git_diff", {**args, "paths": ["a.txt"]})
+    assert _diffed(result) == ["diff --git a/a.txt b/a.txt"]
+    assert "+linked" in result["content"][0]["text"]
+    # The main worktree's copy is outside this one.
+    outside = str(root_of(repo) / "a.txt")
+    result = await call(None, "git_diff", {**args, "paths": [outside]})
+    assert result["isError"] is True
 
 
 async def test_git_diff_of_non_utf8_content_is_a_normal_result(repo: git.Repo):
