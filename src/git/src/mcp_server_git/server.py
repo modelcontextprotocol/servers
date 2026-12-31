@@ -844,6 +844,21 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         return obj
 
 
+def _parents(repo: git.Repo, commit: git.Commit) -> tuple[list[str], str]:
+    """A commit's parents as git sees them: their full SHAs, and the
+    abbreviated ones `git show` prints on its `Merge:` line.
+
+    Git is asked, not `commit.parents`, for two reasons. It alone abbreviates
+    as `git show` does (`core.abbrev`, and longer where a prefix is
+    ambiguous). And at the edge of a shallow clone the commit still names
+    parents that were never fetched; git treats it as having none.
+    """
+    # rev-list prints a `commit <sha>` line above the format's own.
+    line = repo.git.rev_list("--no-walk", "--format=%P:%p", commit.hexsha)
+    full, _, short = line.splitlines()[-1].partition(":")
+    return full.split(), short
+
+
 def git_show(repo: git.Repo, revision: str) -> str:
     # Defense in depth: reject revisions starting with '-' to prevent flag injection,
     # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
@@ -864,16 +879,39 @@ def git_show(repo: git.Repo, revision: str) -> str:
         # GitPython already decodes the message, falling back to errors="replace".
         message = message.decode("utf-8", errors="replace")
     # The header follows `git show --date=iso`: the sha, `Name <email>`, an
-    # ISO date, and the message indented by four spaces.
+    # ISO date, and the message indented by four spaces. A merge commit names
+    # its parents under the sha.
+    parents, short_parents = _parents(repo, commit)
+    is_merge = len(parents) > 1
     output = [
         f"commit {commit.hexsha}\n"
-        f"Author: {commit.author.name} <{commit.author.email}>\n"
+        + (f"Merge: {short_parents}\n" if is_merge else "")
+        + f"Author: {commit.author.name} <{commit.author.email}>\n"
         f"Date:   {commit.authored_datetime.strftime('%Y-%m-%d %H:%M:%S %z')}\n"
         "\n" + "".join(f"    {line}\n" for line in message.rstrip("\n").split("\n"))
     ]
-    if commit.parents:
-        parent = commit.parents[0]
-        diff = parent.diff(commit, create_patch=True)
+    if is_merge:
+        # A diff against the first parent would present everything the merge
+        # brought in as its own change (#6026). Show git's combined diff, as
+        # `git show` does: only the hunks that differ from every parent (a
+        # resolved conflict, an edit made while merging, or edits from two
+        # parents that git merged close together), so usually nothing for a
+        # clean merge. diff-tree ignores the display settings (color, prefixes)
+        # `git show` would take from the configuration.
+        combined = _git_text(
+            repo,
+            "diff_tree",
+            "--cc",
+            "-M",
+            "--no-commit-id",
+            *_DIFF_FLAGS,
+            commit.hexsha,
+        )
+        # GitPython drops the output's last newline.
+        output.append(f"\n{combined}\n" if combined else "\n")
+        return "".join(output)
+    if parents:
+        diff = repo.commit(parents[0]).diff(commit, create_patch=True)
     else:
         diff = commit.diff(git.NULL_TREE, create_patch=True)
     for d in diff:
@@ -1957,7 +1995,13 @@ def create_server(repository: Path | None) -> MCPServer:
 
     @server.tool(
         name=GitTools.SHOW.value,
-        description="Shows the contents of a commit, or of a file or directory given as <revision>:<path>",
+        description=(
+            "Shows the contents of a commit, or of a file or directory given as "
+            "<revision>:<path>. A merge commit names its parents on a Merge line "
+            "and shows only the hunks that differ from every parent, so a clean "
+            "merge usually shows no patch; git_diff with target <merge>^..<merge> shows "
+            "what the merge brought in"
+        ),
         annotations=READ_ONLY,
         structured_output=False,
     )

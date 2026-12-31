@@ -125,6 +125,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show. A path is read as `git show` reads it: a directory may end in `/`, as the tool's own directory listing prints it (`HEAD:src/`), and a path starting with `./` is taken from the repository root (`HEAD:./`, `HEAD:./README.md`)
    - Returns: Contents of the specified commit, file content, or directory listing
+   - A merge commit is shown as `git show` shows it: a `Merge:` line names its parents, and the patch is Git's combined diff (`diff --cc`), holding only the hunks that differ from every parent, such as a resolved conflict, an edit made while merging, or edits from two parents that Git merged close together. A clean merge therefore usually shows no patch, though it brought changes in: `git_diff` with the target `<merge>^..<merge>` shows them
 
 14. `git_branch`
    - List Git branches
