@@ -976,7 +976,9 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
     match any long name it may abbreviate, and errs towards refusing: rules
     count whichever user agent they are for, Allow rules are not consulted,
     and what follows the short name is ignored, except that a rule on a query
-    needs the URL to have one. Both arguments are case-folded.
+    needs the URL to have one. A rule with no wildcard that covers the whole
+    directory the short name is in is left to ordinary matching. Both arguments
+    are case-folded.
     """
     parts = urlsplit(url)
     before = ""
