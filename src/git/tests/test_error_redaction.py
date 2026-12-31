@@ -219,6 +219,66 @@ async def test_helper_address_in_an_insteadof_base_is_redacted(
     assert SECRET not in text
 
 
+@pytest.mark.parametrize("base", ["http::", "http::user:"])
+@pytest.mark.parametrize("token", [SECRET, f"x\n{SECRET}"], ids=["plain", "newline"])
+async def test_helper_address_joined_by_insteadof_is_redacted(
+    partial_clone: git.Repo, refused_port: int, base: str, token: str
+):
+    # Neither the base nor the remote's own URL is the address git quotes:
+    # git joins the two.
+    partial_clone.git.config(f"url.{base}.insteadOf", "alias:")
+    point_origin_at(partial_clone, f"alias:{token}@127.0.0.1:{refused_port}/r.git")
+    text = await diff_error(partial_clone)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), ERAS)
+async def test_prompt_error_redacts_a_joined_helper_address(
+    partial_clone: git.Repo, refused_port: int, mode: str, negotiated: str
+):
+    partial_clone.git.config("url.http::.insteadOf", "alias:")
+    point_origin_at(partial_clone, f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git")
+    async with connect_era(mode, Path(partial_clone.working_dir)) as client:
+        with pytest.raises(MCPError) as excinfo:
+            await client.get_prompt(
+                "git_summarize_changes",
+                {"repo_path": str(partial_clone.working_dir), "target": "HEAD~1"},
+            )
+    assert excinfo.value.error.code == INVALID_PARAMS
+    assert "<redacted>" in excinfo.value.error.message
+    assert SECRET not in excinfo.value.error.message
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "unlisted"])
+@pytest.mark.parametrize(
+    ("directory", "content"),
+    [("remotes", "URL: {url}\n"), ("branches", "{url}\n")],
+    ids=["remotes", "branches"],
+)
+async def test_helper_address_in_a_legacy_remote_file_is_redacted(
+    partial_clone: git.Repo,
+    refused_port: int,
+    directory: str,
+    content: str,
+    listed: bool,
+):
+    # `git config` does not read these files, and `git remote` does not list
+    # the remote when only extensions.partialClone names it.
+    if listed:
+        partial_clone.git.config("--unset-all", "remote.origin.url")
+    else:
+        partial_clone.git.config("--remove-section", "remote.origin")
+        partial_clone.git.config("extensions.partialClone", "origin")
+    legacy = Path(partial_clone.git_dir) / directory
+    legacy.mkdir(exist_ok=True)
+    url = f"http::{SECRET}@127.0.0.1:{refused_port}/r.git"
+    (legacy / "origin").write_text(content.format(url=url))
+    text = await diff_error(partial_clone)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
 @pytest.mark.parametrize("address", ["/", "http", "//"])
 async def test_short_helper_address_does_not_unmask_a_url(
     partial_clone: git.Repo, unauthorized_port: int, address: str
