@@ -1512,6 +1512,172 @@ async def test_git_show_initial_commit_diffs_against_empty_tree(repo: git.Repo):
     )
 
 
+def write_and_commit(repo: git.Repo, name: str, text: str) -> git.Commit:
+    (root_of(repo) / name).write_text(text, encoding="utf-8", newline="\n")
+    repo.index.add([name])
+    return repo.index.commit(f"write {name}")
+
+
+def merge_commit(
+    repo: git.Repo, first: git.Commit, *others: git.Commit, **files: str
+) -> git.Commit:
+    """A merge of `others` into `first`: the files of each, then `files`, the
+    text the merge itself gives a path (a resolution, or an unrelated edit)."""
+    repo.git.checkout("--detach", first.hexsha)
+    for other in others:
+        for item in other.diff(repo.merge_base(first, other)[0]):
+            assert item.a_path is not None
+            repo.git.checkout(other.hexsha, "--", item.a_path)
+    for stem, text in files.items():
+        path = f"{stem}.txt"
+        (root_of(repo) / path).write_text(text, encoding="utf-8", newline="\n")
+        repo.git.add(path)
+    repo.index.update()
+    return repo.index.commit("merge\n\nbody", parent_commits=[first, *others])
+
+
+def as_git_shows(repo: git.Repo, revision: str) -> str:
+    """What `git show --date=iso` prints, every newline kept."""
+    return repo.git(c="core.quotepath=false").show(
+        "--date=iso", "--no-color", revision, strip_newline_in_stdout=False
+    )
+
+
+async def show(repo: git.Repo, revision: str) -> str:
+    return show_text(
+        await call(
+            None, "git_show", {"repo_path": str(root_of(repo)), "revision": revision}
+        )
+    )
+
+
+@pytest.mark.parametrize("abbrev", [None, "12", "no"])
+async def test_git_show_clean_merge_names_its_parents_and_has_no_patch(
+    repo: git.Repo, abbrev: str | None
+):
+    # #6026: the first-parent patch presented the merged branch's changes as
+    # the merge commit's own, and nothing said the commit was a merge.
+    base = repo.head.commit
+    side = write_and_commit(repo, "side.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "main.txt", "main\n")
+    merge = merge_commit(repo, main, side)
+    if abbrev is not None:
+        with repo.config_writer() as config:
+            config.set_value("core", "abbrev", abbrev)
+    text = await show(repo, merge.hexsha)
+    short = {None: 7, "12": 12, "no": 40}[abbrev]
+    commit_line, rest = show_header(merge).split("\n", 1)
+    assert re.fullmatch(
+        rf"Merge: {main.hexsha[:short]}\w* {side.hexsha[:short]}\w*",
+        text.splitlines()[1],
+    )
+    assert text == f"{commit_line}\n{text.splitlines()[1]}\n{rest}\n"
+    assert text == as_git_shows(repo, merge.hexsha)
+    # The description and README send the model here for what was merged.
+    brought_in = await call(
+        None,
+        "git_diff",
+        {
+            "repo_path": str(root_of(repo)),
+            "target": f"{merge.hexsha}^..{merge.hexsha}",
+        },
+    )
+    assert "+++ b/side.txt" in show_text(brought_in)
+    assert "main.txt" not in show_text(brought_in)
+
+
+async def test_git_show_octopus_merge_names_every_parent(repo: git.Repo):
+    base = repo.head.commit
+    heads = []
+    for name in ("one", "two", "three"):
+        repo.git.checkout("--detach", base.hexsha)
+        heads.append(write_and_commit(repo, f"{name}.txt", f"{name}\n"))
+    merge = merge_commit(repo, *heads)
+    text = await show(repo, merge.hexsha)
+    named = text.splitlines()[1].removeprefix("Merge: ").split(" ")
+    assert len(named) == 3
+    for short, head in zip(named, heads, strict=True):
+        assert head.hexsha.startswith(short)
+    assert "+++" not in text
+    assert text == as_git_shows(repo, merge.hexsha)
+
+
+async def test_git_show_resolved_conflict_is_a_combined_diff(repo: git.Repo):
+    # Only the resolution differs from both parents. The merged-in clean.txt
+    # does not, so it is left out. The non-ASCII name prints as written, and
+    # configured colors and prefixes stay out of the patch.
+    base = repo.head.commit
+    write_and_commit(repo, "clean.txt", "clean\n")
+    side = write_and_commit(repo, "é.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "é.txt", "main\n")
+    merge = merge_commit(repo, main, side, é="resolved\n")
+    expected = as_git_shows(repo, merge.hexsha)
+    with repo.config_writer() as config:
+        config.set_value("color", "ui", "always")
+        config.set_value("diff", "noprefix", "true")
+    text = await show(repo, merge.hexsha)
+    assert text.endswith(
+        "\n--- a/é.txt\n+++ b/é.txt\n@@@ -1,1 -1,1 +1,1 @@@\n"
+        "- main\n -side\n++resolved\n"
+    )
+    assert "clean.txt" not in text
+    assert text == expected
+
+
+async def test_git_show_clean_merge_of_nearby_edits_has_a_patch(repo: git.Repo):
+    # Git merges these edits by itself, but they fall in one hunk, which then
+    # differs from both parents: a patch does not prove there was a conflict.
+    lines = [f"line {n}\n" for n in range(1, 6)]
+    base = repo.head.commit
+    side = write_and_commit(
+        repo, "test.txt", "".join([*lines[:2], "side\n", *lines[3:]])
+    )
+    repo.git.checkout("--detach", base.hexsha)
+    write_and_commit(repo, "test.txt", "".join(["main\n", *lines[1:]]))
+    repo.git.merge("--no-ff", "-m", "merge", side.hexsha)
+    text = await show(repo, "HEAD")
+    assert "\n -line 1\n +main\n" in text
+    assert "\n- line 3\n+ side\n" in text
+    assert text == as_git_shows(repo, "HEAD")
+
+
+async def test_git_show_edit_made_while_merging_is_shown(repo: git.Repo):
+    # A change neither parent has, made in the merge commit itself.
+    base = repo.head.commit
+    side = write_and_commit(repo, "side.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "main.txt", "main\n")
+    merge = merge_commit(repo, main, side, extra="extra\n")
+    text = await show(repo, merge.hexsha)
+    assert "\n+++ b/extra.txt\n@@@ -1,0 -1,0 +1,1 @@@\n++extra\n" in text
+    assert "side.txt" not in text
+    assert text == as_git_shows(repo, merge.hexsha)
+
+
+@pytest.mark.parametrize("merge_tip", [False, True])
+async def test_git_show_shallow_boundary_is_shown_as_a_root(
+    repo: git.Repo, tmp_path: Path, merge_tip: bool
+):
+    # The commit names parents a depth-1 clone never fetched. Git shows such a
+    # commit as one with no parents; the tool failed on the missing object.
+    base = repo.head.commit
+    tip = write_and_commit(repo, "tip.txt", "tip\n")
+    if merge_tip:
+        repo.git.checkout("--detach", base.hexsha)
+        tip = merge_commit(repo, write_and_commit(repo, "main.txt", "main\n"), tip)
+    repo.git.branch("tip", tip.hexsha)
+    url = root_of(repo).as_uri()
+    with git.Repo.clone_from(
+        url, tmp_path / "shallow", depth=1, branch="tip"
+    ) as shallow:
+        text = await show(shallow, "HEAD")
+    assert text.startswith(show_header(tip) + "\n--- /dev/null\n")
+    assert "+++ b/test.txt\n" in text
+    assert "+++ b/tip.txt\n" in text
+
+
 async def test_git_show_deleted_file_diffs_to_dev_null(repo: git.Repo):
     repo.index.remove(["test.txt"], working_tree=True)
     commit = repo.index.commit("delete")
@@ -1681,6 +1847,64 @@ async def test_git_show_refuses_the_paths_git_refuses(
         None, "git_show", {"repo_path": str(root), "revision": revision}
     )
     assert result == tool_error("git_show", message)
+
+
+@pytest.fixture(params=["bare", "configured"])
+def gitlinks(repo: git.Repo, request: pytest.FixtureRequest) -> dict[str, str]:
+    """Two gitlinks, with and without a `.gitmodules` entry, by path: one to a
+    commit this repository does not have, one to a commit it does."""
+    links = {"sub": "1" * 40, "deep/own": repo.head.commit.hexsha}
+    modules = root_of(repo) / ".gitmodules"
+    if request.param == "configured":
+        modules.write_text(
+            "".join(
+                f'[submodule "name of {path}"]\n\tpath = {path}\n\turl = ../x\n'
+                for path in links
+            )
+        )
+        repo.git.add(".gitmodules")
+    for path, sha in links.items():
+        repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
+    repo.git.commit("-m", "add gitlinks")
+    return links
+
+
+@pytest.mark.parametrize("path", ["sub", "deep/own"])
+@pytest.mark.parametrize("spec", ["HEAD:{}", "HEAD:{}/", "HEAD:./{}", ":{}", ":./{}"])
+async def test_git_show_submodule_path_is_an_error_naming_its_commit(
+    repo: git.Repo, gitlinks: dict[str, str], path: str, spec: str
+):
+    # #6022: this was an AttributeError from GitPython's repr, or, through the
+    # index, the raw commit object when this repository had one with that SHA.
+    revision = spec.format(path)
+    result = await call(
+        None, "git_show", {"repo_path": str(root_of(repo)), "revision": revision}
+    )
+    assert result == tool_error(
+        "git_show",
+        f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+        f"records commit {gitlinks[path]} of the submodule's own repository, "
+        "which git_show does not read",
+    )
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_lists_a_directory_holding_a_submodule(repo: git.Repo):
+    # Named by path, as git lists it, not by the name `.gitmodules` gives it.
+    listed = (await show(repo, "HEAD:")).split("\n")
+    assert [name for name in listed if name != ".gitmodules"] == [
+        "deep/",
+        "sub",
+        "test.txt",
+    ]
+    for revision in ("HEAD:deep", "HEAD:deep/", "HEAD:./deep/"):
+        assert await show(repo, revision) == "own"
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_commit_that_adds_a_submodule(repo: git.Repo):
+    text = await show(repo, "HEAD")
+    assert f"+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit {'1' * 40}\n" in text
 
 
 async def test_git_show_revision_path_not_found_is_error(repo: git.Repo):
