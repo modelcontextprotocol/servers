@@ -389,9 +389,15 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
       `directory_tree`'s. A bare name such as `node_modules` excludes an entry
       of that name at any depth and everything below it; it matches whole
-      names, so `node_modules_old` is kept. A pattern containing `*` is a glob
-      matched against the path relative to `path` as written: `*.log` excludes
-      only entries directly under `path`, `**/*.log` at any depth. A glob
+      names, so `node_modules_old` is kept. Without a `*` the name is literal,
+      whatever characters it holds: `[id]`, `(group)`, `{x}`, `a?b`, `#tmp` and
+      `!old` each exclude only entries called exactly that, and `routes/[id]`
+      that path at any depth. A pattern containing `*` is a glob matched
+      against the path relative to `path` as written: `*.log` excludes only
+      entries directly under `path`, `**/*.log` at any depth. A glob can also
+      use `?`, `[ ]`, `{ }` and extglobs such as `!( )`, so `**/file?.txt`
+      excludes `file1.txt` at any depth; a leading `#` or `!` has no other
+      special meaning in one, so `#*` excludes names starting with `#`. A glob
       ending in `/**` also excludes the directory it names, so
       `**/node_modules/**` leaves out every `node_modules` directory itself,
       not only what is inside it. An excluded entry is skipped before it is
@@ -421,11 +427,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): Starting directory
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
-      `search_files`'s: a bare name excludes that name at any depth and the
-      subtree below it, and a pattern containing `*` is a glob matched against
-      the path relative to `path` as written. A glob ending in `/**` also
-      excludes the directory it names, so it is not listed, even as empty, and
-      is never read.
+      `search_files`'s: a bare name excludes that name, literally, at any
+      depth and the subtree below it, and a pattern containing `*` is a glob
+      matched against the path relative to `path` as written. A glob ending in
+      `/**` also excludes the directory it names, so it is not listed, even as
+      empty, and is never read.
     - `depth` (positive integer, optional): How many levels to descend. `1`
       lists only the entries directly in `path`, `2` adds their children, and
       so on. Omitted, the whole tree is returned

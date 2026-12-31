@@ -2220,14 +2220,28 @@ export async function headFile(
   }
 }
 
+// How an `excludePatterns` entry is matched. By default minimatch reads a
+// leading `#` as a comment, which matches nothing, and a leading `!` as a
+// negation, which matches every other path. Both are ordinary characters in a
+// file name, so they are turned off (#6012). A leading `!(` still opens an
+// extglob, as it does anywhere else in a glob.
+const GLOB_OPTIONS = { dot: true, nocomment: true, nonegate: true } as const;
+
 // Whether an entry is excluded by an `excludePatterns` list, given its path
 // relative to the root of the walk. `directory_tree` and `search_files` take the
 // same argument, so they share this one predicate and read it the same way
 // (#5216). A pattern containing `*` is a glob matched against the relative path
-// as written. A bare name also matches an entry of that name at any depth
-// (`**/<name>`) and everything below it (`**/<name>/**`), so `["node_modules"]`
-// prunes every `node_modules` directory, not only one at the root. Names are
-// matched whole: `node_modules` does not exclude `node_modules_old`.
+// as written. Any other pattern is a name, or a path of several, which matches an
+// entry of that name at any depth (`**/<name>`) and everything below it
+// (`**/<name>/**`), so `["node_modules"]` prunes every `node_modules` directory,
+// not only one at the root. Names are matched whole: `node_modules` does not
+// exclude `node_modules_old`.
+//
+// A name is matched literally (#6012): `[id]` is a directory called `[id]`, not
+// any one called `i` or `d`. escape() covers every glob character but braces,
+// which `nobrace` keeps from expanding. On Windows a name may be written with
+// `\` separators, which minimatch would take for part of a name, so they become
+// `/`; on POSIX the separator is `/` already, and a `\` is part of the name.
 //
 // A wildcard pattern ending in `/**` also excludes the directory it names
 // (#5445): minimatch matches `**/node_modules/**` only against paths below a
@@ -2247,18 +2261,21 @@ export function isExcludedPath(
   return excludePatterns.some((pattern) => {
     if (pattern.includes("*")) {
       return (
-        minimatch(relativePath, pattern, { dot: true }) ||
+        minimatch(relativePath, pattern, GLOB_OPTIONS) ||
         (isDirectory &&
           pattern.endsWith("/**") &&
-          minimatch(relativePath, pattern.slice(0, -"/**".length), {
-            dot: true,
-          }))
+          minimatch(
+            relativePath,
+            pattern.slice(0, -"/**".length),
+            GLOB_OPTIONS,
+          ))
       );
     }
+    const name = minimatch.escape(pattern.split(path.sep).join("/"));
+    const options = { ...GLOB_OPTIONS, nobrace: true };
     return (
-      minimatch(relativePath, pattern, { dot: true }) ||
-      minimatch(relativePath, `**/${pattern}`, { dot: true }) ||
-      minimatch(relativePath, `**/${pattern}/**`, { dot: true })
+      minimatch(relativePath, `**/${name}`, options) ||
+      minimatch(relativePath, `**/${name}/**`, options)
     );
   });
 }
