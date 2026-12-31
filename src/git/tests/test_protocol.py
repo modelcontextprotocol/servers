@@ -639,7 +639,8 @@ async def test_git_diff_path_of_a_link_is_the_link_itself(repo: git.Repo):
     ("path", "message"),
     [
         ("", "empty string is not a valid pathspec"),
-        ("a\0b", "embedded null byte"),
+        # Python's own words: "null byte", or "null character" on Windows.
+        ("a\0b", "embedded null "),
     ],
 )
 async def test_git_diff_refuses_a_path_that_names_nothing(
