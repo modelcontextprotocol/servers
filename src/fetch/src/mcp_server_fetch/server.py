@@ -930,6 +930,17 @@ def _resolved_path_url(
 _ESCAPES = re.compile("(?:%[0-9a-f]{2})+")
 
 
+def _lower(text: str) -> str:
+    """``text`` in lowercase, with a final sigma as the ordinary one.
+
+    Not ``casefold()``, which also spells some letters as several (``ß`` as
+    ``ss``), as Windows does not.
+    """
+    return text.lower().replace(
+        "\N{GREEK SMALL LETTER FINAL SIGMA}", "\N{GREEK SMALL LETTER SIGMA}"
+    )
+
+
 def _fold_case(text: str) -> str:
     """``text`` (a URL or a robots.txt) case-folded, escaped letters included.
 
@@ -937,10 +948,10 @@ def _fold_case(text: str) -> str:
     """
 
     def fold(escapes: re.Match[str]) -> str:
-        decoded = unquote(escapes[0], errors="surrogateescape").casefold()
+        decoded = _lower(unquote(escapes[0], errors="surrogateescape"))
         return quote(decoded, safe="", errors="surrogateescape")
 
-    return _ESCAPES.sub(fold, text.casefold())
+    return _ESCAPES.sub(fold, _lower(text))
 
 
 # A path segment shaped like a short (8.3) name Windows generates: up to six

@@ -675,6 +675,9 @@ async def test_robots_disallow_matches_the_windows_file_name(
         ("/private?q=", "/PRIVAT~1?q=1"),
         # A long name can hold a "~" of its own.
         ("/~private/", "/~PRIVA~1/page"),
+        # Letters outside ASCII are not compared in a short name.
+        ("/stra%C3%9Fe-archiv/", "/STRAE-~1/page"),
+        ("/stra%C3%9Fe-archiv/", "/STRA%C3%9FE~1/page"),
         # A final sigma is the same letter.
         ("/%CE%9F%CE%94%CE%9F%CE%A3/", "/%CE%BF%CE%B4%CE%BF%CF%83/page"),
     ],
@@ -690,6 +693,26 @@ async def test_robots_disallow_matches_case_and_short_name_variants(
     assert wire(result)["isError"] is True
     assert "specifies that autonomous fetching" in text_of(result)
     assert web.urls() == [ROBOTS, PAGE, ROBOTS]
+
+
+@pytest.mark.parametrize(
+    "robots",
+    [
+        "User-agent: OtherBot\nDisallow: /private/",
+        "User-agent: *\nDisallow: /private/\nAllow: /PRIVAT~1/",
+    ],
+)
+async def test_short_names_count_every_agents_rules_and_no_allow_rule(
+    web: FakeWeb, robots: str
+) -> None:
+    url = "https://example.com/PRIVAT~1/page"
+    web.add(ROBOTS, plain(robots))
+    web.add(url, plain("private-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is True
+    assert "specifies that autonomous fetching" in text_of(result)
+    assert web.urls() == [ROBOTS]
 
 
 @pytest.mark.parametrize(
