@@ -13,7 +13,7 @@
 //
 // A pattern starting with "#" or "!" is a name like any other (#6013). minimatch
 // read the first as a comment, which found nothing, and the second as a
-// negation, which found every other entry.
+// negation, which found every entry not called what followed it.
 
 import fs from "fs/promises";
 import path from "path";
@@ -127,7 +127,7 @@ describe("search_files description (#896, #3419)", () => {
     }
     expect(await search("#*")).toEqual(at("#notes.md"));
     expect(await search("!*")).toEqual(at("!important.txt", "!!twice.txt"));
-    // One that matches nothing finds nothing, not everything else.
+    // One that matches nothing finds nothing, not everything.
     expect((await search("!absent.txt"))[0]).toMatch(/^No matches found/);
   });
 

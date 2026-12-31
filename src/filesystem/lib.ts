@@ -2222,9 +2222,10 @@ export async function headFile(
 
 // How `search_files`'s pattern and an `excludePatterns` entry are matched. By
 // default minimatch reads a leading `#` as a comment, which matches nothing, and
-// a leading `!` as a negation, which matches every other path. Both are ordinary
-// characters in a file name, so they are turned off (#6012, #6013). A leading
-// `!(` still opens an extglob, as it does anywhere else in a glob.
+// a leading `!` as a negation, which matches every path the rest of the pattern
+// does not. Both are ordinary characters in a file name, so they are turned off
+// (#6012, #6013). A leading `!(` still opens an extglob, as it does anywhere
+// else in a glob.
 const GLOB_OPTIONS = { dot: true, nocomment: true, nonegate: true } as const;
 
 // Whether an entry is excluded by an `excludePatterns` list, given its path
