@@ -10,6 +10,10 @@
 // '*.ext' patterns that cannot reach a subdirectory. The empty result now
 // names the pattern and the directory, restates how the pattern is read, and
 // suggests the '**/' form when the pattern has no '**'.
+//
+// A pattern starting with "#" or "!" is a name like any other (#6013). minimatch
+// read the first as a comment, which found nothing, and the second as a
+// negation, which found every other entry.
 
 import fs from "fs/promises";
 import path from "path";
@@ -105,6 +109,31 @@ describe("search_files description (#896, #3419)", () => {
       path.join(dir, "config"),
       path.join(dir, "src", "config"),
     ]);
+  });
+
+  it("reads a leading '#' or '!' as part of the name (#6013)", async () => {
+    const names = ["#notes.md", "!important.txt", "!!twice.txt"];
+    for (const name of names) {
+      await fs.writeFile(path.join(dir, name), "");
+      await fs.writeFile(path.join(dir, "src", name), "");
+    }
+    const at = (...relative: string[]) =>
+      relative.map((p) => path.join(dir, p)).sort();
+    for (const name of names) {
+      expect(await search(name)).toEqual(at(name));
+      expect(await search(`**/${name}`)).toEqual(
+        at(name, path.join("src", name)),
+      );
+    }
+    expect(await search("#*")).toEqual(at("#notes.md"));
+    expect(await search("!*")).toEqual(at("!important.txt", "!!twice.txt"));
+    // One that matches nothing finds nothing, not everything else.
+    expect((await search("!absent.txt"))[0]).toMatch(/^No matches found/);
+  });
+
+  it("reads a leading '!(' as an extglob (#6013)", async () => {
+    await fs.writeFile(path.join(dir, "todo.md"), "");
+    expect(await search("!(notes).md")).toEqual([path.join(dir, "todo.md")]);
   });
 
   it("matches case-sensitively", async () => {

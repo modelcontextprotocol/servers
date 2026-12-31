@@ -2220,11 +2220,11 @@ export async function headFile(
   }
 }
 
-// How an `excludePatterns` entry is matched. By default minimatch reads a
-// leading `#` as a comment, which matches nothing, and a leading `!` as a
-// negation, which matches every other path. Both are ordinary characters in a
-// file name, so they are turned off (#6012). A leading `!(` still opens an
-// extglob, as it does anywhere else in a glob.
+// How `search_files`'s pattern and an `excludePatterns` entry are matched. By
+// default minimatch reads a leading `#` as a comment, which matches nothing, and
+// a leading `!` as a negation, which matches every other path. Both are ordinary
+// characters in a file name, so they are turned off (#6012, #6013). A leading
+// `!(` still opens an extglob, as it does anywhere else in a glob.
 const GLOB_OPTIONS = { dot: true, nocomment: true, nonegate: true } as const;
 
 // Whether an entry is excluded by an `excludePatterns` list, given its path
@@ -2344,7 +2344,7 @@ export async function searchFilesWithValidation(
 
       // Use glob matching for the search pattern. Outside the guarded block
       // below, so a pattern minimatch refuses (too long) fails the search.
-      const matched = minimatch(relativePath, pattern, { dot: true });
+      const matched = minimatch(relativePath, pattern, GLOB_OPTIONS);
 
       // Only validation is guarded: an entry refused by validatePath (outside
       // the allowed directories, a dangling link) is skipped silently. A
