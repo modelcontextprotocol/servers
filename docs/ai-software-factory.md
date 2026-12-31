@@ -249,10 +249,11 @@ or bulk-applied.
 
 ## Where this is headed
 
-The process is still maintainer-initiated, one issue per session. The
-direction, as in the Inspector, is an orchestrator that pulls approved work
-from the board, runs the sessions and merges the result after automated review
-and QA, leaving a person two decisions: whether an issue is worth doing, and
-whether a milestone is ready to release. None of that exists here yet. The
-nearest step is the GitHub App (#5061), which lets the sweeps place their own
-issues on the board instead of waiting for a triage pass.
+The process is still maintainer-initiated. The direction, as in the Inspector,
+is an orchestrator that pulls approved work from the board, runs the sessions
+and merges the result after automated review and QA, leaving a person two
+decisions: whether an issue is worth doing, and whether a milestone is ready to
+release. `/work-milestone` is the first step: started by a maintainer, it works
+an approved milestone's issues through to merged PRs. Nothing starts it on its
+own yet. The next step is the GitHub App (#5061), which lets the sweeps place
+their own issues on the board instead of waiting for a triage pass.
