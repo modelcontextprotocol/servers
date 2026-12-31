@@ -931,25 +931,25 @@ _ESCAPES = re.compile("(?:%[0-9a-f]{2})+")
 
 
 def _fold_case(text: str) -> str:
-    """``text`` (a URL or a robots.txt) in lowercase, escaped letters included.
+    """``text`` (a URL or a robots.txt) case-folded, escaped letters included.
 
     An escaped delimiter or wildcard stays escaped, so it keeps its meaning.
     """
 
     def fold(escapes: re.Match[str]) -> str:
-        decoded = unquote(escapes[0], errors="surrogateescape").lower()
+        decoded = unquote(escapes[0], errors="surrogateescape").casefold()
         return quote(decoded, safe="", errors="surrogateescape")
 
-    return _ESCAPES.sub(fold, text.lower())
+    return _ESCAPES.sub(fold, text.casefold())
 
 
 # A path segment shaped like a short (8.3) name Windows generates: up to six
 # characters of the long name, "~", a number, and up to three characters of
 # its extension.
-_SHORT_NAME = re.compile(r"([^/~.]{1,6})~[0-9]{1,6}(?:\.[^/~.]{0,3})?")
+_SHORT_NAME = re.compile(r"([^/.]{1,6})~[0-9]{1,6}(?:\.[^/.]{0,3})?")
 # After a few collisions a short name keeps only two characters of the long
 # name, followed by four hex digits of a hash.
-_HASHED_STEM = re.compile("([^/~.]{1,2})[0-9a-f]{4}")
+_HASHED_STEM = re.compile("([^/.]{1,2})[0-9a-f]{4}")
 _DISALLOW_RULE = re.compile(
     r"\s*(?:disallow|dissallow|dissalow|disalow|diasllow|disallaw)[\s:]+([^#]*)"
 )
@@ -964,7 +964,8 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
     recovered from the short one, so this asks whether a Disallow rule could
     match any long name it may abbreviate, and errs towards refusing: rules
     count whichever user agent they are for, Allow rules are not consulted,
-    and what follows the short name is ignored. Both arguments are case-folded.
+    and what follows the short name is ignored, except that a rule on a query
+    needs the URL to have one. Both arguments are case-folded.
     """
     parts = urlsplit(url)
     before = ""
@@ -983,11 +984,12 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
         rule = _DISALLOW_RULE.match(line)
         if rule is None:
             continue
-        literal, *wildcards = rule[1].strip().split("*")
-        # No file name holds a "?", so a rule on the query is matched as it is.
-        if any("?" in part and part.rstrip("$") not in url for part in wildcards):
+        path, query, _ = rule[1].strip().partition("?")
+        if query and not parts.query:
             continue
-        literal = unquote(literal if wildcards else literal.removesuffix("$"))
+        literal, *wildcards = path.split("*")
+        anchored = bool(query) or (not wildcards and literal.endswith("$"))
+        literal = unquote(literal.removesuffix("$") if anchored else literal)
         if before.startswith(literal):
             # Without a wildcard, ordinary matching has decided this rule.
             if wildcards:
@@ -998,7 +1000,8 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
         name, separator, _ = literal[len(before) :].partition("/")
         # A short name spells other characters in ways that vary.
         ascii_name = re.split(r"[^\x00-\x7f]", name, maxsplit=1)[0]
-        open_ended = ascii_name != name or (bool(wildcards) and not separator)
+        # The rule may give only the start of the name.
+        open_ended = ascii_name != name or not (separator or anchored)
         long_name = ascii_name.translate(_SHORT_NAME_CHARACTERS)
         for stem in stems:
             if long_name.startswith(stem) or (
@@ -1029,7 +1032,8 @@ def robots_txt_disallows(robot_txt: str, url: str, user_agent: str) -> bool | No
         parser = parse_robots_txt(rules)
         if parser is None:
             return None
-        if not all(parser.can_fetch(candidate, user_agent) for candidate in candidates):
+        # Most spellings of an ordinary URL are the same.
+        if not all(parser.can_fetch(url, user_agent) for url in set(candidates)):
             return True
     return _short_name_may_be_disallowed(folded_txt, folded[3])
 

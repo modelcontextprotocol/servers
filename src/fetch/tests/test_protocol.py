@@ -666,6 +666,17 @@ async def test_robots_disallow_matches_the_windows_file_name(
         ("/pri*te/", "/PRIVAT~1/page"),
         ("/*/private/", "/x/PRIVAT~1/page"),
         ("/pr%C3%A4vate/", "/PRVATE~1/page"),
+        # A prefix rule may stop inside the long name.
+        ("/.git", "/GITCON~1"),
+        ("/my%20pri", "/MYPRIV~1/page"),
+        # A rule on a query is not compared further than the path.
+        ("/*/search-results?q=", "/x/SEARCH~1?q=1"),
+        ("/private*?f[]=", "/PRIVAT~1/?f%5B%5D=1"),
+        ("/private?q=", "/PRIVAT~1?q=1"),
+        # A long name can hold a "~" of its own.
+        ("/~private/", "/~PRIVA~1/page"),
+        # A final sigma is the same letter.
+        ("/%CE%9F%CE%94%CE%9F%CE%A3/", "/%CE%BF%CE%B4%CE%BF%CF%83/page"),
     ],
 )
 async def test_robots_disallow_matches_case_and_short_name_variants(
@@ -691,6 +702,8 @@ async def test_robots_disallow_matches_case_and_short_name_variants(
         ("/docs$", "/docs/PRIVAT~1/page"),
         ("/pri$", "/PRIVAT~1"),
         ("/*?sort=", "/PRIVAT~1/page"),
+        ("/private?q=", "/PRIVAT~1/page"),
+        ("/pri?q=", "/PRIVAT~1?q=1"),
         # Not shaped like a short name.
         ("/private/", "/~private/page"),
         ("/private/", "/private~old/page"),
