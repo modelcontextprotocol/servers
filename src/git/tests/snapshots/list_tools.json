@@ -322,7 +322,7 @@
               }
             ],
             "default": null,
-            "description": "Optional: only show commits at or after this time. Omit for no lower bound. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')"
+            "description": "Optional: only show commits at or after this time. Omit for no lower bound. A YYYY-MM-DD date means the start of that day. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current time of day on that date."
           },
           "end_timestamp": {
             "anyOf": [
@@ -334,7 +334,7 @@
               }
             ],
             "default": null,
-            "description": "Optional: only show commits at or before this time. Omit for no upper bound. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')"
+            "description": "Optional: only show commits at or before this time. Omit for no upper bound. A YYYY-MM-DD date means the end of that day, so the whole day is included. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current time of day on that date."
           }
         },
         "required": [

@@ -549,6 +549,22 @@ def git_reset(repo: git.Repo) -> str:
     return "All staged changes reset"
 
 
+def _day_bound(value: str, time_of_day: str) -> str:
+    """A plain `YYYY-MM-DD` date with `time_of_day` added; others unchanged.
+
+    Git fills in the current time of day for a date without a time, so a
+    filter on a plain date returned different commits at each hour (#6041).
+    The space around a plain date is dropped, because git ignores it too.
+    Reading the date stays git's job: it uses the server process's time zone,
+    takes a day's length from it across a clock change, and moves a day the
+    month does not have into the next month (2025-02-30 is March 2).
+    """
+    date = value.strip()
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+        return f"{date}T{time_of_day}"
+    return value
+
+
 def git_log(
     repo: git.Repo,
     max_count: int = 10,
@@ -572,9 +588,11 @@ def git_log(
 
     kwargs: dict[str, Any] = {"max_count": max_count}
     if start_timestamp:
-        kwargs["since"] = start_timestamp
+        kwargs["since"] = _day_bound(start_timestamp, "00:00:00")
     if end_timestamp:
-        kwargs["until"] = end_timestamp
+        # Git stores whole seconds and includes the one --until names, so this
+        # is the last second of the day.
+        kwargs["until"] = _day_bound(end_timestamp, "23:59:59")
 
     commits = list(repo.iter_commits(**kwargs))
     log = []
@@ -1513,7 +1531,8 @@ def writes(*, destructive: bool, idempotent: bool) -> ToolAnnotations:
 TIMESTAMP_FORMATS = (
     "Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates "
     "(e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', "
-    "'Jan 15 2024')"
+    "'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current "
+    "time of day on that date."
 )
 
 
@@ -1934,7 +1953,8 @@ def create_server(repository: Path | None) -> MCPServer:
             Field(
                 description=(
                     "Optional: only show commits at or after this time. "
-                    f"Omit for no lower bound. {TIMESTAMP_FORMATS}"
+                    "Omit for no lower bound. A YYYY-MM-DD date means the start "
+                    f"of that day. {TIMESTAMP_FORMATS}"
                 )
             ),
         ] = None,
@@ -1943,7 +1963,8 @@ def create_server(repository: Path | None) -> MCPServer:
             Field(
                 description=(
                     "Optional: only show commits at or before this time. "
-                    f"Omit for no upper bound. {TIMESTAMP_FORMATS}"
+                    "Omit for no upper bound. A YYYY-MM-DD date means the end of "
+                    f"that day, so the whole day is included. {TIMESTAMP_FORMATS}"
                 )
             ),
         ] = None,

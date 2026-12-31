@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -935,6 +936,152 @@ async def test_git_log_timestamps_filter(repo: git.Repo):
         },
     )
     assert both == text_result("Commit history:\n" + log_entry(repo.head.commit))
+
+
+# US Eastern as a POSIX rule, so no time zone database is needed.
+EASTERN = "EST5EDT,M3.2.0,M11.1.0"
+
+
+def commit_at(repo: git.Repo, date: str, *, root: bool = False) -> None:
+    """An empty commit dated `date`, with the date as its message."""
+    when = datetime.fromisoformat(date)
+    repo.index.commit(
+        date, parent_commits=[] if root else None, author_date=when, commit_date=when
+    )
+
+
+async def logged_subjects(repo: git.Repo, **filters: str) -> list[str]:
+    result = await call(
+        None, "git_log", {"repo_path": str(root_of(repo)), "max_count": 50, **filters}
+    )
+    text = result["content"][0]["text"]
+    return [
+        line.removeprefix("Message: ")
+        for line in reversed(text.splitlines())
+        if line.startswith("Message: ")
+    ]
+
+
+@pytest.mark.parametrize("asked_at", ["00:00:00", "09:00:00", "23:59:59"])
+@pytest.mark.parametrize(
+    ("tz", "day", "before", "within", "after"),
+    [
+        (
+            "UTC",
+            "2025-03-28",
+            "2025-03-27T23:59:59+00:00",
+            [
+                "2025-03-28T00:00:00+00:00",
+                "2025-03-28T12:00:00+00:00",
+                "2025-03-28T23:59:59+00:00",
+            ],
+            "2025-03-29T00:00:00+00:00",
+        ),
+        # The day is the server's, not the one the commit was made in: these
+        # are written in UTC, where the last two fall on March 29.
+        (
+            EASTERN,
+            "2025-03-28",
+            "2025-03-28T03:59:59+00:00",
+            [
+                "2025-03-28T04:00:00+00:00",
+                "2025-03-29T00:00:00+00:00",
+                "2025-03-29T03:59:59+00:00",
+            ],
+            "2025-03-29T04:00:00+00:00",
+        ),
+        # Clocks go forward: a 23-hour day.
+        (
+            EASTERN,
+            "2025-03-09",
+            "2025-03-08T23:59:59-05:00",
+            ["2025-03-09T00:00:00-05:00", "2025-03-09T23:59:59-04:00"],
+            "2025-03-10T00:00:00-04:00",
+        ),
+        # Clocks go back: a 25-hour day.
+        (
+            EASTERN,
+            "2025-11-02",
+            "2025-11-01T23:59:59-04:00",
+            ["2025-11-02T00:00:00-04:00", "2025-11-02T23:59:59-05:00"],
+            "2025-11-03T00:00:00-05:00",
+        ),
+    ],
+    ids=["utc", "eastern", "eastern-23h-day", "eastern-25h-day"],
+)
+async def test_git_log_plain_date_covers_the_whole_local_day(
+    repo: git.Repo,
+    monkeypatch: pytest.MonkeyPatch,
+    asked_at: str,
+    tz: str,
+    day: str,
+    before: str,
+    within: list[str],
+    after: str,
+):
+    # #6041: git gives a date without a time the current time of day, so the
+    # same call returned different commits at each hour. GIT_TEST_DATE_NOW is
+    # the clock git reads, so the result here is proved for three hours.
+    now = datetime.fromisoformat(f"2025-12-30T{asked_at}+00:00")
+    monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(now.timestamp())))
+    monkeypatch.setenv("TZ", tz)
+    commit_at(repo, before, root=True)
+    for date in [*within, after]:
+        commit_at(repo, date)
+
+    assert await logged_subjects(repo, start_timestamp=day, end_timestamp=day) == within
+    assert await logged_subjects(repo, start_timestamp=day) == [*within, after]
+    assert await logged_subjects(repo, end_timestamp=day) == [before, *within]
+    # Git ignores the space around a date, so it is still a plain date.
+    padded = f" {day}\n"
+    assert (
+        await logged_subjects(repo, start_timestamp=padded, end_timestamp=padded)
+        == within
+    )
+
+
+async def test_git_log_plain_date_the_month_does_not_have(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # Git moves February 30 to March 2 rather than refusing it. That is still
+    # how it is read; only the time of day is no longer the clock's.
+    monkeypatch.setenv("TZ", "UTC")
+    day = ["2025-03-02T00:00:00+00:00", "2025-03-02T23:59:59+00:00"]
+    commit_at(repo, "2025-03-01T23:59:59+00:00", root=True)
+    for date in [*day, "2025-03-03T00:00:00+00:00"]:
+        commit_at(repo, date)
+
+    assert (
+        await logged_subjects(
+            repo, start_timestamp="2025-02-30", end_timestamp="2025-02-30"
+        )
+        == day
+    )
+
+
+async def test_git_log_other_formats_reach_git_unchanged(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # Asked at 09:00 on 2025-03-29. Only YYYY-MM-DD means a whole day: a date
+    # in another form without a time still takes the current time of day.
+    now = datetime.fromisoformat("2025-03-29T09:00:00+00:00")
+    monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(now.timestamp())))
+    monkeypatch.setenv("TZ", "UTC")
+    early, exact, late = (f"2025-03-28T{h}:00:00+00:00" for h in ("08", "09", "10"))
+    commit_at(repo, early, root=True)
+    commit_at(repo, exact)
+    commit_at(repo, late)
+
+    for value in (
+        "2025-03-28T09:00:00",
+        "2025-03-28T11:00:00+02:00",
+        "Mar 28 2025",
+        "2025/03/28",
+        "yesterday",
+        "1 day ago",
+    ):
+        assert await logged_subjects(repo, start_timestamp=value) == [exact, late]
+        assert await logged_subjects(repo, end_timestamp=value) == [early, exact]
 
 
 async def test_git_log_empty_window_names_the_filter(repo: git.Repo):

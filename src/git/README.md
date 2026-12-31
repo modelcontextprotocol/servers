@@ -93,8 +93,9 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `max_count` (number, optional): Maximum number of commits to show, at least 1 (default: 10)
-     - `start_timestamp` (string, optional): Only show commits at or after this time; omit for no lower bound. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
-     - `end_timestamp` (string, optional): Only show commits at or before this time; omit for no upper bound. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - `start_timestamp` (string, optional): Only show commits at or after this time; omit for no lower bound. A `YYYY-MM-DD` date means the start of that day. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - `end_timestamp` (string, optional): Only show commits at or before this time; omit for no upper bound. A `YYYY-MM-DD` date means the end of that day, so the same date in both timestamps covers that whole day. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - Without a time, a date in any form other than `YYYY-MM-DD` means the current time of day on that date. Times are in the time zone of the server's process unless they carry an offset. As in `git log`, the filter compares the commit date, which can differ from the author date shown in the output (after a rebase, for example)
    - Returns: `Commit history:` followed by one entry per commit (hash, author, date and message), newest first. When a timestamp filter matches no commits, the text says so and suggests omitting both timestamps, rather than returning an empty history
 
 10. `git_create_branch`
