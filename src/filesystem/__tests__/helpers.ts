@@ -80,6 +80,15 @@ export function textOf(result: CallToolResult): string {
   return block.text;
 }
 
+/**
+ * The diff in an edit_file result, without the line in front of it that says
+ * whether the edits were applied or only previewed (#6045).
+ */
+export function diffOf(result: CallToolResult): string {
+  const text = textOf(result);
+  return text.slice(text.indexOf("\n\n") + 2);
+}
+
 /** A fresh realpath'd temporary directory (macOS /var is a symlink). */
 export async function makeTempDir(prefix: string): Promise<string> {
   return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));

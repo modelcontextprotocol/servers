@@ -1,7 +1,7 @@
 """Where `git_commit` takes the commit's author and committer from (#619).
 
 The server sets no identity of its own: `git_commit` goes through GitPython's
-`IndexFile.commit`, whose `Actor` reads `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`
+`Commit.create_from_tree`, whose `Actor` reads `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`
 and `GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` from the server's environment
 first, then `user.name`/`user.email` from the repository's config, the user's
 `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`. The README's "Commit

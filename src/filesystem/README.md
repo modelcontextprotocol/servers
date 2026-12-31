@@ -186,6 +186,8 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
 
 ### Tools
 
+Every tool refuses a call with an argument it does not declare, before it reads or writes anything. The error names the argument and lists the names the tool accepts, for example `Unrecognized argument "dry_run" (accepted: path, edits, dryRun)`. The same holds for each item of `edit_file`'s `edits`. The server never guesses which argument was meant. The input schemas say so with `additionalProperties: false`. (Up to 2.6.0 such an argument was ignored, so `dry_run: true` made a real edit; a client that sends extra arguments must stop sending them.)
+
 - **read_text_file**
   - Read complete contents of a file as text
   - Inputs:
@@ -291,7 +293,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
       - `oldText` (string): Text to search for: an exact substring of the file (line endings aside) or, when there is none, a run of whole lines that differ only in leading and trailing whitespace (see Matching below)
       - `newText` (string): Text to replace with
     - `dryRun` (boolean): Preview changes without applying (default: false)
-  - Returns detailed diff and match information for dry runs, otherwise applies changes
+  - Returns the diff, after a first line that says whether the file was changed: `Applied: …` for a real edit, `Dry run: …` for a preview
   - Matching: `oldText` must match the file's text exactly, except that line endings never matter and, when there is no exact match, a run of whole lines matches if each line is equal once leading and trailing whitespace is ignored. Whitespace inside a line must match; nothing fuzzier is tried. A newline at the end of `oldText` ends its last line rather than adding an empty one, so whole lines copied with their final newline still match when only indentation differs; the matched lines must then be followed by a newline in the file, and that newline is kept only if `newText` also ends with one
   - If any edit has no match, no edits are applied, and the error names the edit, quotes the closest lines of the file with line numbers, and shows the first line that differs (JSON-quoted, so tabs and trailing spaces are visible)
   - An empty `oldText` does not say which text to replace, so it is refused, in a dry run too, and no edits are applied. The exception is a file that is empty, or that an earlier edit in the same call emptied: there `newText` becomes the content. To add text to the end of a file use `append_file`, and to replace all of it use `write_file`
@@ -385,13 +387,23 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string): Starting directory
     - `pattern` (string): Glob matched, case-sensitively, against each entry's
       path relative to `path`: `*.ext` matches entries directly under `path`,
-      `**/*.ext` or `**/name` matches at any depth
+      `**/*.ext` or `**/name` matches at any depth. A leading `#` or `!` is
+      part of the name, so `#*` finds names starting with `#` and
+      `!important.txt` finds that file; to leave entries out, use
+      `excludePatterns`. (`!( )` is an extglob: `!(a|b).txt` matches every
+      `.txt` name but those two)
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
       `directory_tree`'s. A bare name such as `node_modules` excludes an entry
       of that name at any depth and everything below it; it matches whole
-      names, so `node_modules_old` is kept. A pattern containing `*` is a glob
-      matched against the path relative to `path` as written: `*.log` excludes
-      only entries directly under `path`, `**/*.log` at any depth. A glob
+      names, so `node_modules_old` is kept. Without a `*` the name is literal,
+      whatever characters it holds: `[id]`, `(group)`, `{x}`, `a?b`, `#tmp` and
+      `!old` each exclude only entries called exactly that, and `routes/[id]`
+      that path at any depth. A pattern containing `*` is a glob matched
+      against the path relative to `path` as written: `*.log` excludes only
+      entries directly under `path`, `**/*.log` at any depth. A glob can also
+      use `?`, `[ ]`, `{ }` and extglobs such as `!( )`, so `**/file?.txt`
+      excludes `file1.txt` at any depth; a leading `#` or `!` has no other
+      special meaning in one, so `#*` excludes names starting with `#`. A glob
       ending in `/**` also excludes the directory it names, so
       `**/node_modules/**` leaves out every `node_modules` directory itself,
       not only what is inside it. An excluded entry is skipped before it is
@@ -421,11 +433,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): Starting directory
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
-      `search_files`'s: a bare name excludes that name at any depth and the
-      subtree below it, and a pattern containing `*` is a glob matched against
-      the path relative to `path` as written. A glob ending in `/**` also
-      excludes the directory it names, so it is not listed, even as empty, and
-      is never read.
+      `search_files`'s: a bare name excludes that name, literally, at any
+      depth and the subtree below it, and a pattern containing `*` is a glob
+      matched against the path relative to `path` as written. A glob ending in
+      `/**` also excludes the directory it names, so it is not listed, even as
+      empty, and is never read.
     - `depth` (positive integer, optional): How many levels to descend. `1`
       lists only the entries directly in `path`, `2` adds their children, and
       so on. Omitted, the whole tree is returned

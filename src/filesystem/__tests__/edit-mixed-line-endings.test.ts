@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   call,
   connect,
+  diffOf,
   makeTempDir,
   quietStderr,
   textOf,
@@ -234,9 +235,9 @@ describe("edit_file on a file with mixed line endings", () => {
 
     it("previews in a dry run the bytes it then writes", async () => {
       await fs.writeFile(file, "a\nb\r\nc\nd\n");
-      const preview = textOf(await edit("b\nc", "b\nX\nc", true));
+      const preview = diffOf(await edit("b\nc", "b\nX\nc", true));
       expect(await bytes()).toBe("a\nb\r\nc\nd\n");
-      expect(textOf(await edit("b\nc", "b\nX\nc"))).toBe(preview);
+      expect(diffOf(await edit("b\nc", "b\nX\nc"))).toBe(preview);
       expect(await bytes()).toBe("a\nb\r\nX\nc\nd\n");
     });
 

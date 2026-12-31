@@ -3,7 +3,7 @@ import fs from "fs/promises";
 import type { Dirent, Stats } from "fs";
 import path from "path";
 import { StringDecoder } from "string_decoder";
-import { createTwoFilesPatch, diffLines } from "diff";
+import { formatPatch, structuredPatch, type StructuredPatch } from "diff";
 import { minimatch } from "minimatch";
 import {
   assertRepresentableRequestPath,
@@ -298,11 +298,22 @@ export function createUnifiedDiff(
   const normalizedOriginal = normalizeLineEndings(originalContent);
   const normalizedNew = normalizeLineEndings(newContent);
 
-  return createTwoFilesPatch(
+  return formatPatch(
+    createLinePatch(normalizedOriginal, normalizedNew, filepath),
+  );
+}
+
+/** The line diff of two texts, compared as they are given. */
+function createLinePatch(
+  original: string,
+  edited: string,
+  filepath: string,
+): StructuredPatch {
+  return structuredPatch(
     filepath,
     filepath,
-    normalizedOriginal,
-    normalizedNew,
+    original,
+    edited,
     "original",
     "modified",
   );
@@ -1534,10 +1545,10 @@ function lineBreaksOf(rawText: string): LineBreaks {
 }
 
 /**
- * The line breaks of `edited`, carried over from `breaks`, the breaks of
- * `original` (both LF-normalized), through the same line diff that
- * createUnifiedDiff shows (#5909). So every change to a line ending is a
- * change the returned diff shows, whichever way the edits matched:
+ * The line breaks of `edited`, carried over from `breaks`, the breaks of the
+ * original text (both LF-normalized), through `patch`, the line diff between
+ * the two that the edit returns (#5909). So every change to a line ending is
+ * a change the returned diff shows, whichever way the edits matched:
  *
  * - a line the diff keeps keeps its own ending, even when oldText and newText
  *   both repeat it as context;
@@ -1549,7 +1560,7 @@ function lineBreaksOf(rawText: string): LineBreaks {
  * No spread: an edit can add more lines than a call takes arguments.
  */
 function carryLineBreaks(
-  original: string,
+  patch: StructuredPatch,
   edited: string,
   breaks: LineBreaks,
 ): LineBreaks {
@@ -1566,17 +1577,30 @@ function carryLineBreaks(
     removed = 0;
     added = 0;
   };
-  for (const change of diffLines(original, edited)) {
-    if (change.removed) {
-      removed += change.count;
-    } else if (change.added) {
-      added += change.count;
-    } else {
-      endRun();
-      for (let k = 0; k < change.count; k++) carried.push(breaks[from++]);
+  // Kept lines, up to the original's line `end` (from 0, not included).
+  const keepUntil = (end: number) => {
+    while (from < end) carried.push(breaks[from++]);
+  };
+  for (const hunk of patch.hunks) {
+    // The lines between two hunks are kept ones the patch leaves out.
+    endRun();
+    keepUntil(hunk.oldStart - 1);
+    for (const line of hunk.lines) {
+      // The first character says what the line is. The fourth kind, "\ No
+      // newline at end of file", is about the line before it: not a line of
+      // either text, and it does not end a run.
+      if (line.startsWith("-")) {
+        removed++;
+      } else if (line.startsWith("+")) {
+        added++;
+      } else if (line.startsWith(" ")) {
+        endRun();
+        keepUntil(from + 1);
+      }
     }
   }
   endRun();
+  keepUntil(breaks.length);
   // The last line of `edited` has a break only when it ends with one.
   carried.length = countBreaks(edited);
   return carried;
@@ -2070,14 +2094,21 @@ async function applyFileEditsInTurn(
     }
   }
 
-  // Create unified diff
-  const diff = createUnifiedDiff(content, modifiedContent, filePath);
+  // One line diff serves both the diff returned and the endings written
+  // (#6011). The exception is text that still holds "\r\n" after normalizing
+  // (it had "\r\r\n"): createUnifiedDiff normalizes that once more, so it
+  // compares different lines and needs a diff of its own.
+  const patch = createLinePatch(content, modifiedContent, filePath);
+  const diff =
+    content.includes("\r\n") || modifiedContent.includes("\r\n")
+      ? createUnifiedDiff(content, modifiedContent, filePath)
+      : formatPatch(patch);
 
   // Write the file back with the line endings it was read with (#4991,
   // #5829), carried through the diff above (#5909).
   modifiedContent = withLineBreaks(
     modifiedContent,
-    carryLineBreaks(content, modifiedContent, breaks),
+    carryLineBreaks(patch, modifiedContent, breaks),
     eol,
   );
 
@@ -2220,14 +2251,29 @@ export async function headFile(
   }
 }
 
+// How `search_files`'s pattern and an `excludePatterns` entry are matched. By
+// default minimatch reads a leading `#` as a comment, which matches nothing, and
+// a leading `!` as a negation, which matches every path the rest of the pattern
+// does not. Both are ordinary characters in a file name, so they are turned off
+// (#6012, #6013). A leading `!(` still opens an extglob, as it does anywhere
+// else in a glob.
+const GLOB_OPTIONS = { dot: true, nocomment: true, nonegate: true } as const;
+
 // Whether an entry is excluded by an `excludePatterns` list, given its path
 // relative to the root of the walk. `directory_tree` and `search_files` take the
 // same argument, so they share this one predicate and read it the same way
 // (#5216). A pattern containing `*` is a glob matched against the relative path
-// as written. A bare name also matches an entry of that name at any depth
-// (`**/<name>`) and everything below it (`**/<name>/**`), so `["node_modules"]`
-// prunes every `node_modules` directory, not only one at the root. Names are
-// matched whole: `node_modules` does not exclude `node_modules_old`.
+// as written. Any other pattern is a name, or a path of several, which matches an
+// entry of that name at any depth (`**/<name>`) and everything below it
+// (`**/<name>/**`), so `["node_modules"]` prunes every `node_modules` directory,
+// not only one at the root. Names are matched whole: `node_modules` does not
+// exclude `node_modules_old`.
+//
+// A name is matched literally (#6012): `[id]` is a directory called `[id]`, not
+// any one called `i` or `d`. escape() covers every glob character but braces,
+// which `nobrace` keeps from expanding. On Windows a name may be written with
+// `\` separators, which minimatch would take for part of a name, so they become
+// `/`; on POSIX the separator is `/` already, and a `\` is part of the name.
 //
 // A wildcard pattern ending in `/**` also excludes the directory it names
 // (#5445): minimatch matches `**/node_modules/**` only against paths below a
@@ -2247,18 +2293,21 @@ export function isExcludedPath(
   return excludePatterns.some((pattern) => {
     if (pattern.includes("*")) {
       return (
-        minimatch(relativePath, pattern, { dot: true }) ||
+        minimatch(relativePath, pattern, GLOB_OPTIONS) ||
         (isDirectory &&
           pattern.endsWith("/**") &&
-          minimatch(relativePath, pattern.slice(0, -"/**".length), {
-            dot: true,
-          }))
+          minimatch(
+            relativePath,
+            pattern.slice(0, -"/**".length),
+            GLOB_OPTIONS,
+          ))
       );
     }
+    const name = minimatch.escape(pattern.split(path.sep).join("/"));
+    const options = { ...GLOB_OPTIONS, nobrace: true };
     return (
-      minimatch(relativePath, pattern, { dot: true }) ||
-      minimatch(relativePath, `**/${pattern}`, { dot: true }) ||
-      minimatch(relativePath, `**/${pattern}/**`, { dot: true })
+      minimatch(relativePath, `**/${name}`, options) ||
+      minimatch(relativePath, `**/${name}/**`, options)
     );
   });
 }
@@ -2327,7 +2376,7 @@ export async function searchFilesWithValidation(
 
       // Use glob matching for the search pattern. Outside the guarded block
       // below, so a pattern minimatch refuses (too long) fails the search.
-      const matched = minimatch(relativePath, pattern, { dot: true });
+      const matched = minimatch(relativePath, pattern, GLOB_OPTIONS);
 
       // Only validation is guarded: an entry refused by validatePath (outside
       // the allowed directories, a dangling link) is skipped silently. A

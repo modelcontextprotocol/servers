@@ -122,6 +122,17 @@ describe("excludePatterns, as the descriptions state it (#3669)", () => {
     ]);
   });
 
+  it("search_files: a name with no '*' is read literally (#6012)", async () => {
+    for (const name of ["[id]", "i"]) {
+      await fs.mkdir(path.join(dir, name));
+      await fs.writeFile(path.join(dir, name, "route.txt"), "");
+    }
+    expect(await search(["[id]", "node_modules"])).toEqual([
+      path.join(dir, "i", "route.txt"),
+      path.join(dir, "pkg", "keep.txt"),
+    ]);
+  });
+
   it("search_files: '**/node_modules' skips that name at any depth", async () => {
     expect(await search(["**/node_modules"])).toEqual([
       path.join(dir, "pkg", "keep.txt"),
