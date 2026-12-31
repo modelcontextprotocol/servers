@@ -27,7 +27,9 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below), `--confine-roots` (under Method 2) and `--transport` (under [Streamable HTTP](#streamable-http)).
+
+An argument that starts with a dash and is not one of these options, such as a mistyped `--readonly`, stops the server from starting, with an error naming it. To allow a directory whose name starts with a dash, give it after `--`, which ends the options, or write it as a path, such as `./--name`.
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -64,7 +66,7 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 - The marking is fixed at startup and holds on both protocol eras. A 2025-era client's Roots can replace the allowed directories (see Method 2), but Roots say nothing about writing, so they never lift it: a write into a read-only directory is refused whichever directories are in force, with or without `--confine-roots`.
 - `list_allowed_directories` lists the read-only directories after the allowed ones, and the server logs them to stderr at startup.
 
-The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
+The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--read-only-dir=<path>` works too. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
 
 ### Confirming deletions
 
@@ -212,12 +214,12 @@ Every tool refuses a call with an argument it does not declare, before it reads 
   - The MIME type comes from the file extension alone (in any letter case); the contents
     are not inspected. The extension also decides the kind of content block:
 
-    | Extensions | Returned as |
-    |---|---|
-    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp` | `image` content |
-    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav` | `audio` content |
-    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
-    | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
+    | Extensions                                                                                                                         | Returned as                                                     |
+    | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp`      | `image` content                                                 |
+    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav`                                 | `audio` content                                                 |
+    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type                |
+    | Any other extension, or none                                                                                                       | An embedded `resource` with the type `application/octet-stream` |
 
   - A file over 3.5 MiB is refused with an error that gives its size: as base64,
     carried twice in the result, more would not fit in the 10 MiB message many
@@ -330,12 +332,12 @@ Every tool refuses a call with an argument it does not declare, before it reads 
   - Fails if destination exists
   - A source that is itself a symbolic link (on Windows, a junction too) is
     refused with `Cannot move: <source> is a symbolic link. Neither the link
-    nor its target was moved`, wherever the link leads. A link higher up the
+nor its target was moved`, wherever the link leads. A link higher up the
     path is resolved, as it is for every tool. To move what a link points to,
     give its real path
   - A directory cannot be moved into itself: a destination inside the source
     directory fails with `Cannot move a directory into itself: <destination>
-    is inside <source>`, and nothing is moved
+is inside <source>`, and nothing is moved
   - Across filesystems (the source and destination on different mounts or
     disks), a regular file is moved by copying it to a newly created
     destination, with its permissions and modification time, and then removing

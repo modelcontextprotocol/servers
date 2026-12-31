@@ -161,13 +161,25 @@ function transportName(value: string): TransportName {
 }
 
 /**
+ * What an argument meant as an option starts with: a hyphen, or one of the
+ * dashes (U+2010 to U+2015, U+2212) that a word processor or a web page puts in
+ * place of `--`.
+ */
+const LEADING_DASH = /^[-\u2010-\u2015\u2212]/;
+
+const READ_ONLY_DIR_NEEDS_DIRECTORY =
+  "--read-only-dir needs a directory after it";
+
+/**
  * Split the command line into options and allowed directories. An option may
  * appear anywhere; `--` ends the options, so a directory whose name is an
- * option's can still be given after it. Any other argument is a directory, as
- * every argument was before options existed. `--read-only-dir` takes the next
- * argument as its directory, whatever it looks like, and throws when there is
- * none. `--transport` takes the next argument (or `--transport=<name>`) and
- * throws when it is missing or names no transport. A directory, either kind,
+ * option's can still be given after it. Any other argument that starts with a
+ * dash throws (LEADING_DASH): taken for a directory that does not exist, a
+ * mistyped `--read-only` was skipped and the server started writable (#6068).
+ * What is left is a directory. `--read-only-dir` takes the next argument as
+ * its directory, whatever it looks like (or `--read-only-dir=<path>`), and
+ * throws when there is none. `--transport` takes the next argument (or
+ * `--transport=<name>`) and throws when it is missing or names no transport. A directory, either kind,
  * that is not valid UTF-8 text throws too (assertRepresentableDirectoryArgument):
  * Node has already replaced what it could not decode, so the string may name
  * a different directory from the one given.
@@ -198,10 +210,17 @@ export function parseArgs(args: string[]): ParsedArgs {
     } else if (options && arg === "--read-only-dir") {
       index++;
       if (index >= args.length) {
-        throw new Error("--read-only-dir needs a directory after it");
+        throw new Error(READ_ONLY_DIR_NEEDS_DIRECTORY);
       }
       assertRepresentableDirectoryArgument(args[index], index + 1);
       parsed.readOnlyDirectories.push(args[index]);
+    } else if (options && arg.startsWith("--read-only-dir=")) {
+      const directory = arg.slice("--read-only-dir=".length);
+      if (directory === "") {
+        throw new Error(READ_ONLY_DIR_NEEDS_DIRECTORY);
+      }
+      assertRepresentableDirectoryArgument(directory, index + 1);
+      parsed.readOnlyDirectories.push(directory);
     } else if (options && arg === "--transport") {
       index++;
       if (index >= args.length) {
@@ -210,6 +229,10 @@ export function parseArgs(args: string[]): ParsedArgs {
       parsed.transport = transportName(args[index]);
     } else if (options && arg.startsWith("--transport=")) {
       parsed.transport = transportName(arg.slice("--transport=".length));
+    } else if (options && LEADING_DASH.test(arg)) {
+      throw new Error(
+        `Unknown option ${JSON.stringify(arg)}. For a directory whose name starts with a dash, put -- before it or write it as a path, such as ${JSON.stringify(`./${arg}`)}`,
+      );
     } else {
       assertRepresentableDirectoryArgument(arg, index + 1);
       parsed.directories.push(arg);
