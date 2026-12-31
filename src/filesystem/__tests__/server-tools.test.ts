@@ -266,6 +266,7 @@ describe("server identity and tool list", () => {
         },
       },
       required: ["path"],
+      additionalProperties: false,
     });
     // The deprecated alias advertises read_text_file's schema, not a copy.
     expect(byName.read_file.inputSchema).toEqual(
@@ -302,6 +303,7 @@ describe("server identity and tool list", () => {
               },
             },
             required: ["oldText", "newText"],
+            additionalProperties: false,
           },
         },
         dryRun: {
@@ -311,10 +313,12 @@ describe("server identity and tool list", () => {
         },
       },
       required: ["path", "edits"],
+      additionalProperties: false,
     });
     expect(strip(byName.list_allowed_directories.inputSchema)).toEqual({
       type: "object",
       properties: {},
+      additionalProperties: false,
     });
     expect(strip(byName.write_file.outputSchema!)).toEqual({
       type: "object",
@@ -967,7 +971,7 @@ describe("edit_file", () => {
     );
   });
 
-  it("applies an exact edit and returns a fenced unified diff", async () => {
+  it("applies an exact edit, says so and returns a fenced unified diff", async () => {
     const result = await call(client, "edit_file", {
       path: file,
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
@@ -979,7 +983,8 @@ describe("edit_file", () => {
       "$1 NAME\t",
     );
     expect(text).toBe(
-      "```diff\n" +
+      "Applied: the file was edited. The edits made these changes:\n\n" +
+        "```diff\n" +
         `Index: ${file}\n` +
         "===================================================================\n" +
         "--- NAME\toriginal\n" +
@@ -1016,6 +1021,9 @@ describe("edit_file", () => {
       edits: [{ oldText: "return 1;", newText: "return 2;" }],
       dryRun: true,
     });
+    expect(textOf(result)).toMatch(
+      /^Dry run: the file was not changed\. .*\n\n```diff\n/,
+    );
     expect(textOf(result)).toContain("+  return 2;");
     expect(await fs.readFile(file, "utf-8")).toContain("return 1;");
   });
@@ -1067,7 +1075,7 @@ describe("edit_file", () => {
       edits: [{ oldText: "a", newText: "````" }],
     });
     const text = textOf(result);
-    expect(text.startsWith("`````diff\n")).toBe(true);
+    expect(text).toContain("\n\n`````diff\n");
     expect(text.endsWith("`````\n\n")).toBe(true);
   });
 
