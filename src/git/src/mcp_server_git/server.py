@@ -109,7 +109,9 @@ class GitTools(str, Enum):
     REMOTE = "git_remote"
 
 
-def _git_text(repo: git.Repo, command: str, *args: str) -> str:
+def _git_text(
+    repo: git.Repo, command: str, *args: str, literal_paths: bool = False
+) -> str:
     """Run `git <command> <args>` for a tool that hands git's output to the client.
 
     Two things about that output are fixed here, for git_status and the
@@ -127,14 +129,17 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
       serialized as UTF-8. Take the bytes and replace what does not decode
       with U+FFFD, as git_show does.
 
-    The `-c` has to come before the subcommand, so it goes through
+    `literal_paths` makes git read each pathspec as the name it spells, with no
+    globs and no `:` magic (`--literal-pathspecs`).
+
+    Both options have to come before the subcommand, so they go through
     `repo.git(c=...)`; `repo.git.status(c=...)` would put it after and fail.
-    That call sets the option on the shared `repo.git` until its next command
-    runs, which is the one made here.
+    That call sets them on the shared `repo.git` until its next command runs,
+    which is the one made here.
     """
-    output = getattr(repo.git(c="core.quotepath=false"), command)(
-        *args, stdout_as_string=False
-    )
+    output = getattr(
+        repo.git(c="core.quotepath=false", literal_pathspecs=literal_paths), command
+    )(*args, stdout_as_string=False)
     return output.decode("utf-8", errors="replace")
 
 
@@ -266,8 +271,20 @@ def _validate_diff_target(repo: git.Repo, target: str) -> None:
 
 
 def git_diff(
-    repo: git.Repo, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
+    repo: git.Repo,
+    target: str,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+    paths: Sequence[str] = (),
 ) -> str:
+    """The patch against `target`, limited to `paths` when any are given (#6023).
+
+    Each path is a file or directory by its literal name, so one git has under
+    a name like `[a].txt` or `:x` can be selected, and none of them matches
+    more than it spells. Git itself refuses a path outside the working tree.
+    It compares the path as written, without following a link, so a tracked
+    link that points outside can still be selected and only its own change is
+    shown; git_add's check, which resolves the path first, would refuse it.
+    """
     # Validates target is a real revision or range: FlagInjectionError for a
     # leading '-', BadName for a name that does not resolve
     _validate_diff_target(repo, target)
@@ -280,8 +297,11 @@ def git_diff(
         target,
         # The target is always a revision or range (validated above), so end
         # the revisions here: without "--", git refuses a target that also
-        # names a path in the working tree as ambiguous (#5745).
+        # names a path in the working tree as ambiguous (#5745). It also keeps
+        # a path that starts with "-" from being read as an option.
         "--",
+        *paths,
+        literal_paths=bool(paths),
     )
 
 
@@ -1719,8 +1739,18 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ],
         context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
+        paths: Annotated[
+            Sequence[str],
+            Field(
+                description=(
+                    "Limit the diff to these files and directories, relative "
+                    "to the repository root. Each is a literal name, not a "
+                    "pattern. Omit it, or pass an empty list, for every change"
+                )
+            ),
+        ] = (),
     ) -> str:
-        result = git_diff(open_repo(repo_path), target, context_lines)
+        result = git_diff(open_repo(repo_path), target, context_lines, paths)
         return f"Diff with {target}:\n{result}"
 
     # The one tool with a typed result: the SDK derives an output schema from

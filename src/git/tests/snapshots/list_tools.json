@@ -96,6 +96,14 @@
             "description": "Number of context lines to show around each change. Must be at least 0. Defaults to 3.",
             "minimum": 0,
             "type": "integer"
+          },
+          "paths": {
+            "default": [],
+            "description": "Limit the diff to these files and directories, relative to the repository root. Each is a literal name, not a pattern. Omit it, or pass an empty list, for every change",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [

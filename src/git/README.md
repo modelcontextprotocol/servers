@@ -42,7 +42,10 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `target` (string): Target branch or commit to compare with, or a revision range: `a..b` (from `a` to `b`) or `a...b` (from the merge base of `a` and `b` to `b`). An omitted endpoint means `HEAD`; each endpoint must resolve and cannot start with `-`
      - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
+     - `paths` (string[], optional): Limit the diff to these files and directories, relative to the repository root (or absolute inside it). Omitted or empty, the diff covers every change
    - Returns: Diff output comparing the working tree with target, or the two endpoints of a range with each other
+   - Each of `paths` is a literal name, not a pattern: `*.txt` selects only a file with that name, and `[a].txt` or `:x` can be selected by its own. A directory selects everything under it, and `.` the whole repository. The paths `git_diff_summary` lists can be passed as they are
+   - A path with no changes, or one that does not exist, adds nothing to the diff and is not an error. A path outside the repository is refused, and a symbolic link is selected as itself, never followed. A renamed file appears as a rename only when both its old and its new path are selected; with one of them it appears as deleted or as new
 
 5. `git_diff_summary`
    - Lists the changed files with their added and deleted line counts, and none of their content: which files changed, and by how much, without the patch
