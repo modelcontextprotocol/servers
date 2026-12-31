@@ -534,8 +534,6 @@ async def test_redirect_to_a_disallowed_path_spelled_otherwise_is_refused(
         "/%2Fpublic",
         # Only separator and dot escapes are decoded; %20 stays as it is.
         "/pri%20vate",
-        # Matching stays case-sensitive (RFC 9309 2.2.2).
-        "//Private",
         "/public%5cprivate",
         "/public;private",
     ],
@@ -633,6 +631,74 @@ async def test_robots_disallow_matches_the_windows_file_name(
         assert "specifies that autonomous fetching" in text_of(result)
         assert "private-page" not in text_of(result)
     assert web.urls() == [ROBOTS, PAGE, ROBOTS, ROBOTS]
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # Case is ignored on either side, in escaped letters too.
+        ("/private/", "/Private/page"),
+        ("/Private/", "/private/page"),
+        ("/private/", "/%50RIVATE./page"),
+        ("/%50rivate/", "/private/page"),
+        ("/v%C3%84t/", "/v%C3%A4T/page"),
+        ("/*/Secret$", "/x/secret"),
+        # A short name is refused when a rule could match its long name.
+        ("/private/", "/PRIVAT~1/page"),
+        ("/private/", "/privat%7E12/page"),
+        ("/private/", "/PR3F9A~1/page"),
+        ("/docs/private/", "/docs/PRIVAT~1/page"),
+        ("/docs/private/", "/DOCS/x/../PRIVAT~1./page"),
+        ("/private-notes.html$", "/PRIVAT~1.HTM"),
+        ("/my%20private/", "/MYPRIV~1/page"),
+        ("/.private/", "/PRIVAT~1/page"),
+        ("/a+private/", "/A_PRIV~1/page"),
+        ("/pri*te/", "/PRIVAT~1/page"),
+        ("/*/private/", "/x/PRIVAT~1/page"),
+        ("/pr%C3%A4vate/", "/PRVATE~1/page"),
+    ],
+)
+async def test_robots_disallow_matches_case_and_short_name_variants(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(PAGE, httpx.Response(302, headers={"location": path}))
+    web.add(f"https://example.com{path}", plain("private-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": PAGE})
+    assert wire(result)["isError"] is True
+    assert "specifies that autonomous fetching" in text_of(result)
+    assert web.urls() == [ROBOTS, PAGE, ROBOTS]
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # No rule could match a long name for these.
+        ("/private/", "/PUBLIC~1/page"),
+        ("/docs/private/", "/PRIVAT~1/page"),
+        ("/docs/private/", "/other/PRIVAT~1/page"),
+        ("/docs$", "/docs/PRIVAT~1/page"),
+        ("/pri$", "/PRIVAT~1"),
+        ("/*?sort=", "/PRIVAT~1/page"),
+        # Not shaped like a short name.
+        ("/private/", "/~private/page"),
+        ("/private/", "/private~old/page"),
+        # An escaped wildcard is not one.
+        ("/%2A/private", "/x/Private"),
+        ("", "/PRIVAT~1/page"),
+    ],
+)
+async def test_robots_allows_case_and_short_names_no_rule_could_match(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    url = f"https://example.com{path}"
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
 
 
 @pytest.mark.parametrize(

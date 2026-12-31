@@ -43,6 +43,7 @@ from importlib.metadata import version
 from typing import Annotated, Any
 from urllib.parse import (
     quote,
+    unquote,
     unquote_to_bytes,
     urlparse,
     urlsplit,
@@ -894,7 +895,7 @@ def _resolved_path_url(
     as ``/private``. So the path's separator and dot escapes are decoded,
     repeated slashes merged and dot segments removed before rules are matched
     against it, as well as against the path as spelled. The query is kept as
-    it is, and matching stays case-sensitive (RFC 9309 2.2.2).
+    it is.
 
     Origins with other path semantics are covered by further spellings, each
     matched in addition to the others rather than in place of one, so each
@@ -915,6 +916,113 @@ def _resolved_path_url(
         path = "/".join(_windows_file_name(segment) for segment in path.split("/"))
     path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
     return urlunsplit(parts._replace(path=path))
+
+
+_ESCAPES = re.compile("(?:%[0-9a-f]{2})+")
+
+
+def _fold_case(text: str) -> str:
+    """``text`` (a URL or a robots.txt) in lowercase, escaped letters included.
+
+    An escaped delimiter or wildcard stays escaped, so it keeps its meaning.
+    """
+
+    def fold(escapes: re.Match[str]) -> str:
+        decoded = unquote(escapes[0], errors="surrogateescape").lower()
+        return quote(decoded, safe="", errors="surrogateescape")
+
+    return _ESCAPES.sub(fold, text.lower())
+
+
+# A path segment shaped like a short (8.3) name Windows generates: up to six
+# characters of the long name, "~", a number, and up to three characters of
+# its extension.
+_SHORT_NAME = re.compile(r"([^/~.]{1,6})~[0-9]{1,6}(?:\.[^/~.]{0,3})?")
+# After a few collisions a short name keeps only two characters of the long
+# name, followed by four hex digits of a hash.
+_HASHED_STEM = re.compile("([^/~.]{1,2})[0-9a-f]{4}")
+_DISALLOW_RULE = re.compile(
+    r"\s*(?:disallow|dissallow|dissalow|disalow|diasllow|disallaw)[\s:]+([^#]*)"
+)
+# What a short name drops from the long one, and what it replaces with "_".
+_SHORT_NAME_CHARACTERS = str.maketrans(":;,=+[]", "_" * 7, " .")
+
+
+def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
+    """Whether ``url`` holds a short name that may stand for a disallowed one.
+
+    Windows also opens ``/private`` as ``/PRIVAT~1``. The long name cannot be
+    recovered from the short one, so this asks whether a Disallow rule could
+    match any long name it may abbreviate, and errs towards refusing: rules
+    count whichever user agent they are for, Allow rules are not consulted,
+    and what follows the short name is ignored. Both arguments are case-folded.
+    """
+    parts = urlsplit(url)
+    before = ""
+    for segment in parts.path.split("/"):
+        short = _SHORT_NAME.fullmatch(unquote(segment))
+        if short:
+            break
+        before += unquote(segment) + "/"
+    else:
+        return False
+    stems = [short[1]]
+    if hashed := _HASHED_STEM.fullmatch(short[1]):
+        stems.append(hashed[1])
+
+    for line in robot_txt.splitlines():
+        rule = _DISALLOW_RULE.match(line)
+        if rule is None:
+            continue
+        literal, *wildcards = rule[1].strip().split("*")
+        # No file name holds a "?", so a rule on the query is matched as it is.
+        if any("?" in part and part.rstrip("$") not in url for part in wildcards):
+            continue
+        literal = unquote(literal if wildcards else literal.removesuffix("$"))
+        if before.startswith(literal):
+            # Without a wildcard, ordinary matching has decided this rule.
+            if wildcards:
+                return True
+            continue
+        if not literal.startswith(before):
+            continue
+        name, separator, _ = literal[len(before) :].partition("/")
+        # A short name spells other characters in ways that vary.
+        ascii_name = re.split(r"[^\x00-\x7f]", name, maxsplit=1)[0]
+        open_ended = ascii_name != name or (bool(wildcards) and not separator)
+        long_name = ascii_name.translate(_SHORT_NAME_CHARACTERS)
+        for stem in stems:
+            if long_name.startswith(stem) or (
+                open_ended and stem.startswith(long_name)
+            ):
+                return True
+    return False
+
+
+def robots_txt_disallows(robot_txt: str, url: str, user_agent: str) -> bool | None:
+    """Whether ``robot_txt`` disallows ``url`` under any spelling of its path,
+    or None when the file is too complex to parse.
+
+    Each spelling is matched as it is, as RFC 9309 specifies, and again with
+    the case of both sides folded, since Windows and macOS origins usually
+    ignore it. Every further spelling only ever adds refusals.
+    """
+    spellings = (
+        url,
+        _resolved_path_url(url),
+        _resolved_path_url(url, backslash_separator=True),
+        _resolved_path_url(url, backslash_separator=True, windows_file_names=True),
+        _resolved_path_url(url, drop_parameters=True),
+    )
+    folded_txt = _fold_case(robot_txt)
+    folded = tuple(_fold_case(spelling) for spelling in spellings)
+    for rules, candidates in ((robot_txt, spellings), (folded_txt, folded)):
+        parser = parse_robots_txt(rules)
+        if parser is None:
+            return None
+        if not all(parser.can_fetch(candidate, user_agent) for candidate in candidates):
+            return True
+    return _short_name_may_be_disallowed(folded_txt, folded[3])
 
 
 async def check_may_autonomously_fetch_url(
@@ -963,25 +1071,18 @@ async def check_may_autonomously_fetch_url(
             )
         robot_txt = decode_robots_txt(response, content)
     # Off the event loop: a file up to the body cap takes a while to parse.
-    robot_parser = await asyncio.to_thread(parse_robots_txt, robot_txt)
+    disallowed = await asyncio.to_thread(
+        robots_txt_disallows, robot_txt, url, user_agent
+    )
     # A file too complex to parse is refused, as an unreachable one is: the
     # rules it holds cannot be known.
-    if robot_parser is None:
+    if disallowed is None:
         raise ToolError(
             f"The sites robots.txt ({robot_txt_url}) is too complex to evaluate, so "
             "assuming that autonomous fetching is not allowed, the user can try "
             "manually fetching by using the fetch prompt"
         )
-    # Refused when any spelling of the path is disallowed: resolving the
-    # path only ever adds refusals.
-    spellings = (
-        url,
-        _resolved_path_url(url),
-        _resolved_path_url(url, backslash_separator=True),
-        _resolved_path_url(url, backslash_separator=True, windows_file_names=True),
-        _resolved_path_url(url, drop_parameters=True),
-    )
-    if not all(robot_parser.can_fetch(spelling, user_agent) for spelling in spellings):
+    if disallowed:
         raise ToolError(
             f"The sites robots.txt ({robot_txt_url}), specifies that autonomous fetching of this page is not allowed, "
             f"<useragent>{user_agent}</useragent>\n"
