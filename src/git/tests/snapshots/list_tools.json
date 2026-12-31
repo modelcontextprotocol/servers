@@ -449,7 +449,7 @@
     },
     {
       "name": "git_show",
-      "description": "Shows the contents of a commit, or of a file or directory given as <revision>:<path>. A merge commit names its parents on a Merge line and shows only the hunks that differ from every parent, so a clean merge shows no patch; git_diff with target <merge>^..<merge> shows what the merge brought in",
+      "description": "Shows the contents of a commit, or of a file or directory given as <revision>:<path>. A merge commit names its parents on a Merge line and shows only the hunks that differ from every parent, so a clean merge usually shows no patch; git_diff with target <merge>^..<merge> shows what the merge brought in",
       "inputSchema": {
         "properties": {
           "repo_path": {

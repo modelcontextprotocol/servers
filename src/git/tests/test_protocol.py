@@ -1479,6 +1479,23 @@ async def test_git_show_resolved_conflict_is_a_combined_diff(repo: git.Repo):
     assert text == expected
 
 
+async def test_git_show_clean_merge_of_nearby_edits_has_a_patch(repo: git.Repo):
+    # Git merges these edits by itself, but they fall in one hunk, which then
+    # differs from both parents: a patch does not prove there was a conflict.
+    lines = [f"line {n}\n" for n in range(1, 6)]
+    base = repo.head.commit
+    side = write_and_commit(
+        repo, "test.txt", "".join([*lines[:2], "side\n", *lines[3:]])
+    )
+    repo.git.checkout("--detach", base.hexsha)
+    write_and_commit(repo, "test.txt", "".join(["main\n", *lines[1:]]))
+    repo.git.merge("--no-ff", "-m", "merge", side.hexsha)
+    text = await show(repo, "HEAD")
+    assert "\n -line 1\n +main\n" in text
+    assert "\n- line 3\n+ side\n" in text
+    assert text == as_git_shows(repo, "HEAD")
+
+
 async def test_git_show_edit_made_while_merging_is_shown(repo: git.Repo):
     # A change neither parent has, made in the merge commit itself.
     base = repo.head.commit

@@ -894,7 +894,8 @@ def git_show(repo: git.Repo, revision: str) -> str:
         # A diff against the first parent would present everything the merge
         # brought in as its own change (#6026). Show git's combined diff, as
         # `git show` does: only the hunks that differ from every parent (a
-        # resolved conflict, or an edit made while merging), so nothing for a
+        # resolved conflict, an edit made while merging, or edits from two
+        # parents that git merged close together), so usually nothing for a
         # clean merge. diff-tree ignores the display settings (color, prefixes)
         # `git show` would take from the configuration.
         combined = _git_text(
@@ -1998,7 +1999,7 @@ def create_server(repository: Path | None) -> MCPServer:
             "Shows the contents of a commit, or of a file or directory given as "
             "<revision>:<path>. A merge commit names its parents on a Merge line "
             "and shows only the hunks that differ from every parent, so a clean "
-            "merge shows no patch; git_diff with target <merge>^..<merge> shows "
+            "merge usually shows no patch; git_diff with target <merge>^..<merge> shows "
             "what the merge brought in"
         ),
         annotations=READ_ONLY,
