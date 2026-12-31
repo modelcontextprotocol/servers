@@ -25,6 +25,7 @@ import {
   IMAGES,
   INTERRUPT_EXIT_CODES,
   KILLED_EXIT_CODE,
+  STALE_RUN_TAG_MS,
   TOOLING_PATHS,
   buildCommand,
   checkImage,
@@ -35,8 +36,11 @@ import {
   judgeLeftovers,
   judgeStop,
   main,
+  newRunId,
   parseArgs,
+  removeStaleRunTags,
   runArgs,
+  runTag,
   selectImages,
 } from "./image-smoke.mjs";
 
@@ -303,6 +307,14 @@ function fakeDocker(answers = {}, files = ["memory.jsonl"]) {
   return { docker, calls, ran: () => calls.map((c) => c.args[0]) };
 }
 
+/** The run's own tag, read from the arguments its image was built with. */
+function ownTagOf(buildArgs) {
+  const tags = buildArgs.filter((_, i) => buildArgs[i - 1] === "-t");
+  assert.equal(tags.length, 2);
+  assert.match(tags[1], /^mcp-image-smoke\/[a-z]+:run-\d+-[0-9a-f]{8}$/);
+  return tags[1];
+}
+
 /** A fake MCP session over a container. */
 function fakeSession({ tools, isError = false } = {}) {
   const state = { closed: 0, called: [] };
@@ -331,12 +343,13 @@ test("checkImage builds, boots, stops and reads back memory's directory", async 
     root: "/repo",
     ...quiet,
   });
-  assert.deepEqual(ran(), ["build", "stop", "inspect", "cp", "rm"]);
+  assert.deepEqual(ran(), ["build", "stop", "inspect", "cp", "rm", "rmi"]);
   assert.equal(calls[0].cwd, "/repo");
   const container = calls[1].args.at(-1);
   assert.match(container, /^mcp-image-smoke-memory-/);
   assert.match(calls[3].args[1], /:\/data\/\.$/);
   assert.deepEqual(calls[4].args, ["rm", "-f", container]);
+  assert.deepEqual(calls[5].args, ["rmi", ownTagOf(calls[0].args)]);
   assert.deepEqual(state.called, ["create_entities"]);
   assert.equal(state.closed, 1);
 });
@@ -369,7 +382,7 @@ test("checkImage fails a build that reports no image ID", async () => {
     checkImage(byName("time"), { docker, connect, ...quiet }),
     /wrote no image ID/,
   );
-  assert.deepEqual(ran(), ["build"]);
+  assert.deepEqual(ran(), ["build", "rmi"]);
 });
 
 test("checkImage does not stop-check an image the table does not say stops", async () => {
@@ -378,7 +391,7 @@ test("checkImage does not stop-check an image the table does not say stops", asy
   const { connect } = fakeSession({ tools: ["get_current_time"] });
   const image = { ...byName("time"), cleanStop: false };
   await checkImage(image, { docker, connect, ...quiet });
-  assert.deepEqual(ran(), ["build", "rm"]);
+  assert.deepEqual(ran(), ["build", "rm", "rmi"]);
 });
 
 test("checkImage fails an image that does not build, and starts nothing", async () => {
@@ -390,7 +403,7 @@ test("checkImage fails an image that does not build, and starts nothing", async 
     checkImage(byName("git"), { docker, connect, ...quiet }),
     /docker build -t mcp-image-smoke\/git:local \.` failed \(1\):\nERROR: failed to solve/,
   );
-  assert.deepEqual(ran(), ["build"]);
+  assert.deepEqual(ran(), ["build", "rmi"]);
   assert.equal(state.closed, 0);
 });
 
@@ -402,7 +415,7 @@ test("checkImage fails an image whose server does not list its tool, with its st
     /tools\/list does not include `echo` \(got: other\)\n--- container stderr ---\nserver stderr line/,
   );
   // The container is removed and the session closed all the same.
-  assert.deepEqual(ran(), ["build", "rm"]);
+  assert.deepEqual(ran(), ["build", "rm", "rmi"]);
   assert.equal(state.closed, 1);
 });
 
@@ -415,7 +428,7 @@ test("checkImage fails an image whose container never answers", async () => {
     checkImage(byName("fetch"), { docker, connect, ...quiet }),
     /Connection closed/,
   );
-  assert.deepEqual(ran(), ["build", "rm"]);
+  assert.deepEqual(ran(), ["build", "rm", "rmi"]);
 });
 
 test("checkImage fails a write the server refuses", async () => {
@@ -436,7 +449,7 @@ test("checkImage fails a container Docker had to kill", async () => {
     checkImage(byName("everything"), { docker, connect, ...quiet }),
     /had to kill it/,
   );
-  assert.deepEqual(ran(), ["build", "stop", "inspect", "rm"]);
+  assert.deepEqual(ran(), ["build", "stop", "inspect", "rm", "rmi"]);
 });
 
 test("checkImage fails when the stop, the inspect or the copy cannot run", async () => {
@@ -564,7 +577,7 @@ test("the container is started with this process's whole environment", () => {
   );
 });
 
-test("an interrupt removes the container and exits as the signal would", async () => {
+test("an interrupt removes the container and the run's tag, and exits as the signal would", async () => {
   for (const [signal, code] of Object.entries(INTERRUPT_EXIT_CODES)) {
     const { docker, calls } = fakeDocker();
     const proc = Object.assign(new EventEmitter(), {
@@ -583,6 +596,7 @@ test("an interrupt removes the container and exits as the signal would", async (
     await checkImage(byName("time"), { docker, connect, proc, ...quiet });
     assert.deepEqual(proc.exited, [code], signal);
     assert.deepEqual(calls[1].args, ["rm", "-f", interrupted], signal);
+    assert.deepEqual(calls[2].args, ["rmi", ownTagOf(calls[0].args)], signal);
     // Normal completion unregisters both handlers.
     for (const name of Object.keys(INTERRUPT_EXIT_CODES))
       assert.equal(proc.listenerCount(name), 0, name);
@@ -616,4 +630,98 @@ function fakeSessionFor(tools) {
 
 test("imageTag is one fixed tag per server", () => {
   assert.equal(imageTag("time"), "mcp-image-smoke/time:local");
+});
+
+/**
+ * A fake Docker daemon that keeps images the way the containerd image store
+ * does: a build moves its tags to the new image, and an image is deleted as
+ * soon as no tag names it.
+ */
+function fakeImageStore() {
+  const tags = new Map();
+  let built = 0;
+  const has = (id) => [...tags.values()].includes(id);
+  const docker = (args) => {
+    const ok = { status: 0, stdout: "", stderr: "" };
+    if (args[0] === "build") {
+      const id = `sha256:image-${(built += 1)}`;
+      args.forEach((arg, i) => arg === "-t" && tags.set(args[i + 1], id));
+      writeFileSync(args[args.indexOf("--iidfile") + 1], id);
+    }
+    if (args[0] === "rmi" && !tags.delete(args[1])) return { ...ok, status: 1 };
+    return ok;
+  };
+  return { docker, has, tags };
+}
+
+test("two overlapping runs for one server each boot their own image", async () => {
+  const { docker, has, tags } = fakeImageStore();
+  const booted = [];
+  const boot = async (args) => {
+    const id = args.at(-1);
+    if (!has(id)) throw new Error(`No such image: ${id}`);
+    booted.push(id);
+    return fakeSessionFor(["get_current_time"]);
+  };
+  // The first run has built and is about to boot when the second builds,
+  // boots and finishes, moving the shared tag and cleaning up after itself.
+  await checkImage(byName("time"), {
+    docker,
+    connect: async (args) => {
+      await checkImage(byName("time"), { docker, connect: boot, ...quiet });
+      return boot(args);
+    },
+    ...quiet,
+  });
+  assert.deepEqual(booted, ["sha256:image-2", "sha256:image-1"]);
+  // One image is left, under the shared tag, for running by hand.
+  assert.deepEqual([...tags], [[imageTag("time"), "sha256:image-2"]]);
+});
+
+test("a run tag is one run's own, and carries its start time", () => {
+  assert.match(
+    runTag("time", newRunId(1234)),
+    /^mcp-image-smoke\/time:run-1234-/,
+  );
+  assert.notEqual(newRunId(1234), newRunId(1234));
+});
+
+test("only run tags too old to be in use are swept", () => {
+  const now = 10 * STALE_RUN_TAG_MS;
+  const stale = runTag("git", newRunId(now - STALE_RUN_TAG_MS - 1));
+  const stuck = runTag("time", newRunId(now - STALE_RUN_TAG_MS - 1));
+  const live = runTag("git", newRunId(now - STALE_RUN_TAG_MS));
+  const removed = [];
+  const docker = (args) => {
+    if (args[0] !== "image") removed.push(args.at(-1));
+    if (args[0] === "rmi") {
+      return { status: args[1] === stuck ? 1 : 0, stdout: "" };
+    }
+    return {
+      status: 0,
+      stdout: `${[stale, stuck, live, imageTag("git"), "other/git:run-1-a"].join("\n")}\n`,
+    };
+  };
+  assert.deepEqual(removeStaleRunTags(docker, now), [stale]);
+  // Each one's container goes first: it would keep the image in use.
+  const container = (tag) => tag.replace("/", "-").replace(":run-", "-");
+  assert.deepEqual(removed, [container(stale), stale, container(stuck), stuck]);
+});
+
+test("main sweeps what killed runs left before it builds", async (t) => {
+  const left = runTag("memory", newRunId(1));
+  const { docker, calls } = fakeDocker({ image: { stdout: `${left}\n` } });
+  const { result, output } = await quietly(t, () =>
+    main(["--server", "time"], {
+      docker,
+      check: async () => void calls.push({ args: ["check"] }),
+    }),
+  );
+  assert.equal(result, 0);
+  assert.deepEqual(
+    calls.map((c) => c.args[0]),
+    ["version", "image", "rm", "rmi", "check"],
+  );
+  assert.deepEqual(calls[3].args, ["rmi", left]);
+  assert.ok(output.includes(left));
 });
