@@ -96,6 +96,14 @@
             "description": "Number of context lines to show around each change. Must be at least 0. Defaults to 3.",
             "minimum": 0,
             "type": "integer"
+          },
+          "paths": {
+            "default": [],
+            "description": "Limit the diff to these files and directories, relative to the repository root. Each is a literal name, not a pattern. Omit it, or pass an empty list, for every change",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -322,7 +330,7 @@
               }
             ],
             "default": null,
-            "description": "Optional: only show commits at or after this time. Omit for no lower bound. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')"
+            "description": "Optional: only show commits at or after this time. Omit for no lower bound. A YYYY-MM-DD date means the start of that day. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current time of day on that date."
           },
           "end_timestamp": {
             "anyOf": [
@@ -334,7 +342,7 @@
               }
             ],
             "default": null,
-            "description": "Optional: only show commits at or before this time. Omit for no upper bound. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')"
+            "description": "Optional: only show commits at or before this time. Omit for no upper bound. A YYYY-MM-DD date means the end of that day, so the whole day is included. Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current time of day on that date."
           }
         },
         "required": [
@@ -449,7 +457,7 @@
     },
     {
       "name": "git_show",
-      "description": "Shows the contents of a commit, or of a file or directory given as <revision>:<path>",
+      "description": "Shows the contents of a commit, or of a file or directory given as <revision>:<path>. A merge commit names its parents on a Merge line and shows only the hunks that differ from every parent, so a clean merge usually shows no patch; git_diff with target <merge>^..<merge> shows what the merge brought in",
       "inputSchema": {
         "properties": {
           "repo_path": {

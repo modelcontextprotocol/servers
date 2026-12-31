@@ -10,10 +10,12 @@ means changing that test.
 
 import json
 import re
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -438,6 +440,238 @@ async def test_git_diff_range_endpoints_are_validated(
     assert await call(
         None, "git_diff", {"repo_path": str(root_of(repo)), "target": target}
     ) == tool_error("git_diff", message)
+
+
+def _diffed(result: dict[str, Any]) -> list[str]:
+    """The `diff --git` header lines of a git_diff result."""
+    assert result["isError"] is False
+    lines = result["content"][0]["text"].splitlines()
+    return [line for line in lines if line.startswith("diff --git ")]
+
+
+def _change_files(repo: git.Repo, *names: str) -> None:
+    """Commit each named file, then change each in the working tree."""
+    root = root_of(repo)
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("before\n", newline="\n")
+    repo.git.add("--all")
+    repo.index.commit("add files")
+    for name in names:
+        (root / name).write_text("after\n", newline="\n")
+
+
+@pytest.mark.parametrize(
+    ("paths", "selected"),
+    [
+        # The case the issue reports: one package's file, without the others'.
+        (["packages/chart/legend.js"], ["packages/chart/legend.js"]),
+        # A directory, with and without a trailing slash, takes all under it.
+        (["packages/chart"], ["packages/chart/legend.js", "packages/chart/sub/a.js"]),
+        (["packages/chart/"], ["packages/chart/legend.js", "packages/chart/sub/a.js"]),
+        # Several paths, in git's order; one that repeats another adds nothing.
+        (
+            ["packages/table/labels.js", "packages/chart/sub", "packages/chart/sub"],
+            ["packages/chart/sub/a.js", "packages/table/labels.js"],
+        ),
+        # "." is every change, and ".." is fine while it stays inside.
+        (
+            ["."],
+            [
+                "packages/chart/legend.js",
+                "packages/chart/sub/a.js",
+                "packages/table/labels.js",
+            ],
+        ),
+        (["packages/chart/../table"], ["packages/table/labels.js"]),
+        # Unchanged, unknown, or below a file: nothing to show, not an error.
+        (["test.txt"], []),
+        (["nope.txt"], []),
+        (["test.txt/below"], []),
+    ],
+)
+async def test_git_diff_limited_to_paths(
+    repo: git.Repo, paths: list[str], selected: list[str]
+):
+    """`paths` limits the patch to the files and directories named (#6023)."""
+    _change_files(
+        repo,
+        "packages/chart/legend.js",
+        "packages/chart/sub/a.js",
+        "packages/table/labels.js",
+    )
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root_of(repo)), "target": "HEAD", "paths": paths},
+    )
+    assert _diffed(result) == [f"diff --git a/{f} b/{f}" for f in selected]
+
+
+async def test_git_diff_with_no_paths_is_the_whole_diff(repo: git.Repo):
+    _change_files(repo, "a.txt", "b/c.txt")
+    args = {"repo_path": str(root_of(repo)), "target": "HEAD"}
+    omitted = await call(None, "git_diff", args)
+    assert omitted == text_result(
+        "Diff with HEAD:\n" + repo.git.diff("--unified=3", "HEAD")
+    )
+    assert await call(None, "git_diff", {**args, "paths": []}) == omitted
+
+
+async def test_git_diff_paths_are_literal_names(repo: git.Repo):
+    """No glob and no `:` magic: a name selects the file that has it, even one
+    that would be read as a pattern, magic or an option, and nothing else."""
+    odd = ["[a].txt", "--output=evil.txt"]
+    if sys.platform != "win32":  # Windows allows no "*" or ":" in a name
+        odd += ["*.txt", ":!a.txt", ":x"]
+    _change_files(repo, "a.txt", *odd)
+    args = {"repo_path": str(root_of(repo)), "target": "HEAD"}
+    for name in odd:
+        result = await call(None, "git_diff", {**args, "paths": [name]})
+        assert _diffed(result) == [f"diff --git a/{name} b/{name}"]
+    # With no file of that name, a pattern matches nothing.
+    result = await call(None, "git_diff", {**args, "paths": ["[a-z].txt", ":/", "**"]})
+    assert _diffed(result) == []
+    assert not (root_of(repo) / "evil.txt").exists()
+
+
+async def test_git_diff_paths_deleted_or_only_in_the_target(repo: git.Repo):
+    root = root_of(repo)
+    _diverge(repo)
+    (root / "test.txt").unlink()
+    args = {"repo_path": str(root), "paths": ["test.txt", "feature.txt"]}
+    # test.txt is gone from the working tree; feature.txt was never on main.
+    result = await call(None, "git_diff", {**args, "target": "feature"})
+    assert _diffed(result) == [
+        "diff --git a/feature.txt b/feature.txt",
+        "diff --git a/test.txt b/test.txt",
+    ]
+    assert result["content"][0]["text"].count("deleted file mode") == 2
+    # A range is limited in the same way: main.txt changed in it too.
+    result = await call(None, "git_diff", {**args, "target": "main..feature"})
+    assert _diffed(result) == ["diff --git a/feature.txt b/feature.txt"]
+
+
+async def test_git_diff_takes_the_paths_git_diff_summary_lists(repo: git.Repo):
+    """A summary's paths select the same files, a rename's two included."""
+    root = root_of(repo)
+    # Windows allows no tab in a name.
+    names = ["日本語.txt"] + (["tab\tname.txt"] if sys.platform != "win32" else [])
+    _change_files(repo, *names, "other.txt")
+    repo.git.mv("test.txt", "renamed.txt")
+    args = {"repo_path": str(root), "target": "HEAD"}
+    summary = await call(None, "git_diff_summary", {**args, "scope": "revision"})
+    files = {f["path"]: f for f in summary["structuredContent"]["files"]}
+    assert files["renamed.txt"]["old_path"] == "test.txt"
+
+    for name in names:
+        assert name in files
+        result = await call(None, "git_diff", {**args, "paths": [name]})
+        assert len(_diffed(result)) == 1
+        assert "-before\n+after" in result["content"][0]["text"]
+    both = await call(None, "git_diff", {**args, "paths": ["test.txt", "renamed.txt"]})
+    assert "rename from test.txt\nrename to renamed.txt" in both["content"][0]["text"]
+    # git pairs a rename only within the paths it is given.
+    new = await call(None, "git_diff", {**args, "paths": ["renamed.txt"]})
+    assert "new file mode" in new["content"][0]["text"]
+
+
+@pytest.mark.parametrize("extra", [[], ["test.txt"], ["../another.txt"]])
+async def test_git_diff_refuses_paths_outside_the_repository(
+    repo: git.Repo, extra: list[str]
+):
+    """git's own refusal, relative or absolute, alone or beside other paths:
+    two outside paths do not become a comparison of two files (--no-index)."""
+    root = root_of(repo)
+    outside = root.parent / "outside.txt"
+    outside.write_text("SECRET\n", newline="\n")
+    (root.parent / "another.txt").write_text("ANOTHER\n", newline="\n")
+    for path in ("../outside.txt", str(outside)):
+        result = await call(
+            root,
+            "git_diff",
+            {"repo_path": str(root), "target": "HEAD", "paths": [path, *extra]},
+        )
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "is outside repository" in text
+        assert "SECRET" not in text
+
+
+async def test_git_diff_absolute_path_inside_the_repository(repo: git.Repo):
+    _change_files(repo, "a.txt", "b.txt")
+    root = root_of(repo)
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root), "target": "HEAD", "paths": [str(root / "a.txt")]},
+    )
+    assert _diffed(result) == ["diff --git a/a.txt b/a.txt"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="creating a symbolic link needs a privilege"
+)
+async def test_git_diff_path_of_a_link_is_the_link_itself(repo: git.Repo):
+    """A link is selected by its own name wherever it points, and a path never
+    goes through one, so what lies behind it is not read."""
+    root = root_of(repo)
+    outside = root.parent / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET\n", newline="\n")
+    (root / "link").symlink_to("test.txt")
+    repo.git.add("link")
+    repo.index.commit("add link")
+    (root / "link").unlink()
+    (root / "link").symlink_to(outside)
+
+    args = {"repo_path": str(root), "target": "HEAD"}
+    result = await call(root, "git_diff", {**args, "paths": ["link"]})
+    assert _diffed(result) == ["diff --git a/link b/link"]
+    assert (
+        f"-test.txt\n\\ No newline at end of file\n+{outside}"
+        in (result["content"][0]["text"])
+    )
+    result = await call(root, "git_diff", {**args, "paths": ["link/secret.txt"]})
+    assert result == text_result("Diff with HEAD:\n")
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("", "empty string is not a valid pathspec"),
+        # Python's own words: "null byte", or "null character" on Windows.
+        ("a\0b", "embedded null "),
+    ],
+)
+async def test_git_diff_refuses_a_path_that_names_nothing(
+    repo: git.Repo, path: str, message: str
+):
+    # An empty entry is refused, not read as the whole repository.
+    _change_files(repo, "a.txt")
+    result = await call(
+        None,
+        "git_diff",
+        {"repo_path": str(root_of(repo)), "target": "HEAD", "paths": ["a.txt", path]},
+    )
+    assert result["isError"] is True
+    assert message in result["content"][0]["text"]
+
+
+async def test_git_diff_paths_in_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    """Paths are relative to the worktree `repo_path` names, not the main one."""
+    _change_files(repo, "a.txt", "b.txt")
+    linked = tmp_path / "linked"
+    repo.git.worktree("add", "--detach", str(linked))
+    (linked / "a.txt").write_text("linked\n", newline="\n")
+    args = {"repo_path": str(linked), "target": "HEAD"}
+    result = await call(None, "git_diff", {**args, "paths": ["a.txt"]})
+    assert _diffed(result) == ["diff --git a/a.txt b/a.txt"]
+    assert "+linked" in result["content"][0]["text"]
+    # The main worktree's copy is outside this one.
+    outside = str(root_of(repo) / "a.txt")
+    result = await call(None, "git_diff", {**args, "paths": [outside]})
+    assert result["isError"] is True
 
 
 async def test_git_diff_of_non_utf8_content_is_a_normal_result(repo: git.Repo):
@@ -937,6 +1171,152 @@ async def test_git_log_timestamps_filter(repo: git.Repo):
     assert both == text_result("Commit history:\n" + log_entry(repo.head.commit))
 
 
+# US Eastern as a POSIX rule, so no time zone database is needed.
+EASTERN = "EST5EDT,M3.2.0,M11.1.0"
+
+
+def commit_at(repo: git.Repo, date: str, *, root: bool = False) -> None:
+    """An empty commit dated `date`, with the date as its message."""
+    when = datetime.fromisoformat(date)
+    repo.index.commit(
+        date, parent_commits=[] if root else None, author_date=when, commit_date=when
+    )
+
+
+async def logged_subjects(repo: git.Repo, **filters: str) -> list[str]:
+    result = await call(
+        None, "git_log", {"repo_path": str(root_of(repo)), "max_count": 50, **filters}
+    )
+    text = result["content"][0]["text"]
+    return [
+        line.removeprefix("Message: ")
+        for line in reversed(text.splitlines())
+        if line.startswith("Message: ")
+    ]
+
+
+@pytest.mark.parametrize("asked_at", ["00:00:00", "09:00:00", "23:59:59"])
+@pytest.mark.parametrize(
+    ("tz", "day", "before", "within", "after"),
+    [
+        (
+            "UTC",
+            "2025-03-28",
+            "2025-03-27T23:59:59+00:00",
+            [
+                "2025-03-28T00:00:00+00:00",
+                "2025-03-28T12:00:00+00:00",
+                "2025-03-28T23:59:59+00:00",
+            ],
+            "2025-03-29T00:00:00+00:00",
+        ),
+        # The day is the server's, not the one the commit was made in: these
+        # are written in UTC, where the last two fall on March 29.
+        (
+            EASTERN,
+            "2025-03-28",
+            "2025-03-28T03:59:59+00:00",
+            [
+                "2025-03-28T04:00:00+00:00",
+                "2025-03-29T00:00:00+00:00",
+                "2025-03-29T03:59:59+00:00",
+            ],
+            "2025-03-29T04:00:00+00:00",
+        ),
+        # Clocks go forward: a 23-hour day.
+        (
+            EASTERN,
+            "2025-03-09",
+            "2025-03-08T23:59:59-05:00",
+            ["2025-03-09T00:00:00-05:00", "2025-03-09T23:59:59-04:00"],
+            "2025-03-10T00:00:00-04:00",
+        ),
+        # Clocks go back: a 25-hour day.
+        (
+            EASTERN,
+            "2025-11-02",
+            "2025-11-01T23:59:59-04:00",
+            ["2025-11-02T00:00:00-04:00", "2025-11-02T23:59:59-05:00"],
+            "2025-11-03T00:00:00-05:00",
+        ),
+    ],
+    ids=["utc", "eastern", "eastern-23h-day", "eastern-25h-day"],
+)
+async def test_git_log_plain_date_covers_the_whole_local_day(
+    repo: git.Repo,
+    monkeypatch: pytest.MonkeyPatch,
+    asked_at: str,
+    tz: str,
+    day: str,
+    before: str,
+    within: list[str],
+    after: str,
+):
+    # #6041: git gives a date without a time the current time of day, so the
+    # same call returned different commits at each hour. GIT_TEST_DATE_NOW is
+    # the clock git reads, so the result here is proved for three hours.
+    now = datetime.fromisoformat(f"2025-12-30T{asked_at}+00:00")
+    monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(now.timestamp())))
+    monkeypatch.setenv("TZ", tz)
+    commit_at(repo, before, root=True)
+    for date in [*within, after]:
+        commit_at(repo, date)
+
+    assert await logged_subjects(repo, start_timestamp=day, end_timestamp=day) == within
+    assert await logged_subjects(repo, start_timestamp=day) == [*within, after]
+    assert await logged_subjects(repo, end_timestamp=day) == [before, *within]
+    # Git ignores the space around a date, so it is still a plain date.
+    padded = f" {day}\n"
+    assert (
+        await logged_subjects(repo, start_timestamp=padded, end_timestamp=padded)
+        == within
+    )
+
+
+async def test_git_log_plain_date_the_month_does_not_have(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # Git moves February 30 to March 2 rather than refusing it. That is still
+    # how it is read; only the time of day is no longer the clock's.
+    monkeypatch.setenv("TZ", "UTC")
+    day = ["2025-03-02T00:00:00+00:00", "2025-03-02T23:59:59+00:00"]
+    commit_at(repo, "2025-03-01T23:59:59+00:00", root=True)
+    for date in [*day, "2025-03-03T00:00:00+00:00"]:
+        commit_at(repo, date)
+
+    assert (
+        await logged_subjects(
+            repo, start_timestamp="2025-02-30", end_timestamp="2025-02-30"
+        )
+        == day
+    )
+
+
+async def test_git_log_other_formats_reach_git_unchanged(
+    repo: git.Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # Asked at 09:00 on 2025-03-29. Only YYYY-MM-DD means a whole day: a date
+    # in another form without a time still takes the current time of day.
+    now = datetime.fromisoformat("2025-03-29T09:00:00+00:00")
+    monkeypatch.setenv("GIT_TEST_DATE_NOW", str(int(now.timestamp())))
+    monkeypatch.setenv("TZ", "UTC")
+    early, exact, late = (f"2025-03-28T{h}:00:00+00:00" for h in ("08", "09", "10"))
+    commit_at(repo, early, root=True)
+    commit_at(repo, exact)
+    commit_at(repo, late)
+
+    for value in (
+        "2025-03-28T09:00:00",
+        "2025-03-28T11:00:00+02:00",
+        "Mar 28 2025",
+        "2025/03/28",
+        "yesterday",
+        "1 day ago",
+    ):
+        assert await logged_subjects(repo, start_timestamp=value) == [exact, late]
+        assert await logged_subjects(repo, end_timestamp=value) == [early, exact]
+
+
 async def test_git_log_empty_window_names_the_filter(repo: git.Repo):
     # #5552: a small model asked for the latest commit passed "now" for both
     # timestamps, got a bare "Commit history:" and concluded the repository
@@ -1365,6 +1745,172 @@ async def test_git_show_initial_commit_diffs_against_empty_tree(repo: git.Repo):
     )
 
 
+def write_and_commit(repo: git.Repo, name: str, text: str) -> git.Commit:
+    (root_of(repo) / name).write_text(text, encoding="utf-8", newline="\n")
+    repo.index.add([name])
+    return repo.index.commit(f"write {name}")
+
+
+def merge_commit(
+    repo: git.Repo, first: git.Commit, *others: git.Commit, **files: str
+) -> git.Commit:
+    """A merge of `others` into `first`: the files of each, then `files`, the
+    text the merge itself gives a path (a resolution, or an unrelated edit)."""
+    repo.git.checkout("--detach", first.hexsha)
+    for other in others:
+        for item in other.diff(repo.merge_base(first, other)[0]):
+            assert item.a_path is not None
+            repo.git.checkout(other.hexsha, "--", item.a_path)
+    for stem, text in files.items():
+        path = f"{stem}.txt"
+        (root_of(repo) / path).write_text(text, encoding="utf-8", newline="\n")
+        repo.git.add(path)
+    repo.index.update()
+    return repo.index.commit("merge\n\nbody", parent_commits=[first, *others])
+
+
+def as_git_shows(repo: git.Repo, revision: str) -> str:
+    """What `git show --date=iso` prints, every newline kept."""
+    return repo.git(c="core.quotepath=false").show(
+        "--date=iso", "--no-color", revision, strip_newline_in_stdout=False
+    )
+
+
+async def show(repo: git.Repo, revision: str) -> str:
+    return show_text(
+        await call(
+            None, "git_show", {"repo_path": str(root_of(repo)), "revision": revision}
+        )
+    )
+
+
+@pytest.mark.parametrize("abbrev", [None, "12", "no"])
+async def test_git_show_clean_merge_names_its_parents_and_has_no_patch(
+    repo: git.Repo, abbrev: str | None
+):
+    # #6026: the first-parent patch presented the merged branch's changes as
+    # the merge commit's own, and nothing said the commit was a merge.
+    base = repo.head.commit
+    side = write_and_commit(repo, "side.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "main.txt", "main\n")
+    merge = merge_commit(repo, main, side)
+    if abbrev is not None:
+        with repo.config_writer() as config:
+            config.set_value("core", "abbrev", abbrev)
+    text = await show(repo, merge.hexsha)
+    short = {None: 7, "12": 12, "no": 40}[abbrev]
+    commit_line, rest = show_header(merge).split("\n", 1)
+    assert re.fullmatch(
+        rf"Merge: {main.hexsha[:short]}\w* {side.hexsha[:short]}\w*",
+        text.splitlines()[1],
+    )
+    assert text == f"{commit_line}\n{text.splitlines()[1]}\n{rest}\n"
+    assert text == as_git_shows(repo, merge.hexsha)
+    # The description and README send the model here for what was merged.
+    brought_in = await call(
+        None,
+        "git_diff",
+        {
+            "repo_path": str(root_of(repo)),
+            "target": f"{merge.hexsha}^..{merge.hexsha}",
+        },
+    )
+    assert "+++ b/side.txt" in show_text(brought_in)
+    assert "main.txt" not in show_text(brought_in)
+
+
+async def test_git_show_octopus_merge_names_every_parent(repo: git.Repo):
+    base = repo.head.commit
+    heads = []
+    for name in ("one", "two", "three"):
+        repo.git.checkout("--detach", base.hexsha)
+        heads.append(write_and_commit(repo, f"{name}.txt", f"{name}\n"))
+    merge = merge_commit(repo, *heads)
+    text = await show(repo, merge.hexsha)
+    named = text.splitlines()[1].removeprefix("Merge: ").split(" ")
+    assert len(named) == 3
+    for short, head in zip(named, heads, strict=True):
+        assert head.hexsha.startswith(short)
+    assert "+++" not in text
+    assert text == as_git_shows(repo, merge.hexsha)
+
+
+async def test_git_show_resolved_conflict_is_a_combined_diff(repo: git.Repo):
+    # Only the resolution differs from both parents. The merged-in clean.txt
+    # does not, so it is left out. The non-ASCII name prints as written, and
+    # configured colors and prefixes stay out of the patch.
+    base = repo.head.commit
+    write_and_commit(repo, "clean.txt", "clean\n")
+    side = write_and_commit(repo, "é.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "é.txt", "main\n")
+    merge = merge_commit(repo, main, side, é="resolved\n")
+    expected = as_git_shows(repo, merge.hexsha)
+    with repo.config_writer() as config:
+        config.set_value("color", "ui", "always")
+        config.set_value("diff", "noprefix", "true")
+    text = await show(repo, merge.hexsha)
+    assert text.endswith(
+        "\n--- a/é.txt\n+++ b/é.txt\n@@@ -1,1 -1,1 +1,1 @@@\n"
+        "- main\n -side\n++resolved\n"
+    )
+    assert "clean.txt" not in text
+    assert text == expected
+
+
+async def test_git_show_clean_merge_of_nearby_edits_has_a_patch(repo: git.Repo):
+    # Git merges these edits by itself, but they fall in one hunk, which then
+    # differs from both parents: a patch does not prove there was a conflict.
+    lines = [f"line {n}\n" for n in range(1, 6)]
+    base = repo.head.commit
+    side = write_and_commit(
+        repo, "test.txt", "".join([*lines[:2], "side\n", *lines[3:]])
+    )
+    repo.git.checkout("--detach", base.hexsha)
+    write_and_commit(repo, "test.txt", "".join(["main\n", *lines[1:]]))
+    repo.git.merge("--no-ff", "-m", "merge", side.hexsha)
+    text = await show(repo, "HEAD")
+    assert "\n -line 1\n +main\n" in text
+    assert "\n- line 3\n+ side\n" in text
+    assert text == as_git_shows(repo, "HEAD")
+
+
+async def test_git_show_edit_made_while_merging_is_shown(repo: git.Repo):
+    # A change neither parent has, made in the merge commit itself.
+    base = repo.head.commit
+    side = write_and_commit(repo, "side.txt", "side\n")
+    repo.git.checkout("--detach", base.hexsha)
+    main = write_and_commit(repo, "main.txt", "main\n")
+    merge = merge_commit(repo, main, side, extra="extra\n")
+    text = await show(repo, merge.hexsha)
+    assert "\n+++ b/extra.txt\n@@@ -1,0 -1,0 +1,1 @@@\n++extra\n" in text
+    assert "side.txt" not in text
+    assert text == as_git_shows(repo, merge.hexsha)
+
+
+@pytest.mark.parametrize("merge_tip", [False, True])
+async def test_git_show_shallow_boundary_is_shown_as_a_root(
+    repo: git.Repo, tmp_path: Path, merge_tip: bool
+):
+    # The commit names parents a depth-1 clone never fetched. Git shows such a
+    # commit as one with no parents; the tool failed on the missing object.
+    base = repo.head.commit
+    tip = write_and_commit(repo, "tip.txt", "tip\n")
+    if merge_tip:
+        repo.git.checkout("--detach", base.hexsha)
+        tip = merge_commit(repo, write_and_commit(repo, "main.txt", "main\n"), tip)
+    repo.git.branch("tip", tip.hexsha)
+    url = root_of(repo).as_uri()
+    with git.Repo.clone_from(
+        url, tmp_path / "shallow", depth=1, branch="tip"
+    ) as shallow:
+        text = await show(shallow, "HEAD")
+    assert text.startswith(show_header(tip) + "\n--- /dev/null\n")
+    assert "+++ b/test.txt\n" in text
+    assert "+++ b/tip.txt\n" in text
+
+
 async def test_git_show_deleted_file_diffs_to_dev_null(repo: git.Repo):
     repo.index.remove(["test.txt"], working_tree=True)
     commit = repo.index.commit("delete")
@@ -1534,6 +2080,64 @@ async def test_git_show_refuses_the_paths_git_refuses(
         None, "git_show", {"repo_path": str(root), "revision": revision}
     )
     assert result == tool_error("git_show", message)
+
+
+@pytest.fixture(params=["bare", "configured"])
+def gitlinks(repo: git.Repo, request: pytest.FixtureRequest) -> dict[str, str]:
+    """Two gitlinks, with and without a `.gitmodules` entry, by path: one to a
+    commit this repository does not have, one to a commit it does."""
+    links = {"sub": "1" * 40, "deep/own": repo.head.commit.hexsha}
+    modules = root_of(repo) / ".gitmodules"
+    if request.param == "configured":
+        modules.write_text(
+            "".join(
+                f'[submodule "name of {path}"]\n\tpath = {path}\n\turl = ../x\n'
+                for path in links
+            )
+        )
+        repo.git.add(".gitmodules")
+    for path, sha in links.items():
+        repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
+    repo.git.commit("-m", "add gitlinks")
+    return links
+
+
+@pytest.mark.parametrize("path", ["sub", "deep/own"])
+@pytest.mark.parametrize("spec", ["HEAD:{}", "HEAD:{}/", "HEAD:./{}", ":{}", ":./{}"])
+async def test_git_show_submodule_path_is_an_error_naming_its_commit(
+    repo: git.Repo, gitlinks: dict[str, str], path: str, spec: str
+):
+    # #6022: this was an AttributeError from GitPython's repr, or, through the
+    # index, the raw commit object when this repository had one with that SHA.
+    revision = spec.format(path)
+    result = await call(
+        None, "git_show", {"repo_path": str(root_of(repo)), "revision": revision}
+    )
+    assert result == tool_error(
+        "git_show",
+        f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+        f"records commit {gitlinks[path]} of the submodule's own repository, "
+        "which git_show does not read",
+    )
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_lists_a_directory_holding_a_submodule(repo: git.Repo):
+    # Named by path, as git lists it, not by the name `.gitmodules` gives it.
+    listed = (await show(repo, "HEAD:")).split("\n")
+    assert [name for name in listed if name != ".gitmodules"] == [
+        "deep/",
+        "sub",
+        "test.txt",
+    ]
+    for revision in ("HEAD:deep", "HEAD:deep/", "HEAD:./deep/"):
+        assert await show(repo, revision) == "own"
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_commit_that_adds_a_submodule(repo: git.Repo):
+    text = await show(repo, "HEAD")
+    assert f"+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit {'1' * 40}\n" in text
 
 
 async def test_git_show_revision_path_not_found_is_error(repo: git.Repo):

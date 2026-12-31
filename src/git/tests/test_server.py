@@ -467,7 +467,7 @@ def test_git_commit(test_repository):
 
 
 def test_git_commit_refuses_when_nothing_is_staged(test_repository):
-    # #4762: repo.index.commit() writes a tree unconditionally, so each of
+    # #4762: a tree is written whatever the index holds, so each of
     # these used to come back as a hash for an empty commit.
     head_before = test_repository.head.commit.hexsha
     working_file = Path(test_repository.working_dir) / "test.txt"
