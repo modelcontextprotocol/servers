@@ -1693,16 +1693,16 @@ export class KnowledgeGraphManager {
     options: SearchNodesOptions = {},
   ): Promise<ReadGraphResult> {
     const graph = await this.loadGraph();
+    const needle = searchForm(query);
+    const matches = (text: string) => searchForm(text).includes(needle);
 
     // Filter entities
     const filteredEntities = graph.entities
       .filter(
         (e) =>
-          e.name.toLowerCase().includes(query.toLowerCase()) ||
-          e.entityType.toLowerCase().includes(query.toLowerCase()) ||
-          e.observations.some((o) =>
-            o.toLowerCase().includes(query.toLowerCase()),
-          ),
+          matches(e.name) ||
+          matches(e.entityType) ||
+          e.observations.some(matches),
       )
       .slice(0, options.limit);
 
@@ -1776,6 +1776,15 @@ export interface ReadEntity extends Entity {
 export interface ReadGraphResult {
   entities: ReadEntity[];
   relations: Relation[];
+}
+
+// The form in which search_nodes compares the query with a stored string.
+// toLowerCase picks the form of a Greek capital sigma from its position (final
+// "ς" at the end of a word, "σ" elsewhere), so a query ending in one would
+// miss the same letters inside a longer word (#6042). Both are the same
+// letter, so both compare as "σ". Only case is folded, not accents.
+function searchForm(text: string): string {
+  return text.toLowerCase().replaceAll("ς", "σ");
 }
 
 // Keep each entity's first observationLimit observations, in the order they
