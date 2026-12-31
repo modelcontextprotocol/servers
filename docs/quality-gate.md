@@ -218,7 +218,13 @@ dispatch, and a failed lookup all count as not a draft.
   and re-run. It builds from the working tree, with the command each
   Dockerfile documents (the repository root as the context for a TypeScript
   server, the server's directory for a Python one), under the tag
-  `mcp-image-smoke/<server>:local`, which each run reuses. A build with warm
+  `mcp-image-smoke/<server>:local`, which each run moves to its own image and
+  leaves there, so the last image built can be run by hand. While a run is
+  going, its image also has a tag of the run's own,
+  `mcp-image-smoke/<server>:run-<id>`, so gates for one server can overlap
+  without deleting each other's image (#6066). The run removes that tag when
+  it ends; one left by a killed run is removed, with its container, by the next run
+  that builds an image once it is a day old. A build with warm
   layers takes a few seconds per image. `-- --server <name>` or `-- --all`
   builds images regardless, and `-- --list` prints the selection without
   building. In CI a manual run of `image-smoke.yml` builds all seven.
