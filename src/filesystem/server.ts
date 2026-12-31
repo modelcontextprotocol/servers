@@ -276,7 +276,7 @@ const DirectoryTreeArgsSchema = z.object({
     .default([])
     .describe(
       "Patterns for entries to leave out, with their contents, matched against each entry's path relative to path. " +
-        "A pattern with no '*' matches that name at any depth ('node_modules' leaves out every node_modules directory); " +
+        "A pattern with no '*' matches that name literally, at any depth ('node_modules' leaves out every node_modules directory, '[id]' every one called [id]); " +
         "a pattern with '*' is a glob matched as written, and one ending in '/**' also leaves out the directory it names.",
     ),
   depth: z
@@ -318,7 +318,8 @@ const SearchFilesArgsSchema = z.object({
     .string()
     .describe(
       "Glob matched against each entry's path relative to path, never its content: " +
-        "'*.ts' matches directly under path, '**/*.ts' at any depth.",
+        "'*.ts' matches directly under path, '**/*.ts' at any depth. " +
+        "A leading '#' or '!' is part of the name, not a comment or a negation: to leave entries out, use excludePatterns.",
     ),
   excludePatterns: z
     .array(z.string())
@@ -326,7 +327,7 @@ const SearchFilesArgsSchema = z.object({
     .default([])
     .describe(
       "Patterns for entries to leave out, with their contents, matched against each entry's path relative to path. " +
-        "A pattern with no '*' matches that name at any depth ('node_modules' leaves out every node_modules directory); " +
+        "A pattern with no '*' matches that name literally, at any depth ('node_modules' leaves out every node_modules directory, '[id]' every one called [id]); " +
         "a pattern with '*' is a glob matched as written, and one ending in '/**' also leaves out the directory it names.",
     ),
 });
