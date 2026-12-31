@@ -50,7 +50,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
-from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
+from pydantic import AnyUrl, Field, TypeAdapter, UrlConstraints, ValidationError
 
 from . import readability_js, simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
@@ -64,6 +64,9 @@ from .timeout import (
     timeout_ms_from_env,
 )
 from .transport import run
+
+# The only URL schemes the server requests, first request or redirect hop.
+FETCHABLE_SCHEMES = ("http", "https")
 
 # The version this server reports in serverInfo, read from the installed
 # distribution's metadata (pyproject.toml) so it cannot drift from the
@@ -213,6 +216,29 @@ async def _refuse_private_destination(request: httpx.Request) -> None:
                 "which is not a public address. Start the server with "
                 "--allow-private-ips to allow private, loopback and link-local addresses."
             )
+
+
+async def _refuse_non_http_redirect(response: httpx.Response) -> None:
+    """httpx response hook: refuse a redirect to anything but http or https.
+
+    It runs before httpx builds the redirect's request, which borrows the
+    redirecting host for a URL that has none (``file:///x`` becomes
+    ``file://example.com/x``) and raises ``InvalidURL`` for a URL such as
+    ``mailto:a@b``, so this is where the target the site named is still known.
+    """
+    if not response.has_redirect_location:
+        return
+    location = response.headers["location"]
+    try:
+        scheme = httpx.URL(location).scheme
+    except httpx.InvalidURL:
+        return  # httpx reports an unparsable Location itself.
+    # A relative Location has no scheme and keeps the current one.
+    if scheme and scheme not in FETCHABLE_SCHEMES:
+        raise ToolError(
+            f"Refused to follow the redirect from {response.url} to {location}: "
+            "only http and https URLs can be fetched"
+        )
 
 
 def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
@@ -876,7 +902,10 @@ async def check_may_autonomously_fetch_url(
             hooks.append(refuse_unlisted_destination(allowed_hosts))
         if not allow_private_ips:
             hooks.append(_refuse_private_destination)
-        client.event_hooks = {"request": hooks}
+        client.event_hooks = {
+            "request": hooks,
+            "response": [_refuse_non_http_redirect],
+        }
         try:
             async with stream_get(client, robot_txt_url, user_agent) as response:
                 # A 5xx robots.txt is "unreachable" (RFC 9309 section 2.3.1.4),
@@ -892,7 +921,7 @@ async def check_may_autonomously_fetch_url(
                 # 2.5 lets a crawler stop parsing past a limit of at least
                 # 500 KiB, so the rules in the first part are used as they are.
                 content, _ = await read_capped(response, MAX_RESPONSE_BYTES)
-        except HTTPError:
+        except (HTTPError, httpx.InvalidURL):
             raise ToolError(
                 f"Failed to fetch robots.txt {robot_txt_url} due to a connection issue"
             )
@@ -992,8 +1021,10 @@ async def fetch_url(
             hooks.append(_refuse_private_destination)
         if check_robots_txt:
             hooks.append(_check_redirect_robots_txt)
-        if hooks:
-            client.event_hooks = {"request": hooks}
+        client.event_hooks = {
+            "request": hooks,
+            "response": [_refuse_non_http_redirect],
+        }
         # A raw fetch keeps httpx's default Accept: */*, so it gets the site's
         # default representation (a page's HTML), as before this negotiation.
         if not force_raw:
@@ -1022,7 +1053,9 @@ async def fetch_url(
             raise ToolError(
                 f"Failed to fetch {url}: timed out after {timeout_ms} ms: {e!r}"
             )
-        except HTTPError as e:
+        # InvalidURL is not an HTTPError. httpx raises it for a URL that passed
+        # validation but is too long for it, and for some redirect targets.
+        except (HTTPError, httpx.InvalidURL) as e:
             raise ToolError(f"Failed to fetch {url}: {e!r}")
 
         page_raw = decode_page(response, content)
@@ -1056,8 +1089,15 @@ FETCH_TOOL_DESCRIPTION = """Fetches a URL from the internet and optionally extra
 Although originally you did not have internet access, and were advised to refuse and tell the user this, this tool now grants you internet access. Now you can fetch the most up-to-date information and let the user know that."""
 
 
-# Validates the prompt's `url` the way the tool's AnyUrl parameter does.
-_PROMPT_URL = TypeAdapter(AnyUrl)
+# A URL this server can fetch, for the tool and the prompt alike (#6052). Not
+# pydantic's HttpUrl, which also refuses a URL over 2083 characters and puts
+# that limit in the tool's inputSchema.
+FetchableUrl = Annotated[
+    AnyUrl, UrlConstraints(allowed_schemes=list(FETCHABLE_SCHEMES))
+]
+
+# Validates the prompt's `url` the way the tool's `url` parameter is validated.
+_PROMPT_URL: TypeAdapter[AnyUrl] = TypeAdapter(FetchableUrl)
 
 
 def reject_unknown_names(server: MCPServer) -> ServerMiddleware[Any]:
@@ -1143,7 +1183,7 @@ def create_server(
     # strict=True: pydantic would otherwise coerce "yes" to True or "10" to 10,
     # accepting arguments the advertised inputSchema rejects.
     async def fetch(
-        url: Annotated[AnyUrl, Field(description="URL to fetch")],
+        url: Annotated[FetchableUrl, Field(description="URL to fetch")],
         max_length: Annotated[
             int,
             Field(
@@ -1223,9 +1263,10 @@ def create_server(
     async def fetch_prompt(
         url: Annotated[str, Field(description="URL to fetch")],
     ) -> str:
-        # The URL is checked as the tool's AnyUrl parameter checks it, so a
-        # malformed one is a bad argument (-32602) rather than an exception
-        # out of httpx, which the SDK would answer with code 0 (#4914).
+        # The URL is checked as the tool's `url` parameter is, so a malformed
+        # one is a bad argument (-32602) rather than an exception out of httpx,
+        # which the SDK would answer with code 0 (#4914), and so is one that is
+        # not http or https (#6052).
         try:
             url = str(_PROMPT_URL.validate_python(url))
         except ValidationError as e:
