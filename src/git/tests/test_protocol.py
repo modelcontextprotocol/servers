@@ -1702,6 +1702,64 @@ async def test_git_show_refuses_the_paths_git_refuses(
     assert result == tool_error("git_show", message)
 
 
+@pytest.fixture(params=["bare", "configured"])
+def gitlinks(repo: git.Repo, request: pytest.FixtureRequest) -> dict[str, str]:
+    """Two gitlinks, with and without a `.gitmodules` entry, by path: one to a
+    commit this repository does not have, one to a commit it does."""
+    links = {"sub": "1" * 40, "deep/own": repo.head.commit.hexsha}
+    modules = root_of(repo) / ".gitmodules"
+    if request.param == "configured":
+        modules.write_text(
+            "".join(
+                f'[submodule "name of {path}"]\n\tpath = {path}\n\turl = ../x\n'
+                for path in links
+            )
+        )
+        repo.git.add(".gitmodules")
+    for path, sha in links.items():
+        repo.git.update_index("--add", "--cacheinfo", f"160000,{sha},{path}")
+    repo.git.commit("-m", "add gitlinks")
+    return links
+
+
+@pytest.mark.parametrize("path", ["sub", "deep/own"])
+@pytest.mark.parametrize("spec", ["HEAD:{}", "HEAD:{}/", "HEAD:./{}", ":{}", ":./{}"])
+async def test_git_show_submodule_path_is_an_error_naming_its_commit(
+    repo: git.Repo, gitlinks: dict[str, str], path: str, spec: str
+):
+    # #6022: this was an AttributeError from GitPython's repr, or, through the
+    # index, the raw commit object when this repository had one with that SHA.
+    revision = spec.format(path)
+    result = await call(
+        None, "git_show", {"repo_path": str(root_of(repo)), "revision": revision}
+    )
+    assert result == tool_error(
+        "git_show",
+        f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+        f"records commit {gitlinks[path]} of the submodule's own repository, "
+        "which git_show does not read",
+    )
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_lists_a_directory_holding_a_submodule(repo: git.Repo):
+    # Named by path, as git lists it, not by the name `.gitmodules` gives it.
+    listed = (await show(repo, "HEAD:")).split("\n")
+    assert [name for name in listed if name != ".gitmodules"] == [
+        "deep/",
+        "sub",
+        "test.txt",
+    ]
+    for revision in ("HEAD:deep", "HEAD:deep/", "HEAD:./deep/"):
+        assert await show(repo, revision) == "own"
+
+
+@pytest.mark.usefixtures("gitlinks")
+async def test_git_show_commit_that_adds_a_submodule(repo: git.Repo):
+    text = await show(repo, "HEAD")
+    assert f"+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit {'1' * 40}\n" in text
+
+
 async def test_git_show_revision_path_not_found_is_error(repo: git.Repo):
     result = await call(
         None,

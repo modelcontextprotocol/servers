@@ -31,11 +31,12 @@
 
 import logging
 import os
+import posixpath
 import re
 import stat
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from enum import Enum
 from functools import wraps
@@ -812,6 +813,17 @@ def git_merge(
     )
 
 
+def _is_gitlink(obj: git.Object) -> bool:
+    """Whether a path resolved to a submodule's entry, a commit of another
+    repository. GitPython gives a Submodule for one found in a tree, and a
+    Blob with a gitlink's mode for one found in the index (`:<path>`). A Blob
+    looked up by its id alone has no mode, and raises when asked for it."""
+    return isinstance(obj, git.Submodule) or (
+        isinstance(obj, git.Blob)
+        and getattr(obj, "mode", None) == git.Submodule.k_default_mode
+    )
+
+
 def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     """Resolve git_show's revision, taking `<rev>:<path>` paths as git does.
 
@@ -822,6 +834,10 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     a spec with a path, git's own rev-parse resolves it to an object id
     instead, so git_show accepts exactly the paths git does. A spec git
     refuses too raises GitPython's original error.
+
+    A submodule's path is looked for first, in the same two forms: git gives
+    only the SHA it records, which says nothing of being a submodule's, and
+    refuses the trailing slash (#6022).
     """
     try:
         return repo.rev_parse(revision)
@@ -830,6 +846,11 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         # in the tree; ValueError for a spec GitPython cannot apply.
         if ":" not in revision:
             raise
+        rev, _, path = revision.partition(":")
+        with suppress(ODBError, ValueError, KeyError):
+            entry = repo.rev_parse(f"{rev}:{posixpath.normpath(path)}")
+            if _is_gitlink(entry):
+                return entry
         try:
             # The caller already refused a leading '-', so the spec cannot be
             # read as an option.
@@ -867,11 +888,22 @@ def git_show(repo: git.Repo, revision: str) -> str:
             f"Invalid revision: '{revision}' - cannot start with '-'"
         )
     obj = _resolve_show_revision(repo, revision)
+    if _is_gitlink(obj):
+        # Never looked up here, even when this repository happens to hold a
+        # commit with that SHA: it would read as this repository's own.
+        raise ValueError(
+            f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+            f"records commit {obj.hexsha} of the submodule's own repository, "
+            "which git_show does not read"
+        )
     if isinstance(obj, git.Blob):
         return obj.data_stream.read().decode("utf-8", errors="replace")
     if isinstance(obj, git.Tree):
+        # The name comes from the path: a Submodule's `name` is the one its
+        # configuration gives it, and raises when there is none (#6022).
         return "\n".join(
-            f"{item.name}/" if isinstance(item, git.Tree) else item.name for item in obj
+            posixpath.basename(item.path) + ("/" if isinstance(item, git.Tree) else "")
+            for item in obj
         )
     commit = repo.commit(revision)
     message = commit.message
