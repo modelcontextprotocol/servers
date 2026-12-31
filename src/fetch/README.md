@@ -20,7 +20,7 @@ The markdown of an HTML page opens with the page's title as a `#` heading (its `
 ### Available Tools
 
 - `fetch` - Fetches a URL from the internet and extracts its contents as markdown.
-    - `url` (string, required): URL to fetch
+    - `url` (string, required): URL to fetch, `http` or `https` only
     - `max_length` (integer, optional): Maximum number of characters to return (default: 5000)
     - `start_index` (integer, optional): Start content from this character index (default: 0)
     - `raw` (boolean, optional): Return the HTTP response body without HTML simplification (default: false). Fetch does not run page JavaScript, with or without `raw`: if a script adds the text you need after page load, use a browser tool
@@ -32,12 +32,13 @@ The markdown of an HTML page opens with the page's title as a `#` heading (its `
 - **fetch**
   - Fetch a URL and extract its contents as markdown
   - Arguments:
-    - `url` (string, required): URL to fetch
+    - `url` (string, required): URL to fetch, `http` or `https` only
 
 ### Errors
 
 - A failed fetch (a robots.txt refusal, an unreachable page, an HTTP error status, a refused private address, an unusable proxy setting, a response body over the [size limit](#response-size)) and arguments that do not match the tool's schema are returned as a tool result with `isError: true`, whose text starts `Error executing tool fetch:` and says what went wrong, so the model can read it and decide what to do.
-- Calling a tool the server does not have is a JSON-RPC protocol error, `-32602` (`Unknown tool: <name>`), as the specification requires. So is getting a prompt it does not have (`Unknown prompt: <name>`), or the `fetch` prompt without its `url` (`URL is required`) or with a `url` that is not a valid URL (`Invalid URL '<url>': <reason>`).
+- Calling a tool the server does not have is a JSON-RPC protocol error, `-32602` (`Unknown tool: <name>`), as the specification requires. So is getting a prompt it does not have (`Unknown prompt: <name>`), or the `fetch` prompt without its `url` (`URL is required`) or with a `url` that is not a valid `http` or `https` URL (`Invalid URL '<url>': <reason>`).
+- A redirect to a URL that is not `http` or `https` is not followed, and the error names the target.
 - When the `fetch` prompt's fetch fails, the prompt still returns: its message holds the reason the fetch failed.
 
 The server is built on the MCP Python SDK's high-level `MCPServer`: the tool and the prompt are decorated functions, and their type hints and field descriptions are the input schema and the prompt's arguments.

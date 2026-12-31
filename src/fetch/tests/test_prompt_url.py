@@ -1,11 +1,11 @@
 """The `fetch` prompt rejects a malformed `url` as a bad argument (#4914).
 
-The tool's `url` is an AnyUrl, so pydantic rejects a malformed one before the
-tool runs. The prompt's `url` is a plain string (prompt arguments always are),
+The tool's `url` is a pydantic URL type, so a malformed one is rejected before
+the tool runs. The prompt's `url` is a plain string (prompt arguments always are),
 and it used to go to httpx unchecked: `httpx.InvalidURL` is not an
 `HTTPError`, so it escaped the prompt's error handling and the SDK answered
 with JSON-RPC code 0, which a client cannot tell from a server fault. These
-tests pin the fix at the protocol level: the same AnyUrl check, answered with
+tests pin the fix at the protocol level: the same check, answered with
 `-32602` and the validation message, in both protocol eras and on the raw
 wire, with nothing fetched; and a valid URL still fetched, normalized the way
 the tool normalizes it.
@@ -77,8 +77,8 @@ async def test_invalid_prompt_url_is_invalid_params_in_both_eras(
 async def test_valid_prompt_url_is_fetched_as_the_tool_would_fetch_it(
     web: FakeWeb,
 ) -> None:
-    # A bare host is normalized with its trailing slash, as the tool's AnyUrl
-    # normalizes it, and the page comes back as the prompt's text.
+    # A bare host is normalized with its trailing slash, as the tool's `url`
+    # is, and the page comes back as the prompt's text.
     web.add(
         "https://example.com/",
         httpx.Response(200, content=b"hello", headers={"content-type": "text/plain"}),
