@@ -1350,15 +1350,11 @@ _PROMISOR_KEYS = (
 def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
     """The URL git resolves for each remote a lazy fetch in `repo` can use.
 
-    `git remote -v` (`_listed_urls`) misses some of these, so each promisor
-    remote is resolved by name. Only git knows the URL: an `insteadOf` base is
-    joined to the rest of the remote's own URL, a remote can be defined in a
-    legacy `.git/remotes/<name>` or `.git/branches/<name>` file, which `git
-    config` does not read, and `extensions.partialClone` can hold a URL in
-    place of a name. `ls-remote --get-url` answers for all of these, and for a
-    remote defined outside the repository's own config, which `git remote
-    get-url` refuses. It prints the one URL a fetch uses and contacts nothing,
-    so GitPython's refusal of a `<transport>::` argument is lifted.
+    A promisor remote's name, or `extensions.partialClone`, can itself be a
+    URL, which no other key holds, so git is asked what each one resolves to.
+    `ls-remote --get-url` answers for any name, prints the one URL a fetch
+    uses, and contacts nothing, so GitPython's refusal of a `<transport>::`
+    argument is lifted.
     `with_exceptions=False`, since this runs while an error is being reported.
     """
     entries = repo.git.config(
@@ -1385,17 +1381,60 @@ def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
     ]
 
 
-def _listed_urls(repo: git.Repo) -> list[str]:
-    """Every fetch and push URL `git remote -v` lists, as git resolves it.
+def _legacy_remote_urls(repo: git.Repo) -> list[str]:
+    """Every fetch and push URL of the remotes in `.git/remotes/<name>` and
+    `.git/branches/<name>` files, as git resolves it.
+
+    `git config` does not read these files and `git remote` does not list
+    them, but a hook or filter that git runs can still use one. Few
+    repositories have any, so asking git about each costs nothing in most. The
+    files are read line by line, so no URL in them holds a newline.
+    """
+    names: set[str] = set()
+    for directory in ("remotes", "branches"):
+        try:
+            names.update(os.listdir(Path(repo.common_dir) / directory))
+        except OSError:
+            continue
+    urls: list[str] = []
+    for name in sorted(names):
+        for direction in ((), ("--push",)):
+            found = repo.git.remote(
+                "get-url", "--all", *direction, "--", name, with_exceptions=False
+            )
+            urls.extend(found.split("\n"))
+    return urls
+
+
+def _configured_urls(repo: git.Repo) -> list[str]:
+    """Every URL the configuration can give a remote, raw and rewritten.
 
     A hook or filter that git runs can fetch from or push to any remote, and
-    its stderr is in the error when it fails. One command covers them all, so
-    the cost does not grow with the number of remotes. The URL follows the
-    last tab, since a remote's name can hold one.
+    its stderr is in the error when it fails. So this holds each remote's `url`
+    and `pushurl`, each `insteadOf` and `pushInsteadOf` base, and each URL
+    joined with every base whose prefix it starts with. git uses only the
+    longest prefix, but one address too many hides nothing it should not. They
+    are joined here, from NUL-separated values, because `git remote -v` prints
+    them in lines and columns that a newline or a tab in a URL breaks.
     """
-    listed = repo.git.remote("-v", with_exceptions=False).split("\n")
-    entries = (_REMOTE_ENTRY.match(line.rpartition("\t")[2]) for line in listed)
-    return [entry["url"] for entry in entries if entry is not None]
+    entries = repo.git.config(
+        "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
+    )
+    urls: list[str] = []
+    rewrites: list[tuple[str, str]] = []
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("url."):
+            rewrites.append((key[len("url.") : key.rindex(".")], value))
+        else:
+            urls.append(value)
+    joined = [
+        base + url[len(prefix) :]
+        for url in urls
+        for base, prefix in rewrites
+        if url.startswith(prefix)
+    ]
+    return urls + [base for base, _ in rewrites] + joined
 
 
 def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
@@ -1405,26 +1444,19 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     when the address is no URL it can redact (`http::<token>@host/r.git`, or
     an `ext::` command line). git quotes such an address without its
     `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
-    the text marks it as a URL. So the address is taken from the URL git
-    resolves (`_lazy_fetch_urls`, `_listed_urls`) and from the repository's own
-    configuration, from every value and `insteadOf` base `git remote -v`
-    builds a URL from, and found in the text literally, whatever git's
+    the text marks it as a URL. So the address is taken from every URL a
+    remote can have (`_configured_urls`, `_legacy_remote_urls`,
+    `_lazy_fetch_urls`), and found in the text literally, whatever git's
     wording or locale. Longest first, so one address inside another is never
     left half shown.
     """
     addresses: set[str] = set()
     for repo in repos:
-        urls = _lazy_fetch_urls(repo) + _listed_urls(repo)
-        entries = repo.git.config(
-            "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
-        )
-        for entry in filter(None, entries.split("\0")):
-            key, _, value = entry.partition("\n")
-            urls.append(value)
-            for suffix in (".insteadof", ".pushinsteadof"):
-                if key.lower().endswith(suffix):
-                    urls.append(key[len("url.") : -len(suffix)])
-        for url in urls:
+        for url in (
+            *_configured_urls(repo),
+            *_legacy_remote_urls(repo),
+            *_lazy_fetch_urls(repo),
+        ):
             helper = _REMOTE_HELPER.match(url)
             if helper is None:
                 continue
