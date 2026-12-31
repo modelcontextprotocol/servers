@@ -700,6 +700,11 @@ here.
   skill (step 10).
 - **If new tasks are discovered during development, create issues** for them
   and put them on the board, rather than widening the current PR.
+  - **Exception: a `/work-milestone` run.** There a small follow-on is done in
+    the same PR, and an issue is filed only for one too big for that which
+    makes a server safer or more robust, or removes a dependency. That skill's
+    follow-ons table decides, for Copilot's findings too, in place of the rules
+    on scope expansion here and in `pr-flow`.
 
 ## Responding to code reviews
 

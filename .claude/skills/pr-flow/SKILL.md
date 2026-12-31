@@ -332,7 +332,9 @@ Judge each finding against **the issue the PR closes**, as `AGENTS.md`
 **Responding to code reviews** says: fix defects in what the PR added; decline
 scope creep (pre-existing behavior, new capabilities, hardening the issue did
 not ask for) with a reason, and file an issue (`/issue-create`) for any that is
-worth doing on its own. Implementing a suggestion differently is fine.
+worth doing on its own. Implementing a suggestion differently is fine. In a
+`/work-milestone` run, that skill's follow-ons table decides scope instead: most
+small follow-ons are done in the same PR.
 
 - **Reply to each review comment in its own thread**, saying what was done (with
   the commit) or why it was declined. That reply is the primary response, and it

@@ -345,11 +345,13 @@ worker with a brief that holds:
 - its base branch, the code that is its own, and what the workers beside it are
   changing;
 - what it must **not** do: merge, change the board, close the issue, work on
-  anything outside the issue, or start agents of its own;
+  anything outside the issue and its [follow-ons](#follow-ons-do-them-in-place),
+  file an issue, or start agents of its own;
+- the follow-ons section below, in full;
 - the wrapper and its rules;
 - what to report: the PR number, its worktree, the head commit, which exit
-  ended the Copilot loop, anything declined that deserves its own issue, and
-  anything it could not do.
+  ended the Copilot loop, each follow-on it did in place or proposes to
+  file, and   anything it could not do.
 
 A worker that needs code another one owns, or finds its issue wrong, already
 fixed, or in need of a decision, stops and reports that instead of guessing.
@@ -361,9 +363,47 @@ to the issue, every review thread has a reply, and the last round is one of the
 three exits in `pr-flow` step 9. Where something is missing, send the worker
 back. Move the card to **In Review** once the PR is open.
 
-File what a worker declined and thought worth doing as new issues
-(`issue-create`). They go in the **next** milestone, unless the maintainer puts
-them in this one: a milestone that grows while it is worked never finishes.
+### Follow-ons: do them in place
+
+A **follow-on** is work an issue turns up that the issue did not ask for: found
+in the code, or raised by Copilot. **Assume it is trivial and do it in the same
+PR.** An issue of its own costs a worktree, a gate, a review loop, CI and a
+catch-up merge, usually many times what the change costs, and a pile of small
+follow-up issues costs the maintainer an evening.
+
+Take the first row that fits:
+
+| The follow-on | Do |
+| --- | --- |
+| Is not worth doing at all: a matter of taste, or a case that cannot happen | Decline it, with the reason in its thread |
+| Is small next to the cost of an issue: it needs no decision, and the PR stays one change a reviewer can follow | **Do it in place**, whatever kind of work it is |
+| Is too big for that, **and** makes the server safer (heading off a future advisory, say), makes it more robust, or removes the need for a dependency | **Propose an issue** |
+| Is too big for that, and does none of those three | Decline it, with the reason in its thread |
+
+Unsure whether it is small: do it in place. Unsure whether it earns an issue:
+it does not. "Worth doing someday" is not a reason to file one.
+
+- **In place means finished**: tests, README and changeset with it, and a line
+  in the PR's Description saying what was added beyond the issue. Do the ones
+  you find yourself before asking for the first review, and a round's together
+  in one push, so they do not each cost a round.
+- **Only the coordinator files issues.** A worker reports the proposal to its
+  manager, which checks it against the table and against its other issues,
+  since another worker may be the one to absorb it, and passes up what is left:
+  the problem, why it is too big to do in place, which of the three reasons it
+  meets, and the code it touches. A standalone issue's worker reports straight
+  to the coordinator, which makes the same check.
+- **What is filed is worked in this run.** The coordinator files it with
+  `issue-create` in **this milestone**, scores its Priority, adds it to the
+  **same tracker** (the sub-issue link and the body's list), puts it in the
+  queue, and tells the manager, which adds it to its plan. The tracker is not
+  ready until it is done too. If it came from a standalone issue still
+  unmerged, the two are now a group and get a tracker ([Trackers](#4-trackers));
+  if that issue has merged, it is worked alone.
+- **Never put a follow-on in the next milestone.** That only defers work the
+  maintainer will have to pull back.
+- **A hole someone could exploit today is never filed or described in public.**
+  Tell the maintainer in the session, and leave it out of PRs and comments.
 
 ### 4. Prove the tracker together
 
@@ -517,8 +557,9 @@ When nothing is left to start or merge:
    move its card to `Done`. A tracker with an open sub-issue stays open.
 2. **Check `v2/main` itself is green** on its latest commit.
 3. **Report**: what merged (issue and PR), what is parked and what it needs,
-   what was skipped because someone else had it, the new issues filed, and what
-   is still open in the milestone.
+   what was skipped because someone else had it, the follow-ons done in place
+   (one line each), any follow-up issue filed with the reason it earned one, and
+   what is still open in the milestone.
 
 Stop there. Moving unfinished issues to the next milestone, and starting the
 release, are the maintainer's.
