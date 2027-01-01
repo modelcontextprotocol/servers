@@ -534,8 +534,6 @@ async def test_redirect_to_a_disallowed_path_spelled_otherwise_is_refused(
         "/%2Fpublic",
         # Only separator and dot escapes are decoded; %20 stays as it is.
         "/pri%20vate",
-        # Matching stays case-sensitive (RFC 9309 2.2.2).
-        "//Private",
         "/public%5cprivate",
         "/public;private",
     ],
@@ -589,6 +587,265 @@ async def test_robots_disallow_matches_each_resolution_on_its_own(
     assert wire(result)["isError"] is True
     assert "private-page" not in text_of(result)
     assert web.urls() == [ROBOTS]
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # Windows, or software on it, drops trailing dots and spaces from a
+        # name...
+        ("/private/", "/private./page"),
+        ("/private/", "/private%2e/page"),
+        ("/private/", "/private%20/page"),
+        ("/private/", "/private%20.%20./page"),
+        ("/private.txt$", "/private.txt."),
+        ("/private.txt$", "/private.txt%20"),
+        ("/private/$", "/private/..."),
+        # ...and opens the file or directory itself for its default stream.
+        ("/private.txt$", "/private.txt::$DATA"),
+        ("/private.txt$", "/private.txt::$data"),
+        ("/private.txt$", "/private.txt%3A%3a%24D%41TA"),
+        ("/private.txt$", "/private.txt.::$DATA."),
+        ("/private/", "/private::$INDEX_ALLOCATION/page"),
+        ("/private/", "/private:$I30:$INDEX_ALLOCATION/page"),
+        # Together with the separators and dot segments it also resolves.
+        ("/private/", "/x%5c..%5cprivate.%5cpage"),
+        ("/private/", "/x/..%20/private./page"),
+        # Dot segments are resolved before a name is trimmed to nothing.
+        ("/private/", "/private./...%5c..%5cpage"),
+        ("/private/", "/private./.../%2e%2e/page"),
+        ("/private/", "/private./%20/%2e%2e/page"),
+        ("/private/", "/private./x/..%20/%2e%2e/page"),
+        # Escapes and other characters in a trimmed name still match, and so
+        # does a "%" that starts no escape.
+        ("/100%/", "/100%./page"),
+        ("/%zz/", "/%zz./page"),
+        ("/100%25/", "/100%25./page"),
+        ("/pri%20v%C3%A4te/", "/pri%20v%C3%A4te./page"),
+        # A rule naming the dot is matched by the untrimmed spelling.
+        ("/a./", "/x%5c..%5ca./page"),
+    ],
+)
+async def test_robots_disallow_matches_the_windows_file_name(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    # A redirect carries the path as it is spelled.
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(PAGE, httpx.Response(302, headers={"location": path}))
+    web.add(f"https://example.com{path}", plain("private-page"))
+    async with connect() as (session, _):
+        redirected = await call(session, {"url": PAGE})
+        requested = await call(session, {"url": f"https://example.com{path}"})
+    for result in (redirected, requested):
+        assert wire(result)["isError"] is True
+        assert "specifies that autonomous fetching" in text_of(result)
+        assert "private-page" not in text_of(result)
+    assert web.urls() == [ROBOTS, PAGE, ROBOTS, ROBOTS]
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # Case is ignored on either side, in escaped letters too.
+        ("/private/", "/Private/page"),
+        ("/Private/", "/private/page"),
+        ("/private/", "/%50RIVATE./page"),
+        ("/%50rivate/", "/private/page"),
+        ("/v%C3%84t/", "/v%C3%A4T/page"),
+        ("/*/Secret$", "/x/secret"),
+        # A short name is refused when a rule could match its long name.
+        ("/private/", "/PRIVAT~1/page"),
+        ("/private/", "/privat%7E12/page"),
+        ("/private/", "/PR3F9A~1/page"),
+        ("/docs/private/", "/docs/PRIVAT~1/page"),
+        ("/docs/private/", "/DOCS/x/../PRIVAT~1./page"),
+        ("/private-notes.html$", "/PRIVAT~1.HTM"),
+        ("/my%20private/", "/MYPRIV~1/page"),
+        ("/.private/", "/PRIVAT~1/page"),
+        ("/a+private/", "/A_PRIV~1/page"),
+        ("/pri*te/", "/PRIVAT~1/page"),
+        ("/*/private/", "/x/PRIVAT~1/page"),
+        ("/pr%C3%A4vate/", "/PRVATE~1/page"),
+        # A prefix rule may stop inside the long name.
+        ("/.git", "/GITCON~1"),
+        ("/my%20pri", "/MYPRIV~1/page"),
+        # What follows the short name matches as well.
+        ("/private/*.pdf$", "/PRIVAT~1/a.pdf"),
+        ("/private/a/", "/PRIVAT~1/a/page"),
+        ("/*archive", "/blog-a~2/post"),
+        ("/*archive/*.pdf$", "/blog-a~2/a.pdf"),
+        ("/blog*/private/", "/blog-a~2/private/page"),
+        ("/blog*archive/", "/blog-a~2/post"),
+        ("/*/b*archive/p", "/x/blog-a~2/post"),
+        ("/x/*/private/", "/x/y/z/PRIVAT~1/page"),
+        ("/*.pdf$", "/REPORT~1/a.pdf"),
+        ("/report*.html$", "/REPORT~1.HTM"),
+        ("/*.git", "/GITCON~1"),
+        # A second short name could be anything.
+        ("/documents/private/", "/DOCUME~1/PRIVAT~1/page"),
+        ("/*/private/", "/DOCUME~1/PRIVAT~1/page"),
+        ("/documents/*.pdf$", "/DOCUME~1/PRIVAT~1.PDF"),
+        ("/documents/*.pdf$", "/DOCUME~1/QUARTE~1/report.pdf"),
+        ("/documents/*/drafts/", "/DOCUME~1/QUARTE~1/drafts/a"),
+        ("/documents/*?id=", "/DOCUME~1/PRIVAT~1?id=1"),
+        # A short name may drop an extension it cannot spell.
+        ("/archive.", "/ARCHIV~1"),
+        # A rule on a query.
+        ("/*/search-results?q=", "/x/SEARCH~1?q=1"),
+        ("/private*?f[]=", "/PRIVAT~1/?f%5B%5D=1"),
+        ("/private?q=", "/PRIVAT~1?q=1"),
+        # A long name can hold a "~" of its own.
+        ("/~private/", "/~PRIVA~1/page"),
+        # Letters outside ASCII are not compared in a short name.
+        ("/stra%C3%9Fe-archiv/", "/STRAE-~1/page"),
+        ("/stra%C3%9Fe-archiv/", "/STRA%C3%9FE~1/page"),
+        ("/%C4%B0stanbul-ar%C5%9Fiv/", "/STANBU~1/page"),
+        ("/%C4%B0stanbul-ar%C5%9Fiv/", "/%C4%B0STANB~1/page"),
+        # Letters of two bytes each fill a short name sooner.
+        (
+            "/*backup/",
+            "/%E9%A1%A7%E5%AE%A2%E5%90%8D~1/page",
+        ),
+        # A short name that is not cut holds the whole name.
+        ("/a+b/", "/A_B~1/page"),
+        ("/*b/", "/A_B~1/page"),
+        # A final sigma is the same letter.
+        ("/%CE%9F%CE%94%CE%9F%CE%A3/", "/%CE%BF%CE%B4%CE%BF%CF%83/page"),
+    ],
+)
+async def test_robots_disallow_matches_case_and_short_name_variants(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(PAGE, httpx.Response(302, headers={"location": path}))
+    web.add(f"https://example.com{path}", plain("private-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": PAGE})
+    assert wire(result)["isError"] is True
+    assert "specifies that autonomous fetching" in text_of(result)
+    assert web.urls() == [ROBOTS, PAGE, ROBOTS]
+
+
+async def test_short_names_ignore_a_rule_outside_any_group(web: FakeWeb) -> None:
+    url = "https://example.com/PRIVAT~1/page"
+    web.add(ROBOTS, plain("Disallow: /private/\nUser-agent: *\nDisallow: /x/"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
+
+
+@pytest.mark.parametrize("path", ["/blog~2/post", "/blog~2/post~3/post"])
+@pytest.mark.parametrize("rule", ["/", "/*"])
+async def test_a_rule_that_matches_any_long_name_applies_as_usual(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    # Blocking another bot from a site does not refuse its short names here.
+    url = f"https://example.com{path}"
+    web.add(ROBOTS, plain(f"User-agent: OtherBot\nDisallow: {rule}"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
+
+
+@pytest.mark.parametrize(
+    "robots",
+    [
+        "User-agent: OtherBot\nDisallow: /private/",
+        "User-agent: *\nDisallow: /private/\nAllow: /PRIVAT~1/",
+    ],
+)
+async def test_short_names_count_every_agents_rules_and_no_allow_rule(
+    web: FakeWeb, robots: str
+) -> None:
+    url = "https://example.com/PRIVAT~1/page"
+    web.add(ROBOTS, plain(robots))
+    web.add(url, plain("private-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is True
+    assert "specifies that autonomous fetching" in text_of(result)
+    assert web.urls() == [ROBOTS]
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        # No rule could match a long name for these.
+        ("/private/", "/PUBLIC~1/page"),
+        ("/docs/private/", "/PRIVAT~1/page"),
+        ("/docs/private/", "/other/PRIVAT~1/page"),
+        ("/docs$", "/docs/PRIVAT~1/page"),
+        ("/pri$", "/PRIVAT~1"),
+        ("/*?sort=", "/PRIVAT~1/page"),
+        ("/private?q=", "/PRIVAT~1/page"),
+        ("/pri?q=", "/PRIVAT~1?q=1"),
+        ("/private?q=", "/PRIVAT~1?other=1"),
+        # A name that is not cut to eight characters holds no more than it shows.
+        ("/*archive", "/blog~2/post"),
+        ("/*print", "/page~2"),
+        ("/admin/", "/a~1/page"),
+        # Each part of a rule after the name is compared.
+        ("/blog*/private/", "/blog~2/post"),
+        ("/user*/edit/", "/user~12/profile"),
+        ("/doc*/secret/", "/DOCUME~1/public/page"),
+        ("/blog*archive/", "/blog~2/post"),
+        # The rest of the URL, or the extension, rules the long name out.
+        ("/*.pdf$", "/blog~2/post"),
+        ("/*.pdf$", "/blog~2"),
+        ("/*.pdf", "/blog~2/post"),
+        ("/*.pdf$", "/blog~2.htm"),
+        ("/documents/secret.html$", "/DOCUME~1/public.html"),
+        ("/private.txt$", "/PRIVAT~1.HTM"),
+        ("/private$", "/PRIVAT~1/page"),
+        ("/*/archive/x*", "/blog~2/post"),
+        ("/*a/b*c/d*", "/blog~2/post"),
+        ("/private/*.pdf$", "/DOCUME~1/PRIVAT~1.PDF"),
+        # Not shaped like a short name.
+        ("/private/", "/~private/page"),
+        ("/private/", "/private~old/page"),
+        # An escaped wildcard is not one.
+        ("/%2A/private", "/x/Private"),
+        ("", "/PRIVAT~1/page"),
+    ],
+)
+async def test_robots_allows_case_and_short_names_no_rule_could_match(
+    web: FakeWeb, rule: str, path: str
+) -> None:
+    url = f"https://example.com{path}"
+    web.add(ROBOTS, plain(f"User-agent: *\nDisallow: {rule}"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # A named stream is not the file's own content.
+        "/private.txt:notes",
+        "/private.txt:notes:$DATA",
+        # Only the end of a name is trimmed.
+        "/private.txt::$DATA.bak",
+        "/private%20.txt",
+        "/public.",
+    ],
+)
+async def test_robots_allows_a_windows_file_name_outside_the_rule(
+    web: FakeWeb, path: str
+) -> None:
+    url = f"https://example.com{path}"
+    web.add(ROBOTS, plain("User-agent: *\nDisallow: /private.txt$"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
 
 
 async def test_robots_disallow_still_matches_the_literal_spelling(
