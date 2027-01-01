@@ -32,6 +32,7 @@ not in advance.
 | [`testing`](.claude/skills/testing/SKILL.md)                     | The in-process protocol-level harness, test placement, the commands per suite, `test` versus `coverage`, and clearing the per-file coverage gate                                                                        | Model-invoked, or `/testing`           |
 | [`release`](.claude/skills/release/SKILL.md)                     | A milestone release end to end: the release issue, the preparation PRs on `v2/main` (audit, Version Packages, Python CalVer), the pure `v2/main` → `main` merge PR, the release ledger, and what a maintainer publishes | **Name-only**: `/release`              |
 | [`client-smoke`](.claude/skills/client-smoke/SKILL.md)           | Driving a built server with the Inspector CLI (the scripted path), the Inspector web UI (through Playwright) and an LLM client; the CLI's argument split and exit codes; protocol eras and what can be exercised today             | Model-invoked, or `/client-smoke`      |
+| [`work-milestone`](.claude/skills/work-milestone/SKILL.md)       | A week's milestone end to end: setup (triage, closure review, approval, a tracker for each server, chores or guidance group with more than one issue), then a merged PR per open issue in Priority order, so many at a time (`SERVERS_MILESTONE_WORKERS`); a tracker's PRs are first proved together on a throwaway branch, and an issue that stands alone is worked by itself | **Name-only**: `/work-milestone`       |
 
 A PR that adds a skill under `.claude/skills/<name>/SKILL.md` adds its row to
 this table in the same change, and the table never lists a skill that does not
@@ -484,6 +485,25 @@ it is the `security-advisory` skill.
   (#5839); a report that it is missing is answered under the out-of-scope
   class, not by putting it back.
 
+### The filesystem server promises where, not how much
+
+**`filesystem` promises to stay inside its allowed directories. It does not
+promise a limit on the time or memory an operation takes on the files inside
+them** (#6038). `SECURITY.md` and the filesystem README state the boundary; the
+triage of a report against it is the `security-advisory` skill.
+
+- **In scope**: reading, writing or revealing anything outside the allowed
+  directories or the client's Roots, and writing where `--read-only` or
+  `--read-only-dir` forbids it.
+- **Out of scope**: a large or unusual file inside them making a call slow or
+  memory-hungry. That is an ordinary bug: a public issue, fixed on its merits
+  in a normal release, with no advisory.
+- **A limit that refuses calls which work today needs a benefit to the user**,
+  such as an error in place of a result the client cannot receive. Bounding
+  the server's own memory is not enough on its own.
+- **This is `filesystem` only.** `fetch` reads content other people control and
+  enforces limits it documents, so a way past one of those is in scope.
+
 ## Maintenance rules
 
 - When adding, removing, renaming, or changing the purpose of a file or folder,
@@ -680,6 +700,11 @@ here.
   skill (step 10).
 - **If new tasks are discovered during development, create issues** for them
   and put them on the board, rather than widening the current PR.
+  - **Exception: a `/work-milestone` run.** There a small follow-on is done in
+    the same PR, and an issue is filed only for one too big for that which
+    makes a server safer or more robust, or removes a dependency. That skill's
+    follow-ons table decides, for Copilot's findings too, in place of the rules
+    on scope expansion here and in `pr-flow`.
 
 ## Responding to code reviews
 

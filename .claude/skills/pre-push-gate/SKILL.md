@@ -369,7 +369,9 @@ boots it with `docker run -i`, lists its tools, and (for `everything` and
   (`npm ci`, `uv sync --locked`), or, offline, a layer Docker has not cached.
 - **"Connection closed"** or a timeout, with the container's stderr: the
   image built but its entrypoint did not start the server. Run it by hand:
-  `docker run -i --rm mcp-image-smoke/<server>:local`.
+  `docker run -i --rm mcp-image-smoke/<server>:local`. That tag is the last
+  image any checkout built for the server, so if another gate has built it
+  since, re-run the stage for this one first.
 - **"tools/list does not include …"**: as for `smoke`; the tool the image is
   checked for is in `IMAGES` in `scripts/image-smoke.mjs`.
 - **"`docker stop` had to kill it"**: the server did not exit on the image's

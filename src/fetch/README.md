@@ -20,7 +20,7 @@ The markdown of an HTML page opens with the page's title as a `#` heading (its `
 ### Available Tools
 
 - `fetch` - Fetches a URL from the internet and extracts its contents as markdown.
-    - `url` (string, required): URL to fetch
+    - `url` (string, required): URL to fetch, `http` or `https` only
     - `max_length` (integer, optional): Maximum number of characters to return (default: 5000)
     - `start_index` (integer, optional): Start content from this character index (default: 0)
     - `raw` (boolean, optional): Return the HTTP response body without HTML simplification (default: false). Fetch does not run page JavaScript, with or without `raw`: if a script adds the text you need after page load, use a browser tool
@@ -32,12 +32,13 @@ The markdown of an HTML page opens with the page's title as a `#` heading (its `
 - **fetch**
   - Fetch a URL and extract its contents as markdown
   - Arguments:
-    - `url` (string, required): URL to fetch
+    - `url` (string, required): URL to fetch, `http` or `https` only
 
 ### Errors
 
 - A failed fetch (a robots.txt refusal, an unreachable page, an HTTP error status, a refused private address, an unusable proxy setting, a response body over the [size limit](#response-size)) and arguments that do not match the tool's schema are returned as a tool result with `isError: true`, whose text starts `Error executing tool fetch:` and says what went wrong, so the model can read it and decide what to do.
-- Calling a tool the server does not have is a JSON-RPC protocol error, `-32602` (`Unknown tool: <name>`), as the specification requires. So is getting a prompt it does not have (`Unknown prompt: <name>`), or the `fetch` prompt without its `url` (`URL is required`) or with a `url` that is not a valid URL (`Invalid URL '<url>': <reason>`).
+- Calling a tool the server does not have is a JSON-RPC protocol error, `-32602` (`Unknown tool: <name>`), as the specification requires. So is getting a prompt it does not have (`Unknown prompt: <name>`), or the `fetch` prompt without its `url` (`URL is required`) or with a `url` that is not a valid `http` or `https` URL (`Invalid URL '<url>': <reason>`).
+- A redirect to a URL that is not `http` or `https` is not followed, and the error names the target.
 - When the `fetch` prompt's fetch fails, the prompt still returns: its message holds the reason the fetch failed.
 
 The server is built on the MCP Python SDK's high-level `MCPServer`: the tool and the prompt are decorated functions, and their type hints and field descriptions are the input schema and the prompt's arguments.
@@ -187,11 +188,20 @@ By default, the server will obey a websites robots.txt file if the request came 
 the request was user initiated (via a prompt). Every redirect hop of a tool fetch is checked against the robots.txt of
 the host it leads to, the same way as the requested URL. A path is matched against the rules as it is spelled, as an
 origin typically resolves it (`%2F` and `%2E` decoded, repeated slashes merged, `.` and `..` segments removed), as an
-origin with Windows path semantics resolves it (the same, with a backslash or `%5C` also read as a separator), and as a
-servlet container resolves it (the same, with a `;` parameter dropped from each segment). The fetch is refused if any
-of these is disallowed, so
-`//private`, `/x/../private`, `/x%5C..%5Cprivate` or `/x/..;/private` cannot get past `Disallow: /private`.
-Matching stays case-sensitive, as RFC 9309 specifies. If the robots.txt request fails to connect, or is answered
+origin with Windows path semantics resolves it (the same, with a backslash or `%5C` also read as a separator, both with
+each segment as it is and with any trailing dots, trailing spaces and default NTFS stream suffix, such as `::$DATA`,
+dropped from it, since Windows or software on it may ignore them), and as a servlet container resolves it (the same, with a `;` parameter dropped
+from each segment). The fetch is refused if any of these is disallowed, so `//private`, `/x/../private`,
+`/x%5C..%5Cprivate` or `/x/..;/private` cannot get past `Disallow: /private`, nor `/private./page` past
+`Disallow: /private/`.
+Each is matched case-sensitively, as RFC 9309 specifies, and again ignoring case, since an origin on Windows or macOS
+usually ignores it: `Disallow: /private` also refuses `/Private`. A segment shaped like a Windows short name, such as
+`/PRIVAT~1`, is refused when a `Disallow` rule, for any user agent and whatever the `Allow` rules say, could match the
+URL with a name it abbreviates in its place. A rule that matches whatever that name is, such as `Disallow: /`,
+applies as usual instead. The long name cannot be known, so this can refuse a page
+the rules allow: under `Disallow: /*archive`, `/blog-a~2/post` is refused, since its name could be `blog-archive`. When a
+URL holds more than one short name, everything from the second on is assumed to match.
+If the robots.txt request fails to connect, or is answered
 with 401, 403 or a server error (5xx), the tool refuses the fetch rather than reading the response as rules (RFC 9309
 treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. A byte order mark at the start of
 a robots.txt is skipped. A robots.txt whose groups would make the parser store more than 500,000 user agent and rule

@@ -76,6 +76,14 @@ therefore not a vulnerability in `git`. A tool call whose arguments reach
 outside `--repository`, inject an option into a git command, or expose a
 credential still is.
 
+`filesystem` confines each operation to its allowed directories. It does not
+promise a limit on the time or memory an operation takes on the files inside
+them. A report that a large or unusual file there makes a call slow, or makes
+the server use a lot of memory, is therefore a bug, not a vulnerability: please
+open a public issue. Reading, writing or revealing anything outside the allowed
+directories, or writing where the server was told to be read-only, still is a
+vulnerability.
+
 ## What to include
 
 To help us triage and respond quickly, please include:

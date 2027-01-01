@@ -54,7 +54,7 @@ across the repository.
 | Layer          | Where                                                     | Holds                                                                                                                       | Loaded                                                |
 | -------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | **Rules**      | [`AGENTS.md`](../AGENTS.md)                               | The conventions a reviewer cites against a diff: branches, versions, dependencies, testing, protocol idioms, language rules | In full, at the start of every session                |
-| **Procedures** | [`.claude/skills/*/SKILL.md`](../.claude/skills) (eleven) | Multi-step recipes with live commands and IDs: creating an issue, triage, board mechanics, the PR flow, releases            | On demand, when a description matches or by `/<name>` |
+| **Procedures** | [`.claude/skills/*/SKILL.md`](../.claude/skills) (twelve) | Multi-step recipes with live commands and IDs: creating an issue, triage, board mechanics, the PR flow, releases            | On demand, when a description matches or by `/<name>` |
 
 The split exists because the two fail differently. A skill loads conditionally
 and can drop out of a long session's context when it is compacted, so a rule
@@ -73,6 +73,7 @@ re-read from disk whenever it is needed lives in a skill.
 | `pr-flow`           | Branch, DCO signoff, the gate, client evidence, the Copilot review loop, close-out   | Model-invoked          |
 | `pre-push-gate`     | Running `npm run local:gate` and fixing a red stage                                  | Model-invoked          |
 | `security-advisory` | A privately reported vulnerability, from draft card to publication                   | Model-invoked          |
+| `work-milestone`    | A week's milestone: triage, approval and trackers, then a merged PR per open issue  | Name-only (`/work-milestone`) |
 | `release`           | A milestone release: the preparation PRs, the merge to `main`, the ledger            | Name-only (`/release`) |
 
 Whether a skill fires when it should is measured, not assumed:
@@ -132,6 +133,12 @@ run at once and be checked on later. Each works in its own git worktree.
 Because several can reach the gate at once on one machine, the gate runs under
 a machine-wide lease (`scripts/gate-lease.mjs`) and queues rather than racing;
 a machine with cores to spare can grant more than one slot.
+
+A whole milestone can be worked from one session instead: `/work-milestone`
+works its issues in Priority order, as many at a time as the machine is set
+for. An issue that stands alone gets an agent of its own. Issues that share a
+tracker go through a manager agent, and their PRs merge only after they have
+passed the gate together on a throwaway branch.
 
 ## The quality gate
 
@@ -242,10 +249,11 @@ or bulk-applied.
 
 ## Where this is headed
 
-The process is still maintainer-initiated, one issue per session. The
-direction, as in the Inspector, is an orchestrator that pulls approved work
-from the board, runs the sessions and merges the result after automated review
-and QA, leaving a person two decisions: whether an issue is worth doing, and
-whether a milestone is ready to release. None of that exists here yet. The
-nearest step is the GitHub App (#5061), which lets the sweeps place their own
-issues on the board instead of waiting for a triage pass.
+The process is still maintainer-initiated. The direction, as in the Inspector,
+is an orchestrator that pulls approved work from the board, runs the sessions
+and merges the result after automated review and QA, leaving a person two
+decisions: whether an issue is worth doing, and whether a milestone is ready to
+release. `/work-milestone` is the first step: started by a maintainer, it works
+an approved milestone's issues through to merged PRs. Nothing starts it on its
+own yet. The next step is the GitHub App (#5061), which lets the sweeps place
+their own issues on the board instead of waiting for a triage pass.

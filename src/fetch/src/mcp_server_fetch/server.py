@@ -40,8 +40,17 @@ import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from importlib.metadata import version
+from itertools import dropwhile
 from typing import Annotated, Any
-from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
+from urllib.parse import (
+    quote,
+    unquote,
+    unquote_to_bytes,
+    urlparse,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 
 import httpx
 from mcp.server import MCPServer, ServerRequestContext
@@ -50,7 +59,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS, ToolAnnotations
 from protego import Protego
-from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
+from pydantic import AnyUrl, Field, TypeAdapter, UrlConstraints, ValidationError
 
 from . import readability_js, simplify
 from .allowlist import normalize_allowed_hosts, refuse_unlisted_destination
@@ -64,6 +73,9 @@ from .timeout import (
     timeout_ms_from_env,
 )
 from .transport import run
+
+# The only URL schemes the server requests, first request or redirect hop.
+FETCHABLE_SCHEMES = ("http", "https")
 
 # The version this server reports in serverInfo, read from the installed
 # distribution's metadata (pyproject.toml) so it cannot drift from the
@@ -213,6 +225,29 @@ async def _refuse_private_destination(request: httpx.Request) -> None:
                 "which is not a public address. Start the server with "
                 "--allow-private-ips to allow private, loopback and link-local addresses."
             )
+
+
+async def _refuse_non_http_redirect(response: httpx.Response) -> None:
+    """httpx response hook: refuse a redirect to anything but http or https.
+
+    It runs before httpx builds the redirect's request, which borrows the
+    redirecting host for a URL that has none (``file:///x`` becomes
+    ``file://example.com/x``) and raises ``InvalidURL`` for a URL such as
+    ``mailto:a@b``, so this is where the target the site named is still known.
+    """
+    if not response.has_redirect_location:
+        return
+    location = response.headers["location"]
+    try:
+        scheme = httpx.URL(location).scheme
+    except httpx.InvalidURL:
+        return  # httpx reports an unparsable Location itself.
+    # A relative Location has no scheme and keeps the current one.
+    if scheme and scheme not in FETCHABLE_SCHEMES:
+        raise ToolError(
+            f"Refused to follow the redirect from {response.url} to {location}: "
+            "only http and https URLs can be fetched"
+        )
 
 
 def _refuse_private_addresses(host: str, addresses: Sequence[str]) -> None:
@@ -804,6 +839,12 @@ _REPEATED_SLASHES = re.compile("/{2,}")
 # A backslash, literal or escaped, which some origins (IIS, Windows-backed
 # servers) read as a path separator.
 _BACKSLASH = re.compile(r"\\|%5c", re.IGNORECASE)
+# The NTFS spellings of a file's or a directory's own default stream, which
+# open the file or directory itself. A named stream (``page:notes``) is other
+# content, and its colon is common in ordinary URLs, so it is left alone.
+_DEFAULT_STREAM = re.compile(
+    rb"(?:::\$DATA|:(?:\$I30)?:\$INDEX_ALLOCATION)\Z", re.IGNORECASE
+)
 
 
 def _remove_dot_segments(path: str) -> str:
@@ -825,8 +866,35 @@ def _remove_dot_segments(path: str) -> str:
     return "/" + "/".join(resolved) + trailing
 
 
+# One byte of a path as it is spelled: an escape, or a byte on its own.
+_SPELLED_BYTE = re.compile(rb"%[0-9a-f]{2}|.", re.IGNORECASE | re.DOTALL)
+
+
+def _windows_file_name(segment: str) -> str:
+    """The name of the file that Windows opens for a path ``segment``.
+
+    Trailing dots and spaces are dropped, and so is a suffix naming the
+    default stream, in whatever mix of escapes they are spelled. Windows keeps
+    some of these (a space before a separator, for one), but software on it
+    differs. What is left keeps its spelling. The caller resolves real dot
+    segments first, so that a name trimmed to nothing cannot shift them.
+    """
+    name = unquote_to_bytes(segment)
+    if name.rstrip(b" ") in (b".", b".."):
+        return name.rstrip(b" ").decode("ascii")
+    trimmed = _DEFAULT_STREAM.sub(b"", name.rstrip(b". ")).rstrip(b". ")
+    if trimmed == name:
+        return segment
+    spelled = _SPELLED_BYTE.findall(segment.encode())
+    return b"".join(spelled[: len(trimmed)]).decode()
+
+
 def _resolved_path_url(
-    url: str, *, backslash_separator: bool = False, drop_parameters: bool = False
+    url: str,
+    *,
+    backslash_separator: bool = False,
+    drop_parameters: bool = False,
+    windows_file_names: bool = False,
 ) -> str:
     """``url`` with its path spelled the way a typical origin resolves it.
 
@@ -835,7 +903,7 @@ def _resolved_path_url(
     as ``/private``. So the path's separator and dot escapes are decoded,
     repeated slashes merged and dot segments removed before rules are matched
     against it, as well as against the path as spelled. The query is kept as
-    it is, and matching stays case-sensitive (RFC 9309 2.2.2).
+    it is.
 
     Origins with other path semantics are covered by further spellings, each
     matched in addition to the others rather than in place of one, so each
@@ -843,7 +911,8 @@ def _resolved_path_url(
     or ``%5C``) is a separator, as on IIS; with ``drop_parameters`` a ``;``
     path parameter is dropped from each segment, as in a Java servlet
     container. They are separate spellings because no origin is assumed to
-    do both.
+    do both. With ``windows_file_names`` each segment is read as the file name
+    Windows opens for it (`_windows_file_name`).
     """
     parts = urlsplit(url)
     path = _ENCODED_DOT.sub(".", _ENCODED_SLASH.sub("/", parts.path))
@@ -851,8 +920,319 @@ def _resolved_path_url(
         path = _BACKSLASH.sub("/", path)
     if drop_parameters:
         path = "/".join(segment.split(";", 1)[0] for segment in path.split("/"))
+    if windows_file_names:
+        # Windows resolves dot segments before it trims names.
+        path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
+        path = "/".join(_windows_file_name(segment) for segment in path.split("/"))
     path = _remove_dot_segments(_REPEATED_SLASHES.sub("/", path))
     return urlunsplit(parts._replace(path=path))
+
+
+_ESCAPES = re.compile("(?:%[0-9a-f]{2})+")
+
+
+def _lower(text: str) -> str:
+    """``text`` in lowercase, one letter for one letter, as Windows does it.
+
+    So not ``casefold()``, which spells ``ß`` as ``ss``. ``lower()`` spells
+    one letter as two, the capital dotted I, which is put back. A final sigma
+    is made the ordinary one.
+    """
+    dotted_i = "\N{LATIN CAPITAL LETTER I WITH DOT ABOVE}"
+    sigma, final_sigma = (
+        "\N{GREEK SMALL LETTER SIGMA}",
+        "\N{GREEK SMALL LETTER FINAL SIGMA}",
+    )
+    lowered = text.lower().replace(dotted_i.lower(), dotted_i)
+    return lowered.replace(final_sigma, sigma)
+
+
+def _fold_case(text: str) -> str:
+    """``text`` (a URL or a robots.txt) case-folded, escaped letters included.
+
+    An escaped delimiter or wildcard stays escaped, so it keeps its meaning.
+    """
+
+    def fold(escapes: re.Match[str]) -> str:
+        decoded = _lower(unquote(escapes[0], errors="surrogateescape"))
+        return quote(decoded, safe="", errors="surrogateescape")
+
+    return _ESCAPES.sub(fold, _lower(text))
+
+
+# A path segment shaped like a short (8.3) name Windows generates: up to six
+# characters of the long name, "~", a number, and up to three characters of
+# its extension.
+_SHORT_NAME = re.compile(r"([^/.]{1,6})~[0-9]{1,6}(?:\.([^/.]{0,3}))?")
+# After a few collisions a short name keeps only two characters of the long
+# name, followed by four hex digits of a hash.
+_HASHED_STEM = re.compile("([^/.]{1,2})[0-9a-f]{4}")
+_DISALLOW_RULE = re.compile(
+    r"\s*(?:disallow|dissallow|dissalow|disalow|diasllow|disallaw)[\s:]+([^#]*)"
+)
+# What a short name drops from the long one, and what it replaces with "_".
+_SHORT_NAME_CHARACTERS = str.maketrans(":;,=+[]", "_" * 7, " .")
+# What ends a file name in a URL.
+_NAME_END = re.compile("[/?]")
+# A wildcard-free part of a rule with more name ends than this is assumed to
+# match, so that a hostile one cannot make the comparison slow.
+_MAX_NAME_ENDS = 64
+
+
+class _ShortName:
+    """A short name, as what it says about the long name it stands for."""
+
+    def __init__(self, short: re.Match[str]) -> None:
+        self._stems = [short[1]]
+        if hashed := _HASHED_STEM.fullmatch(short[1]):
+            self._stems.append(hashed[1])
+        self._extension = short[2] or ""
+        # Windows cuts a name to fill eight characters, so a shorter one holds
+        # every character of the long name that it can spell. Letters outside
+        # ASCII may count as two, so a name with any is taken to be cut.
+        base = short[0].partition(".")[0]
+        self._is_cut = (
+            len(base) >= 8
+            or not base.isascii()
+            or bool(hashed)
+            or bool(self._extension)
+        )
+
+    def _may_start(self, part: str, whole: bool) -> bool:
+        """Whether the long name may start with ``part``, or be it if ``whole``."""
+        # A short name spells other characters in ways that vary.
+        known = part
+        if not part.isascii():
+            known = re.split(r"[^\x00-\x7f]", part, maxsplit=1)[0]
+        open_ended = known != part or not whole
+        known = known.translate(_SHORT_NAME_CHARACTERS)
+        for stem in self._stems:
+            if known.startswith(stem) or (open_ended and stem.startswith(known)):
+                return True
+        return False
+
+    def _may_end(self, part: str, whole: bool) -> bool:
+        """Whether the long name may end with ``part``, or be it if ``whole``."""
+        base, dot, extension = part.rstrip(". ").rpartition(".")
+        if not extension.isascii():
+            return True
+        same = extension.translate(_SHORT_NAME_CHARACTERS)[:3] == self._extension
+        if dot and base.strip(". "):
+            return same
+        # No extension here. A leading dot, as in ".git", does not start one.
+        if whole:
+            return not self._extension
+        return not dot or same or self._may_start(part, whole=True)
+
+    def _may_go_on(self, part: str, at_start: bool) -> bool:
+        """Whether the long name may hold ``part`` and more after it.
+
+        A dot in it starts an extension, if not the last one, unless the name
+        starts with that dot. What follows a dot at its end is unknown, and
+        may be letters that a short name drops.
+        """
+        if self._extension or "." not in part or not part.isascii():
+            return True
+        if part.endswith("."):
+            return True
+        name = part.lstrip(". ")
+        return "." not in name and (
+            name != part and (at_start or self._may_start(part, whole=False))
+        )
+
+    def may_hold(self, part: str, at_start: bool, at_end: bool) -> bool:
+        """Whether ``part`` may be in the long name, at the given ends of it."""
+        if (
+            not self._is_cut
+            and part.isascii()
+            and part.translate(_SHORT_NAME_CHARACTERS) not in self._stems[0]
+        ):
+            return False
+        if at_start and not self._may_start(part, whole=at_end):
+            return False
+        if at_end:
+            return self._may_end(part, whole=at_start)
+        return self._may_go_on(part, at_start)
+
+
+def _rule_may_match_long_name(
+    rule: str,
+    before: str,
+    short: _ShortName,
+    after: str,
+    reversed_after: str,
+    after_known: bool,
+) -> bool:
+    """Whether a Disallow ``rule`` matches ``before``, some long name ``short``
+    may stand for, and ``after``, by means of that name.
+
+    The parts of the rule between its wildcards are placed in ``before`` from
+    the left, and in ``after`` from the right, as far as they go. Those left
+    over have to be in the name, where only the first may begin before it and
+    only the last may end after it. When ``after`` holds a further short name
+    (not ``after_known``), it is the part ahead of that one, and the rest of
+    the URL is assumed to match. ``reversed_after`` is ``after`` backwards,
+    made once for all rules.
+    """
+    anchored = rule.endswith("$")
+    parts = rule.removesuffix("$").split("*")
+    if "%" in rule:
+        parts = [unquote(part) for part in parts]
+    in_before = before.startswith(parts[0])
+    if not in_before and not parts[0].startswith(before):
+        return False
+    if anchored and len(parts) > 1 and not parts[-1]:
+        anchored = False
+
+    first = position = 0
+    if in_before:
+        first, position = 1, len(parts[0])
+        while first < len(parts) - anchored:
+            found = before.find(parts[first], position)
+            if found < 0:
+                break
+            position = found + len(parts[first])
+            first += 1
+        if first == len(parts):
+            # The rule matches whatever the name is: ordinary matching decides it.
+            return False
+        if not after_known:
+            return True
+
+    last, end = len(parts), len(after)
+    if after_known:
+        # Searched as reversed text, since str.rfind can be slow.
+        start = 0
+        while last > max(first, 1):
+            part = parts[last - 1][::-1]
+            if anchored and last == len(parts):
+                found = 0 if reversed_after.startswith(part) else -1
+            else:
+                found = reversed_after.find(part, start)
+            if found < 0:
+                break
+            start = found + len(part)
+            last -= 1
+        end = len(after) - start
+    if last <= first:
+        # As above: the rule does not depend on the name.
+        return False
+
+    left_over = parts[first:last]
+    if after_known and any(_NAME_END.search(part) for part in left_over[1:-1]):
+        return False
+    at_end_of_url = anchored and after_known and last == len(parts)
+
+    def fits(part: str, from_before: bool, into_after: bool) -> bool:
+        ends = [found.start() for found in _NAME_END.finditer(part)]
+        if len(ends) > _MAX_NAME_ENDS and first > 0:
+            return True
+        # Each choice of the piece of the part that is in the name: after one
+        # name end (or from the start) and up to the next (or to the end).
+        for start, stop in zip([0, *(at + 1 for at in ends)], [*ends, len(part)]):
+            if first == 0 and from_before and start != len(before):
+                # The start of the rule is at the start of the URL.
+                continue
+            head, name, tail = part[:start], part[start:stop], part[stop:]
+            if (
+                (first or not from_before)
+                and head
+                and not (
+                    from_before
+                    and len(head) <= len(before) - position
+                    and before.endswith(head)
+                )
+            ):
+                continue
+            if tail and not into_after:
+                continue
+            if at_end_of_url and into_after:
+                if tail != after:
+                    continue
+            elif not after[:end].startswith(tail) and (
+                after_known or not tail.startswith(after)
+            ):
+                continue
+            at_end = bool(tail) or (at_end_of_url and into_after)
+            if short.may_hold(name, at_start=bool(head), at_end=at_end):
+                return True
+        return False
+
+    if len(left_over) == 1 or not after_known:
+        return fits(left_over[0], from_before=True, into_after=True)
+    return fits(left_over[0], from_before=True, into_after=False) and fits(
+        left_over[-1], from_before=False, into_after=True
+    )
+
+
+def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
+    """Whether ``url`` holds a short name that may stand for a disallowed one.
+
+    Windows also opens ``/private`` as ``/PRIVAT~1``. The long name cannot be
+    recovered from the short one, so this asks whether a Disallow rule could
+    match the URL with any long name it may abbreviate in its place, and errs
+    towards refusing: such a rule counts whichever user agent it is for, and
+    Allow rules are not consulted. A rule that matches whatever the long name
+    is, such as ``/``, is left to ordinary matching. Both arguments are
+    case-folded.
+    """
+    parts = urlsplit(url)
+    segments = [unquote(segment) for segment in parts.path.split("/")]
+    shorts = [_SHORT_NAME.fullmatch(segment) for segment in segments]
+    at = next((i for i, short in enumerate(shorts) if short), None)
+    if at is None or (match := shorts[at]) is None:
+        return False
+    before = "/".join(segments[:at]) + "/"
+    following = next((i for i, s in enumerate(shorts) if s and i > at), None)
+    after = "".join(f"/{segment}" for segment in segments[at + 1 : following])
+    if following is not None:
+        after += "/"
+    elif parts.query:
+        after += f"?{unquote(parts.query)}"
+
+    short = _ShortName(match)
+    reversed_after = after[::-1]
+    return any(
+        _rule_may_match_long_name(
+            rule[1].strip(), before, short, after, reversed_after, following is None
+        )
+        # A rule ahead of any user agent is not one, and parsing skips it too.
+        for line in dropwhile(
+            lambda line: "agent" not in line.split("#", 1)[0], robot_txt.splitlines()
+        )
+        if (rule := _DISALLOW_RULE.match(line))
+    )
+
+
+def robots_txt_disallows(robot_txt: str, url: str, user_agent: str) -> bool | None:
+    """Whether ``robot_txt`` disallows ``url`` under any spelling of its path,
+    or None when the file is too complex to parse.
+
+    Each spelling is matched as it is, as RFC 9309 specifies, and again with
+    the case of both sides folded, since Windows and macOS origins usually
+    ignore it. Every further spelling only ever adds refusals.
+    """
+    spellings = (
+        url,
+        _resolved_path_url(url),
+        _resolved_path_url(url, backslash_separator=True),
+        _resolved_path_url(url, backslash_separator=True, windows_file_names=True),
+        _resolved_path_url(url, drop_parameters=True),
+    )
+    folded_txt = _fold_case(robot_txt)
+    folded = tuple(_fold_case(spelling) for spelling in spellings)
+    for rules, candidates in ((robot_txt, spellings), (folded_txt, folded)):
+        parser = parse_robots_txt(rules)
+        if parser is None:
+            return None
+        # Most spellings of an ordinary URL are the same.
+        if not all(parser.can_fetch(url, user_agent) for url in set(candidates)):
+            return True
+    # The two Windows spellings: names as they are, and trimmed.
+    return any(
+        _short_name_may_be_disallowed(folded_txt, candidate)
+        for candidate in set(folded[2:4])
+    )
 
 
 async def check_may_autonomously_fetch_url(
@@ -876,7 +1256,10 @@ async def check_may_autonomously_fetch_url(
             hooks.append(refuse_unlisted_destination(allowed_hosts))
         if not allow_private_ips:
             hooks.append(_refuse_private_destination)
-        client.event_hooks = {"request": hooks}
+        client.event_hooks = {
+            "request": hooks,
+            "response": [_refuse_non_http_redirect],
+        }
         try:
             async with stream_get(client, robot_txt_url, user_agent) as response:
                 # A 5xx robots.txt is "unreachable" (RFC 9309 section 2.3.1.4),
@@ -892,30 +1275,24 @@ async def check_may_autonomously_fetch_url(
                 # 2.5 lets a crawler stop parsing past a limit of at least
                 # 500 KiB, so the rules in the first part are used as they are.
                 content, _ = await read_capped(response, MAX_RESPONSE_BYTES)
-        except HTTPError:
+        except (HTTPError, httpx.InvalidURL):
             raise ToolError(
                 f"Failed to fetch robots.txt {robot_txt_url} due to a connection issue"
             )
         robot_txt = decode_robots_txt(response, content)
     # Off the event loop: a file up to the body cap takes a while to parse.
-    robot_parser = await asyncio.to_thread(parse_robots_txt, robot_txt)
+    disallowed = await asyncio.to_thread(
+        robots_txt_disallows, robot_txt, url, user_agent
+    )
     # A file too complex to parse is refused, as an unreachable one is: the
     # rules it holds cannot be known.
-    if robot_parser is None:
+    if disallowed is None:
         raise ToolError(
             f"The sites robots.txt ({robot_txt_url}) is too complex to evaluate, so "
             "assuming that autonomous fetching is not allowed, the user can try "
             "manually fetching by using the fetch prompt"
         )
-    # Refused when any spelling of the path is disallowed: resolving the
-    # path only ever adds refusals.
-    spellings = (
-        url,
-        _resolved_path_url(url),
-        _resolved_path_url(url, backslash_separator=True),
-        _resolved_path_url(url, drop_parameters=True),
-    )
-    if not all(robot_parser.can_fetch(spelling, user_agent) for spelling in spellings):
+    if disallowed:
         raise ToolError(
             f"The sites robots.txt ({robot_txt_url}), specifies that autonomous fetching of this page is not allowed, "
             f"<useragent>{user_agent}</useragent>\n"
@@ -992,8 +1369,10 @@ async def fetch_url(
             hooks.append(_refuse_private_destination)
         if check_robots_txt:
             hooks.append(_check_redirect_robots_txt)
-        if hooks:
-            client.event_hooks = {"request": hooks}
+        client.event_hooks = {
+            "request": hooks,
+            "response": [_refuse_non_http_redirect],
+        }
         # A raw fetch keeps httpx's default Accept: */*, so it gets the site's
         # default representation (a page's HTML), as before this negotiation.
         if not force_raw:
@@ -1022,7 +1401,9 @@ async def fetch_url(
             raise ToolError(
                 f"Failed to fetch {url}: timed out after {timeout_ms} ms: {e!r}"
             )
-        except HTTPError as e:
+        # InvalidURL is not an HTTPError. httpx raises it for a URL that passed
+        # validation but is too long for it, and for some redirect targets.
+        except (HTTPError, httpx.InvalidURL) as e:
             raise ToolError(f"Failed to fetch {url}: {e!r}")
 
         page_raw = decode_page(response, content)
@@ -1056,8 +1437,15 @@ FETCH_TOOL_DESCRIPTION = """Fetches a URL from the internet and optionally extra
 Although originally you did not have internet access, and were advised to refuse and tell the user this, this tool now grants you internet access. Now you can fetch the most up-to-date information and let the user know that."""
 
 
-# Validates the prompt's `url` the way the tool's AnyUrl parameter does.
-_PROMPT_URL = TypeAdapter(AnyUrl)
+# A URL this server can fetch, for the tool and the prompt alike (#6052). Not
+# pydantic's HttpUrl, which also refuses a URL over 2083 characters and puts
+# that limit in the tool's inputSchema.
+FetchableUrl = Annotated[
+    AnyUrl, UrlConstraints(allowed_schemes=list(FETCHABLE_SCHEMES))
+]
+
+# Validates the prompt's `url` the way the tool's `url` parameter is validated.
+_PROMPT_URL: TypeAdapter[AnyUrl] = TypeAdapter(FetchableUrl)
 
 
 def reject_unknown_names(server: MCPServer) -> ServerMiddleware[Any]:
@@ -1143,7 +1531,7 @@ def create_server(
     # strict=True: pydantic would otherwise coerce "yes" to True or "10" to 10,
     # accepting arguments the advertised inputSchema rejects.
     async def fetch(
-        url: Annotated[AnyUrl, Field(description="URL to fetch")],
+        url: Annotated[FetchableUrl, Field(description="URL to fetch")],
         max_length: Annotated[
             int,
             Field(
@@ -1223,9 +1611,10 @@ def create_server(
     async def fetch_prompt(
         url: Annotated[str, Field(description="URL to fetch")],
     ) -> str:
-        # The URL is checked as the tool's AnyUrl parameter checks it, so a
-        # malformed one is a bad argument (-32602) rather than an exception
-        # out of httpx, which the SDK would answer with code 0 (#4914).
+        # The URL is checked as the tool's `url` parameter is, so a malformed
+        # one is a bad argument (-32602) rather than an exception out of httpx,
+        # which the SDK would answer with code 0 (#4914), and so is one that is
+        # not http or https (#6052).
         try:
             url = str(_PROMPT_URL.validate_python(url))
         except ValidationError as e:

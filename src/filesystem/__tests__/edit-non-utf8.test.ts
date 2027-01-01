@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   call,
   connect,
+  diffOf,
   makeTempDir,
   quietStderr,
   textOf,
@@ -124,7 +125,7 @@ describe("edit_file and the file's encoding", () => {
 
       const result = await edit("line three", "line 3");
       expect(result.isError).toBeFalsy();
-      expect(textOf(result)).toBe(textOf(preview));
+      expect(diffOf(result)).toBe(diffOf(preview));
       expect(
         (await fs.readFile(file)).equals(
           Buffer.from(text.replace("line three", "line 3")),

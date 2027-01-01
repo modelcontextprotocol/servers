@@ -60,6 +60,7 @@
 //   npm run image-smoke -- --list            # print the selected images as JSON; build nothing
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -286,14 +287,78 @@ export function chooseImages(opts, changes) {
 }
 
 /**
- * The tag an image is built under. One per server, reused by every run, so
- * the images do not pile up and one can be run by hand afterwards. A run never
- * boots by this tag: another checkout's run can move it between this run's
- * build and its boot, and the boot would then pass on that checkout's image.
- * The boot uses the image ID the build wrote (`--iidfile`).
+ * The tag an image keeps after a run. One per server, moved by every run, so
+ * the last image built, one that failed its boot included, can be run by hand.
+ * A run never boots by this tag: another checkout's run can move it between
+ * this run's build and its boot, and the boot would then pass on that
+ * checkout's image. The boot uses the image ID the build wrote (`--iidfile`),
+ * and `runTag` keeps that ID in existence.
  */
 export function imageTag(name) {
   return `mcp-image-smoke/${name}:local`;
+}
+
+/**
+ * A second tag, of one run's own, that the image is built under as well and
+ * that the run removes when its container is gone (#6066). With only the
+ * shared tag, another run moving it left this image with no reference, and
+ * Docker's containerd image store deletes such an image at once, so the boot
+ * failed with "No such image". Removing this tag deletes the image only when
+ * nothing else names it: not while the shared tag, or another run's tag, does.
+ *
+ * Both tags come from the one build. Moving the shared tag afterwards with
+ * `docker tag` would leave the image it pointed at behind, untagged.
+ *
+ * It carries its start time so `removeStaleRunTags` can tell its age.
+ *
+ * @param {string} name
+ * @param {string} runId from `newRunId`
+ */
+export function runTag(name, runId) {
+  return `mcp-image-smoke/${name}:run-${runId}`;
+}
+
+/** The name of a run's container. @see runTag */
+function containerName(name, runId) {
+  return `mcp-image-smoke-${name}-${runId}`;
+}
+
+/** An ID no other run on this Docker daemon has, starting with the time. */
+export function newRunId(now = Date.now()) {
+  return `${now}-${randomBytes(4).toString("hex")}`;
+}
+
+/** Older than any run still going, so a run tag this old was left behind. */
+export const STALE_RUN_TAG_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Remove the run tags, of any server, that runs which never got to clean up
+ * left behind: one killed outright (SIGKILL), or one ended during its build,
+ * which Docker may still finish. Without this each would keep an image for
+ * good. The run's container goes with its tag, since Docker does not remove
+ * an image that even a stopped container uses. Judged by age, not by whether a process is alive, because runs on
+ * other hosts or in containers can share the daemon.
+ *
+ * @param {(args: string[]) => { status: number | null, stdout: string }} run
+ * @param {number} [now]
+ * @returns {string[]} the tags removed
+ */
+export function removeStaleRunTags(run, now = Date.now()) {
+  const listed = run([
+    "image",
+    "ls",
+    "--filter",
+    "reference=mcp-image-smoke/*:run-*",
+    "--format",
+    "{{.Repository}}:{{.Tag}}",
+  ]);
+  return listed.stdout.split("\n").filter((tag) => {
+    const [, name, runId] =
+      /^mcp-image-smoke\/([^:]+):run-(\d+-[0-9a-f]+)$/.exec(tag) ?? [];
+    if (!runId || now - parseInt(runId, 10) <= STALE_RUN_TAG_MS) return false;
+    run(["rm", "-f", containerName(name, runId)]);
+    return run(["rmi", tag]).status === 0;
+  });
 }
 
 /**
@@ -452,7 +517,8 @@ async function connect(dockerArgs) {
 
 /**
  * Build, boot and stop one image. Resolves when it passes; rejects with the
- * reason when it does not. Always removes the container it started.
+ * reason when it does not. Always removes the container it started, then its
+ * own tag on the image.
  *
  * @param {(typeof IMAGES)[number]} image
  * @param {{ docker?: typeof docker, connect?: typeof connect,
@@ -467,6 +533,8 @@ export async function checkImage(image, deps = {}) {
   const proc = deps.proc ?? process;
 
   const build = buildCommand(image, deps.root);
+  const runId = newRunId();
+  const ownTag = runTag(image.name, runId);
   const scratch = mkdtempSync(path.join(tmpdir(), "mcp-image-smoke-"));
   const iidFile = path.join(scratch, "image-id");
   let imageId;
@@ -474,7 +542,7 @@ export async function checkImage(image, deps = {}) {
     // The context (`.`) stays last; the ID file is how the boot below runs
     // exactly what this build produced, whatever the shared tag points at.
     const built = run(
-      [...build.args.slice(0, -1), "--iidfile", iidFile, "."],
+      [...build.args.slice(0, -1), "-t", ownTag, "--iidfile", iidFile, "."],
       build.cwd,
     );
     if (built.status !== 0)
@@ -487,6 +555,7 @@ export async function checkImage(image, deps = {}) {
         `\`docker ${build.args.join(" ")}\` succeeded but wrote no image ID, so there is nothing to boot.`,
       );
   } catch (err) {
+    run(["rmi", ownTag]);
     rmSync(scratch, { recursive: true, force: true });
     throw err;
   }
@@ -494,17 +563,23 @@ export async function checkImage(image, deps = {}) {
     `image-smoke —   built ${imageTag(image.name)} (${imageId.replace(/^sha256:/, "").slice(0, 12)})`,
   );
 
-  const container = `mcp-image-smoke-${image.name}-${process.pid}-${Date.now()}`;
+  const container = containerName(image.name, runId);
+  // The container goes first: Docker does not remove an image that a
+  // container uses.
+  const cleanUp = () => {
+    run(["rm", "-f", container]);
+    run(["rmi", ownTag]);
+  };
   let session;
   // An interrupt (Ctrl-C, a cancelled gate) ends the process without running
   // the `finally` below, and the container has no `--rm`, so it would be left
   // behind, still running where the image ignores the signal `docker run`
-  // forwards. Remove it first, then exit as the signal would have.
+  // forwards. Clean up first, then exit as the signal would have.
   const interrupts = Object.entries(INTERRUPT_EXIT_CODES).map(
     ([signal, code]) => [
       signal,
       () => {
-        run(["rm", "-f", container]);
+        cleanUp();
         proc.exit(code);
       },
     ],
@@ -574,7 +649,7 @@ export async function checkImage(image, deps = {}) {
     }
   } finally {
     await session?.close();
-    run(["rm", "-f", container]);
+    cleanUp();
     for (const [signal, handler] of interrupts) proc.off(signal, handler);
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -633,6 +708,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     );
     return 1;
   }
+
+  const stale = removeStaleRunTags(run);
+  if (stale.length > 0)
+    console.log(
+      `image-smoke — removed ${stale.length} image tag(s) an earlier run left behind: ${stale.join(", ")}`,
+    );
 
   const check = deps.check ?? checkImage;
   const failures = [];

@@ -31,11 +31,12 @@
 
 import logging
 import os
+import posixpath
 import re
 import stat
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from enum import Enum
 from functools import wraps
@@ -44,7 +45,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 import git
-from git.exc import BadName
+from git.exc import BadName, UnmergedEntriesError
 from gitdb.exc import ODBError
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
@@ -109,7 +110,9 @@ class GitTools(str, Enum):
     REMOTE = "git_remote"
 
 
-def _git_text(repo: git.Repo, command: str, *args: str) -> str:
+def _git_text(
+    repo: git.Repo, command: str, *args: str, literal_paths: bool = False
+) -> str:
     """Run `git <command> <args>` for a tool that hands git's output to the client.
 
     Two things about that output are fixed here, for git_status and the
@@ -127,14 +130,17 @@ def _git_text(repo: git.Repo, command: str, *args: str) -> str:
       serialized as UTF-8. Take the bytes and replace what does not decode
       with U+FFFD, as git_show does.
 
-    The `-c` has to come before the subcommand, so it goes through
+    `literal_paths` makes git read each pathspec as the name it spells, with no
+    globs and no `:` magic (`--literal-pathspecs`).
+
+    Both options have to come before the subcommand, so they go through
     `repo.git(c=...)`; `repo.git.status(c=...)` would put it after and fail.
-    That call sets the option on the shared `repo.git` until its next command
-    runs, which is the one made here.
+    That call sets them on the shared `repo.git` until its next command runs,
+    which is the one made here.
     """
-    output = getattr(repo.git(c="core.quotepath=false"), command)(
-        *args, stdout_as_string=False
-    )
+    output = getattr(
+        repo.git(c="core.quotepath=false", literal_pathspecs=literal_paths), command
+    )(*args, stdout_as_string=False)
     return output.decode("utf-8", errors="replace")
 
 
@@ -266,8 +272,20 @@ def _validate_diff_target(repo: git.Repo, target: str) -> None:
 
 
 def git_diff(
-    repo: git.Repo, target: str, context_lines: int = DEFAULT_CONTEXT_LINES
+    repo: git.Repo,
+    target: str,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+    paths: Sequence[str] = (),
 ) -> str:
+    """The patch against `target`, limited to `paths` when any are given (#6023).
+
+    Each path is a file or directory by its literal name, so one git has under
+    a name like `[a].txt` or `:x` can be selected, and none of them matches
+    more than it spells. Git itself refuses a path outside the working tree.
+    It compares the path as written, without following a link, so a tracked
+    link that points outside can still be selected and only its own change is
+    shown; git_add's check, which resolves the path first, would refuse it.
+    """
     # Validates target is a real revision or range: FlagInjectionError for a
     # leading '-', BadName for a name that does not resolve
     _validate_diff_target(repo, target)
@@ -280,8 +298,11 @@ def git_diff(
         target,
         # The target is always a revision or range (validated above), so end
         # the revisions here: without "--", git refuses a target that also
-        # names a path in the working tree as ambiguous (#5745).
+        # names a path in the working tree as ambiguous (#5745). It also keeps
+        # a path that starts with "-" from being read as an option.
         "--",
+        *paths,
+        literal_paths=bool(paths),
     )
 
 
@@ -380,19 +401,47 @@ def _has_staged_changes(repo: git.Repo) -> bool:
 
     Mirrors `git commit`, which refuses to create an empty commit unless
     --allow-empty is given, but permits one while a merge is in progress.
+
+    Git compares the index itself, because GitPython cannot read one that
+    holds a path that is not valid UTF-8: its diff comes back empty (#6014).
+    On an unborn branch git compares with the empty tree. As in `git commit`,
+    a submodule's staged commit counts whatever `submodule.<name>.ignore` or
+    `diff.ignoreSubmodules` says.
     """
     if (Path(repo.git_dir) / "MERGE_HEAD").exists():
         return True
-    if not repo.head.is_valid():
-        # Unborn branch: the first commit, so anything in the index counts.
-        return bool(repo.index.entries)
-    return bool(repo.index.diff(repo.head.commit))
+    try:
+        repo.git.diff(*_DIFF_FLAGS, "--ignore-submodules=none", "--cached", "--quiet")
+    except git.GitCommandError as e:
+        # --quiet exits 1 for a difference, and higher for a failure.
+        if e.status == 1:
+            return True
+        raise
+    return False
+
+
+def _write_index_tree(repo: git.Repo) -> str:
+    """Write the index as a tree object, and return the tree's hash.
+
+    The part of GitPython's `index.commit()` that reads the index, done by git
+    because GitPython decodes every path in it as strict UTF-8 (#6014).
+    Two of its behaviors are kept: `--missing-ok`, since it does not check that
+    the objects the index names are there, and no hook runs. Without
+    `core.hooksPath` git would run `post-index-change`, because write-tree also
+    caches the hashes of the trees it wrote in the index.
+    """
+    # Git would refuse unmerged entries too, but names their paths as raw
+    # bytes; `_git_text` returns them in a form that can reach the client.
+    unmerged = _git_text(repo, "ls_files", "--unmerged", "-z")
+    if unmerged:
+        raise UnmergedEntriesError(unmerged.split("\0", 1)[0])
+    return repo.git(c="core.hooksPath=/dev/null").write_tree("--missing-ok")
 
 
 def _commit_date(repo: git.Repo, role: str) -> str | None:
     """`GIT_<role>_DATE`, as git itself reads it (#5690); None when unset.
 
-    GitPython's `index.commit()` parses these variables with its own
+    GitPython's `Commit.create_from_tree()` parses these variables with its own
     `parse_date()`, which rejects formats `git commit` accepts (ISO-8601 with
     `Z`, `+02:00` or `-0500` offsets, fractional seconds). `git var` parses
     them with git's own date parser, so every format and every rejection
@@ -430,8 +479,8 @@ def git_commit(repo: git.Repo, message: str) -> str:
             "was changed. Conclude the merge with `git commit`, which "
             "reapplies the autostash."
         )
-    # repo.index.commit() writes a tree unconditionally, so without this check
-    # a caller that forgot to stage gets a hash back for an empty commit and no
+    # A tree is written whatever the index holds, so without this check a
+    # caller that forgot to stage gets a hash back for an empty commit and no
     # way to tell it apart from a real one.
     if not _has_staged_changes(repo):
         raise ValueError(
@@ -440,32 +489,30 @@ def git_commit(repo: git.Repo, message: str) -> str:
         )
     author_date = _commit_date(repo, "AUTHOR")
     commit_date = _commit_date(repo, "COMMITTER")
-    if merge_head.exists():
-        # Conclude the merge as `git commit` does: HEAD plus every MERGE_HEAD
-        # commit as parents, then clear the merge state. index.commit() alone
-        # records only HEAD and leaves the repository mid-merge.
+    # None makes HEAD the only parent, or none on an unborn branch. A merge is
+    # concluded as `git commit` does: HEAD plus every MERGE_HEAD commit as
+    # parents, then the merge state cleared.
+    merging = merge_head.exists()
+    parents = None
+    if merging:
         parents = [repo.head.commit] + [
             repo.commit(sha) for sha in merge_head.read_text().split()
         ]
-        commit = repo.index.commit(
-            message,
-            parent_commits=parents,
-            skip_hooks=True,
-            author_date=author_date,
-            commit_date=commit_date,
-        )
+    # What repo.index.commit(skip_hooks=True) does, except that git writes the
+    # tree (#6014). It runs no commit hook; whether git_commit should, as
+    # `git commit` does, is a separate decision from #5839.
+    commit = git.Commit.create_from_tree(
+        repo,
+        _write_index_tree(repo),
+        message,
+        parent_commits=parents,
+        head=True,
+        author_date=author_date,
+        commit_date=commit_date,
+    )
+    if merging:
         for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"):
             (git_dir / name).unlink(missing_ok=True)
-    else:
-        # skip_hooks: GitPython would run the repository's commit hooks
-        # itself; git_commit has never run them, and whether it should, as
-        # `git commit` does, is a separate decision from #5839.
-        commit = repo.index.commit(
-            message,
-            skip_hooks=True,
-            author_date=author_date,
-            commit_date=commit_date,
-        )
     return f"Changes committed successfully with hash {commit.hexsha}"
 
 
@@ -522,6 +569,22 @@ def git_reset(repo: git.Repo) -> str:
     return "All staged changes reset"
 
 
+def _day_bound(value: str, time_of_day: str) -> str:
+    """A plain `YYYY-MM-DD` date with `time_of_day` added; others unchanged.
+
+    Git fills in the current time of day for a date without a time, so a
+    filter on a plain date returned different commits at each hour (#6041).
+    The space around a plain date is dropped, because git ignores it too.
+    Reading the date stays git's job: it uses the server process's time zone,
+    takes a day's length from it across a clock change, and moves a day the
+    month does not have into the next month (2025-02-30 is March 2).
+    """
+    date = value.strip()
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+        return f"{date}T{time_of_day}"
+    return value
+
+
 def git_log(
     repo: git.Repo,
     max_count: int = 10,
@@ -545,9 +608,11 @@ def git_log(
 
     kwargs: dict[str, Any] = {"max_count": max_count}
     if start_timestamp:
-        kwargs["since"] = start_timestamp
+        kwargs["since"] = _day_bound(start_timestamp, "00:00:00")
     if end_timestamp:
-        kwargs["until"] = end_timestamp
+        # Git stores whole seconds and includes the one --until names, so this
+        # is the last second of the day.
+        kwargs["until"] = _day_bound(end_timestamp, "23:59:59")
 
     commits = list(repo.iter_commits(**kwargs))
     log = []
@@ -618,10 +683,11 @@ def git_create_branch(
     # GitPython's create_head accepts a name that already points at the base
     # commit, so check first rather than report a branch that was not created.
     # Compare names: `in repo.heads` also matches IterableList attributes
-    # such as "append".
-    if any(head.name == branch_name for head in repo.heads):
+    # such as "append". Heads are named without "refs/heads/", so compare the
+    # short name (#6043).
+    if any(head.name == short_name for head in repo.heads):
         raise ValueError(
-            f"Cannot create branch '{branch_name}': refs/heads/{branch_name} already exists"
+            f"Cannot create branch '{branch_name}': refs/heads/{short_name} already exists"
         )
     repo.create_head(branch_name, base)
     return f"Created branch '{branch_name}' from {base_label}"
@@ -812,6 +878,17 @@ def git_merge(
     )
 
 
+def _is_gitlink(obj: git.Object) -> bool:
+    """Whether a path resolved to a submodule's entry, a commit of another
+    repository. GitPython gives a Submodule for one found in a tree, and a
+    Blob with a gitlink's mode for one found in the index (`:<path>`). A Blob
+    looked up by its id alone has no mode, and raises when asked for it."""
+    return isinstance(obj, git.Submodule) or (
+        isinstance(obj, git.Blob)
+        and getattr(obj, "mode", None) == git.Submodule.k_default_mode
+    )
+
+
 def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     """Resolve git_show's revision, taking `<rev>:<path>` paths as git does.
 
@@ -822,6 +899,10 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
     a spec with a path, git's own rev-parse resolves it to an object id
     instead, so git_show accepts exactly the paths git does. A spec git
     refuses too raises GitPython's original error.
+
+    A submodule's path is looked for first, in the same two forms: git gives
+    only the SHA it records, which says nothing of being a submodule's, and
+    refuses the trailing slash (#6022).
     """
     try:
         return repo.rev_parse(revision)
@@ -830,6 +911,11 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         # in the tree; ValueError for a spec GitPython cannot apply.
         if ":" not in revision:
             raise
+        rev, _, path = revision.partition(":")
+        with suppress(ODBError, ValueError, KeyError):
+            entry = repo.rev_parse(f"{rev}:{posixpath.normpath(path)}")
+            if _is_gitlink(entry):
+                return entry
         try:
             # The caller already refused a leading '-', so the spec cannot be
             # read as an option.
@@ -844,6 +930,21 @@ def _resolve_show_revision(repo: git.Repo, revision: str) -> git.Object:
         return obj
 
 
+def _parents(repo: git.Repo, commit: git.Commit) -> tuple[list[str], str]:
+    """A commit's parents as git sees them: their full SHAs, and the
+    abbreviated ones `git show` prints on its `Merge:` line.
+
+    Git is asked, not `commit.parents`, for two reasons. It alone abbreviates
+    as `git show` does (`core.abbrev`, and longer where a prefix is
+    ambiguous). And at the edge of a shallow clone the commit still names
+    parents that were never fetched; git treats it as having none.
+    """
+    # rev-list prints a `commit <sha>` line above the format's own.
+    line = repo.git.rev_list("--no-walk", "--format=%P:%p", commit.hexsha)
+    full, _, short = line.splitlines()[-1].partition(":")
+    return full.split(), short
+
+
 def git_show(repo: git.Repo, revision: str) -> str:
     # Defense in depth: reject revisions starting with '-' to prevent flag injection,
     # even if a malicious ref with that name exists (e.g. via filesystem manipulation)
@@ -852,11 +953,22 @@ def git_show(repo: git.Repo, revision: str) -> str:
             f"Invalid revision: '{revision}' - cannot start with '-'"
         )
     obj = _resolve_show_revision(repo, revision)
+    if _is_gitlink(obj):
+        # Never looked up here, even when this repository happens to hold a
+        # commit with that SHA: it would read as this repository's own.
+        raise ValueError(
+            f"'{revision}' is a submodule (gitlink), not a file or directory: it "
+            f"records commit {obj.hexsha} of the submodule's own repository, "
+            "which git_show does not read"
+        )
     if isinstance(obj, git.Blob):
         return obj.data_stream.read().decode("utf-8", errors="replace")
     if isinstance(obj, git.Tree):
+        # The name comes from the path: a Submodule's `name` is the one its
+        # configuration gives it, and raises when there is none (#6022).
         return "\n".join(
-            f"{item.name}/" if isinstance(item, git.Tree) else item.name for item in obj
+            posixpath.basename(item.path) + ("/" if isinstance(item, git.Tree) else "")
+            for item in obj
         )
     commit = repo.commit(revision)
     message = commit.message
@@ -864,16 +976,39 @@ def git_show(repo: git.Repo, revision: str) -> str:
         # GitPython already decodes the message, falling back to errors="replace".
         message = message.decode("utf-8", errors="replace")
     # The header follows `git show --date=iso`: the sha, `Name <email>`, an
-    # ISO date, and the message indented by four spaces.
+    # ISO date, and the message indented by four spaces. A merge commit names
+    # its parents under the sha.
+    parents, short_parents = _parents(repo, commit)
+    is_merge = len(parents) > 1
     output = [
         f"commit {commit.hexsha}\n"
-        f"Author: {commit.author.name} <{commit.author.email}>\n"
+        + (f"Merge: {short_parents}\n" if is_merge else "")
+        + f"Author: {commit.author.name} <{commit.author.email}>\n"
         f"Date:   {commit.authored_datetime.strftime('%Y-%m-%d %H:%M:%S %z')}\n"
         "\n" + "".join(f"    {line}\n" for line in message.rstrip("\n").split("\n"))
     ]
-    if commit.parents:
-        parent = commit.parents[0]
-        diff = parent.diff(commit, create_patch=True)
+    if is_merge:
+        # A diff against the first parent would present everything the merge
+        # brought in as its own change (#6026). Show git's combined diff, as
+        # `git show` does: only the hunks that differ from every parent (a
+        # resolved conflict, an edit made while merging, or edits from two
+        # parents that git merged close together), so usually nothing for a
+        # clean merge. diff-tree ignores the display settings (color, prefixes)
+        # `git show` would take from the configuration.
+        combined = _git_text(
+            repo,
+            "diff_tree",
+            "--cc",
+            "-M",
+            "--no-commit-id",
+            *_DIFF_FLAGS,
+            commit.hexsha,
+        )
+        # GitPython drops the output's last newline.
+        output.append(f"\n{combined}\n" if combined else "\n")
+        return "".join(output)
+    if parents:
+        diff = repo.commit(parents[0]).diff(commit, create_patch=True)
     else:
         diff = commit.diff(git.NULL_TREE, create_patch=True)
     for d in diff:
@@ -1206,6 +1341,111 @@ def redact_urls_in(text: str) -> str:
     return before + redacted
 
 
+# The config keys that make a remote a promisor, one a lazy fetch uses.
+_PROMISOR_KEYS = (
+    r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$"
+)
+
+
+def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
+    """The URL git resolves for each remote a lazy fetch in `repo` can use.
+
+    A promisor remote's name, or `extensions.partialClone`, can itself be a
+    URL, which no other key holds, so git is asked what each one resolves to.
+    `ls-remote --get-url` answers for any name, prints the one URL a fetch
+    uses, and contacts nothing, so GitPython's refusal of a `<transport>::`
+    argument is lifted.
+    `with_exceptions=False`, since this runs while an error is being reported.
+    """
+    entries = repo.git.config(
+        "-z", "--get-regexp", _PROMISOR_KEYS, with_exceptions=False
+    )
+    names: set[str] = set()
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("remote."):
+            names.add(key[len("remote.") : key.rindex(".")])
+        else:
+            names.add(value)
+    return [
+        str(
+            repo.git.ls_remote(
+                "--get-url",
+                "--",
+                name,
+                with_exceptions=False,
+                allow_unsafe_protocols=True,
+            )
+        )
+        for name in sorted(filter(None, names))
+    ]
+
+
+def _legacy_remote_urls(repo: git.Repo) -> list[str]:
+    """Every fetch and push URL of the remotes in `.git/remotes/<name>` and
+    `.git/branches/<name>` files, as git resolves it.
+
+    `git config` does not read these files and `git remote` does not list
+    them, but a hook or filter that git runs can still use one. Few
+    repositories have any, so asking git about each costs nothing in most. The
+    files are read line by line, so no URL in them holds a newline.
+    """
+    names: set[str] = set()
+    for directory in ("remotes", "branches"):
+        try:
+            names.update(os.listdir(Path(repo.common_dir) / directory))
+        except OSError:
+            continue
+    urls: list[str] = []
+    for name in sorted(names):
+        for direction in ((), ("--push",)):
+            found = repo.git.remote(
+                "get-url", "--all", *direction, "--", name, with_exceptions=False
+            )
+            urls.extend(found.split("\n"))
+    return urls
+
+
+# The config keys that name the remote to use, each of which can hold a URL in
+# place of a name (`git push -u <url>` writes one).
+_REMOTE_NAME_KEYS = r"^(branch\..*\.(remote|pushremote)|remote\.pushdefault)$"
+
+
+def _configured_urls(repo: git.Repo) -> list[str]:
+    """Every URL the configuration can give a remote, raw and rewritten.
+
+    A hook or filter that git runs can fetch from or push to any remote, and
+    its stderr is in the error when it fails. So this holds each remote's `url`
+    and `pushurl`, each value that can be a URL in place of a remote's name
+    (`_REMOTE_NAME_KEYS`), each `insteadOf` and `pushInsteadOf` base, and each URL
+    joined with every base whose prefix it starts with. git uses only the
+    longest prefix, but one address too many hides nothing it should not. They
+    are joined here, from NUL-separated values, because `git remote -v` prints
+    them in lines and columns that a newline or a tab in a URL breaks.
+    """
+    entries = repo.git.config(
+        "-z",
+        "--get-regexp",
+        f"{_REMOTE_URL_KEYS}|{_REMOTE_NAME_KEYS}",
+        with_exceptions=False,
+    )
+    urls: list[str] = []
+    rewrites: list[tuple[str, str]] = []
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("url."):
+            rewrites.append((key[len("url.") : key.rindex(".")], value))
+        else:
+            urls.append(value)
+    joined = [
+        base + url[len(prefix) :]
+        for url in urls
+        for base, prefix in rewrites
+        if url.startswith(prefix)
+    ]
+    return urls + [base for base, _ in rewrites] + joined
+
+
 def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     """The remote-helper addresses `git_remote` withholds whole, in `repos`.
 
@@ -1213,30 +1453,25 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     when the address is no URL it can redact (`http::<token>@host/r.git`, or
     an `ext::` command line). git quotes such an address without its
     `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
-    the text marks it as a URL. So the address is read from the repository's
-    own configuration, from every value and `insteadOf` base `git remote -v`
-    builds a URL from, and found in the text literally, whatever git's
+    the text marks it as a URL. So the address is taken from every URL a
+    remote can have (`_configured_urls`, `_legacy_remote_urls`,
+    `_lazy_fetch_urls`), and found in the text literally, whatever git's
     wording or locale. Longest first, so one address inside another is never
     left half shown.
     """
     addresses: set[str] = set()
     for repo in repos:
-        entries = repo.git.config(
-            "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
-        )
-        for entry in filter(None, entries.split("\0")):
-            key, _, value = entry.partition("\n")
-            values = [value]
-            for suffix in (".insteadof", ".pushinsteadof"):
-                if key.lower().endswith(suffix):
-                    values.append(key[len("url.") : -len(suffix)])
-            for url in values:
-                helper = _REMOTE_HELPER.match(url)
-                if helper is None:
-                    continue
-                address = url[helper.end() :]
-                if address and redact_url(url) == url[: helper.end()] + REDACTED:
-                    addresses.add(address)
+        for url in (
+            *_configured_urls(repo),
+            *_legacy_remote_urls(repo),
+            *_lazy_fetch_urls(repo),
+        ):
+            helper = _REMOTE_HELPER.match(url)
+            if helper is None:
+                continue
+            address = url[helper.end() :]
+            if address and redact_url(url) == url[: helper.end()] + REDACTED:
+                addresses.add(address)
     return sorted(addresses, key=len, reverse=True)
 
 
@@ -1417,7 +1652,8 @@ def writes(*, destructive: bool, idempotent: bool) -> ToolAnnotations:
 TIMESTAMP_FORMATS = (
     "Accepts: ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates "
     "(e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', "
-    "'Jan 15 2024')"
+    "'Jan 15 2024'). Without a time, any form but YYYY-MM-DD means the current "
+    "time of day on that date."
 )
 
 
@@ -1719,8 +1955,18 @@ def create_server(repository: Path | None) -> MCPServer:
             ),
         ],
         context_lines: ContextLines = DEFAULT_CONTEXT_LINES,
+        paths: Annotated[
+            Sequence[str],
+            Field(
+                description=(
+                    "Limit the diff to these files and directories, relative "
+                    "to the repository root. Each is a literal name, not a "
+                    "pattern. Omit it, or pass an empty list, for every change"
+                )
+            ),
+        ] = (),
     ) -> str:
-        result = git_diff(open_repo(repo_path), target, context_lines)
+        result = git_diff(open_repo(repo_path), target, context_lines, paths)
         return f"Diff with {target}:\n{result}"
 
     # The one tool with a typed result: the SDK derives an output schema from
@@ -1838,7 +2084,8 @@ def create_server(repository: Path | None) -> MCPServer:
             Field(
                 description=(
                     "Optional: only show commits at or after this time. "
-                    f"Omit for no lower bound. {TIMESTAMP_FORMATS}"
+                    "Omit for no lower bound. A YYYY-MM-DD date means the start "
+                    f"of that day. {TIMESTAMP_FORMATS}"
                 )
             ),
         ] = None,
@@ -1847,7 +2094,8 @@ def create_server(repository: Path | None) -> MCPServer:
             Field(
                 description=(
                     "Optional: only show commits at or before this time. "
-                    f"Omit for no upper bound. {TIMESTAMP_FORMATS}"
+                    "Omit for no upper bound. A YYYY-MM-DD date means the end of "
+                    f"that day, so the whole day is included. {TIMESTAMP_FORMATS}"
                 )
             ),
         ] = None,
@@ -1957,7 +2205,13 @@ def create_server(repository: Path | None) -> MCPServer:
 
     @server.tool(
         name=GitTools.SHOW.value,
-        description="Shows the contents of a commit, or of a file or directory given as <revision>:<path>",
+        description=(
+            "Shows the contents of a commit, or of a file or directory given as "
+            "<revision>:<path>. A merge commit names its parents on a Merge line "
+            "and shows only the hunks that differ from every parent, so a clean "
+            "merge usually shows no patch; git_diff with target <merge>^..<merge> shows "
+            "what the merge brought in"
+        ),
         annotations=READ_ONLY,
         structured_output=False,
     )

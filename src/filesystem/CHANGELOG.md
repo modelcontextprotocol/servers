@@ -1,5 +1,25 @@
 # @modelcontextprotocol/server-filesystem
 
+## 3.0.0
+
+### Major Changes
+
+- [#6058](https://github.com/modelcontextprotocol/servers/pull/6058) [`ecb02e8`](https://github.com/modelcontextprotocol/servers/commit/ecb02e85eea0316893eb8e84ac8bfc13187b374f) [@cliffhall](https://github.com/cliffhall) - Every tool refuses a call with an argument it does not declare, before it reads or writes anything, with an error that names the argument and lists the accepted names. Until now such an argument was ignored, so `edit_file` called with `dry_run: true` instead of `dryRun: true` really edited the file. **Breaking:** a call that carries an extra argument, which used to work, now fails. `edit_file`'s result also starts with a line that says whether the edits were applied or only previewed ([#6045](https://github.com/modelcontextprotocol/servers/issues/6045)).
+
+- [#6069](https://github.com/modelcontextprotocol/servers/pull/6069) [`5f894a9`](https://github.com/modelcontextprotocol/servers/commit/5f894a91ec471d770315f8bd52ede45d24d0f4be) [@cliffhall](https://github.com/cliffhall) - An argument that starts with a dash and is not a known option now stops the server from starting, with an error naming it ([#6068](https://github.com/modelcontextprotocol/servers/issues/6068)). It was taken for a directory and skipped with a warning, so a mistyped `--readonly` or `--read-only=true` started the server writable. `--read-only-dir=<path>` is now accepted as well as `--read-only-dir <path>`. **Breaking:** a command line with an extra or mistyped option, which used to start with a warning, now fails. If you allow a directory whose name starts with a dash, give it after `--` or as a path, such as `./--name`.
+
+### Patch Changes
+
+- [#6055](https://github.com/modelcontextprotocol/servers/pull/6055) [`63ab15c`](https://github.com/modelcontextprotocol/servers/commit/63ab15c8b78ab123b02de8ad59c4e76b91aa838e) [@cliffhall](https://github.com/cliffhall) - `edit_file` compares the file with its edited text once instead of twice, so an edit to a large file, or one that changes many lines, takes less time. The diff it returns and the bytes it writes are unchanged ([#6011](https://github.com/modelcontextprotocol/servers/issues/6011)).
+
+- [#6057](https://github.com/modelcontextprotocol/servers/pull/6057) [`d704935`](https://github.com/modelcontextprotocol/servers/commit/d7049355d2d0c7266ba8c70628c94e23af571977) [@cliffhall](https://github.com/cliffhall) - An `excludePatterns` entry with no `*` now matches that name literally in `search_files` and `directory_tree`, as its description says ([#6012](https://github.com/modelcontextprotocol/servers/issues/6012)). Names holding glob characters were read as globs, so `[id]` excluded directories called `i` or `d` and kept the one called `[id]`, and `!old` excluded every entry not called `old`. An entry with a `*` is still a glob, except that a leading `#` or `!` now stands for that character: `#*` excluded nothing, and `!*` excluded everything below the top level. If you relied on `?`, `[ ]` or `{ }` in an entry with no `*`, start it with `**/` to have it read as a glob. If you escaped such a name with `\`, drop the escapes.
+
+- [#6063](https://github.com/modelcontextprotocol/servers/pull/6063) [`f37b499`](https://github.com/modelcontextprotocol/servers/commit/f37b49925bfbbd5693636cb527a907182ca50035) [@cliffhall](https://github.com/cliffhall) - A `search_files` pattern starting with `#` or `!` now matches names starting with that character ([#6013](https://github.com/modelcontextprotocol/servers/issues/6013)). `#notes.md` was read as a comment and found nothing, and `!important.txt` as a negation that returned every entry not called `important.txt`. To leave entries out of a search, use `excludePatterns`. A leading `!(` is an extglob, as elsewhere in a glob: `!(notes).md` matches every `.md` name except `notes.md`.
+
+- [#6036](https://github.com/modelcontextprotocol/servers/pull/6036) [`1e12382`](https://github.com/modelcontextprotocol/servers/commit/1e12382d92dab81729be552134983b1cb9796ced) [@cliffhall](https://github.com/cliffhall) - `read_media_file` refuses a file over 3.5 MiB, and a `file://` resource read refuses one over 7 MiB, with an error that gives the size and the limit, instead of building a message larger than the 10 MiB many clients accept ([#6034](https://github.com/modelcontextprotocol/servers/issues/6034)).
+
+- [#6077](https://github.com/modelcontextprotocol/servers/pull/6077) [`0c4bc0a`](https://github.com/modelcontextprotocol/servers/commit/0c4bc0a6b6000423b3bf5409b5780ebf758ca7aa) [@cliffhall](https://github.com/cliffhall) - Require `minimatch` 11.0.25 or later, clearing three advisories against the version previously locked (11.0.12): superlinear compile time for some patterns (GHSA-p9q2-3w37-w9wr), a pattern cache that retains large expansions (GHSA-x3pc-7mcg-p4r2), and a matcher cache whose eviction can be bypassed, so it retains excessive memory (GHSA-69rp-mmxg-f33g). The last also affects `@isaacs/nonrecursive-glob-match`, which `minimatch` now brings in at 1.1.13 or later, past the affected versions.
+
 ## 2.6.0
 
 ### Minor Changes

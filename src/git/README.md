@@ -42,7 +42,10 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `target` (string): Target branch or commit to compare with, or a revision range: `a..b` (from `a` to `b`) or `a...b` (from the merge base of `a` and `b` to `b`). An omitted endpoint means `HEAD`; each endpoint must resolve and cannot start with `-`
      - `context_lines` (number, optional): Number of context lines to show, at least 0 (default: 3)
+     - `paths` (string[], optional): Limit the diff to these files and directories, relative to the repository root (or absolute inside it). Omitted or empty, the diff covers every change
    - Returns: Diff output comparing the working tree with target, or the two endpoints of a range with each other
+   - Each of `paths` is a literal name, not a pattern: `*.txt` selects only a file with that name, and `[a].txt` or `:x` can be selected by its own. A directory selects everything under it, and `.` the whole repository. The paths `git_diff_summary` lists can be passed as they are
+   - A path with no changes, or one that does not exist, adds nothing to the diff and is not an error. A path outside the repository is refused, and a symbolic link is selected as itself, never followed. A renamed file appears as a rename only when both its old and its new path are selected; with one of them it appears as deleted or as new
 
 5. `git_diff_summary`
    - Lists the changed files with their added and deleted line counts, and none of their content: which files changed, and by how much, without the patch
@@ -72,6 +75,7 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `message` (string): Commit message
    - Returns: Confirmation with new commit hash; an error if nothing is staged (as `git commit` without `--allow-empty`), except while a merge is in progress (`MERGE_HEAD` present), where git also allows an empty commit. While a merge is in progress the commit concludes it: its parents are `HEAD` and every `MERGE_HEAD` commit, and the merge state is cleared
+   - A staged file whose name is not valid UTF-8 is committed like any other. A file added with `git add --intent-to-add` has no staged content, so it is left out of the commit, as under `git commit`
    - Refuses to conclude a merge that has an autostash (`.git/MERGE_AUTOSTASH`, left by `git merge --autostash`), and changes nothing: it does not reapply the stashed changes, so conclude that merge with `git commit`, which does
 
 7. `git_add`
@@ -92,8 +96,9 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
    - Inputs:
      - `repo_path` (string): Path to Git repository
      - `max_count` (number, optional): Maximum number of commits to show, at least 1 (default: 10)
-     - `start_timestamp` (string, optional): Only show commits at or after this time; omit for no lower bound. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
-     - `end_timestamp` (string, optional): Only show commits at or before this time; omit for no upper bound. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - `start_timestamp` (string, optional): Only show commits at or after this time; omit for no lower bound. A `YYYY-MM-DD` date means the start of that day. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - `end_timestamp` (string, optional): Only show commits at or before this time; omit for no upper bound. A `YYYY-MM-DD` date means the end of that day, so the same date in both timestamps covers that whole day. Accepts ISO 8601 format (e.g., '2024-01-15T14:30:25'), relative dates (e.g., '2 weeks ago', 'yesterday'), or absolute dates (e.g., '2024-01-15', 'Jan 15 2024')
+     - Without a time, a date in any form other than `YYYY-MM-DD` means the current time of day on that date. Times are in the time zone of the server's process unless they carry an offset. As in `git log`, the filter compares the commit date, which can differ from the author date shown in the output (after a rebase, for example)
    - Returns: `Commit history:` followed by one entry per commit (hash, author, date and message), newest first. When a timestamp filter matches no commits, the text says so and suggests omitting both timestamps, rather than returning an empty history
 
 10. `git_create_branch`
@@ -125,6 +130,8 @@ Every tool's `repo_path` is taken literally: neither a leading `~` nor `$NAME` o
      - `repo_path` (string): Path to Git repository
      - `revision` (string): The revision (commit hash, branch name, tag) or object spec (`HEAD:path/to/file`) to show. A path is read as `git show` reads it: a directory may end in `/`, as the tool's own directory listing prints it (`HEAD:src/`), and a path starting with `./` is taken from the repository root (`HEAD:./`, `HEAD:./README.md`)
    - Returns: Contents of the specified commit, file content, or directory listing
+   - A submodule is listed by name in its directory, with no `/`. Its path (`HEAD:path/to/submodule`) is an error that names the commit it records, since that commit belongs to the submodule's own repository
+   - A merge commit is shown as `git show` shows it: a `Merge:` line names its parents, and the patch is Git's combined diff (`diff --cc`), holding only the hunks that differ from every parent, such as a resolved conflict, an edit made while merging, or edits from two parents that Git merged close together. A clean merge therefore usually shows no patch, though it brought changes in: `git_diff` with the target `<merge>^..<merge>` shows them
 
 14. `git_branch`
    - List Git branches
@@ -226,7 +233,7 @@ The server runs Git in a repository the way you would run it yourself (see [Secu
 - Diffs pass `--no-ext-diff` and `--no-textconv`, so a diff is Git's own patch of the stored content, not what `diff.external`, `diff.<driver>.command` or a `diff.<driver>.textconv` filter would print.
 - `git_status`, `git_diff_unstaged`, `git_diff` and `git_diff_summary` (except with scope `staged`) pass `--ignore-submodules=dirty`, and `status.submoduleSummary` is `false` and `diff.submodule` is `short` (through `GIT_CONFIG_COUNT`), so a submodule is reported by its commit alone: one whose checked-out commit moved is still reported, as a `Subproject commit` line in a diff, but changes inside one are not, so run the tool on the submodule's path to see them.
 - `core.pager` is `cat`; `submodule.recurse` and `merge.autoStash` are `false`, so `git_checkout` and `git_merge` do not carry into submodules or stash local changes behind the tool's back; `git_merge` also empties the target branch's `branch.<name>.mergeOptions`, so it cannot add a strategy of its own. `git_merge` also passes `--no-gpg-sign`, `--no-verify-signatures` and `--no-log`, so a merge never waits on a signing prompt the model cannot answer and its message is the one line the tool writes.
-- `git_commit` skips the hooks GitPython would run itself (`pre-commit`, `commit-msg`, `post-commit`), as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
+- `git_commit` runs no hooks and signs nothing, whatever `commit.gpgSign` says, as it always has. It does not reapply a merge's autostash, so it refuses to conclude a merge that has one (see `git_commit` above).
 
 Git older than 2.31 ignores `GIT_CONFIG_COUNT`, so there the repository's own values of those settings apply. Git LFS files check out as their content, as under `git checkout`, and a partial clone fetches a missing object from its promisor remote as Git does.
 

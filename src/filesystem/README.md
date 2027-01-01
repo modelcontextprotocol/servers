@@ -27,7 +27,9 @@ Specify Allowed directories when starting the server:
 mcp-server-filesystem /path/to/dir1 /path/to/dir2
 ```
 
-Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below) and `--confine-roots` (under Method 2).
+Options may come before, between or after the directories: `--read-only`, `--read-only-dir <path>`, `--allow-unconfirmed-delete`, `--compact-tree` (all below), `--confine-roots` (under Method 2) and `--transport` (under [Streamable HTTP](#streamable-http)).
+
+An argument that starts with a dash and is not one of these options, such as a mistyped `--readonly`, stops the server from starting, with an error naming it. To allow a directory whose name starts with a dash, give it after `--`, which ends the options, or write it as a path, such as `./--name`.
 
 This is the only method that works on every protocol version, so it is the one to use.
 
@@ -64,7 +66,7 @@ mcp-server-filesystem --read-only-dir /path/to/reference /path/to/workspace
 - The marking is fixed at startup and holds on both protocol eras. A 2025-era client's Roots can replace the allowed directories (see Method 2), but Roots say nothing about writing, so they never lift it: a write into a read-only directory is refused whichever directories are in force, with or without `--confine-roots`.
 - `list_allowed_directories` lists the read-only directories after the allowed ones, and the server logs them to stderr at startup.
 
-The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
+The option may appear anywhere among the arguments, and takes the next argument as its directory, whatever it is. `--read-only-dir=<path>` works too. `--` ends the options, so after it `--read-only-dir` is a directory name. With `--read-only` as well, every write tool is withheld anyway. For defence in depth, make the protected directories read-only at the operating-system level as well, with file permissions or, with Docker, a bind mount's `ro` flag.
 
 ### Confirming deletions
 
@@ -161,6 +163,7 @@ The server's directory access control follows this flow:
    - On Windows, a name holding an unpaired UTF-16 surrogate, which NTFS permits, comes back with U+FFFD in its place and is refused the same way
    - On Windows, a path naming an NTFS alternate data stream (`file.txt:stream`, `file.txt::$DATA`) is refused with "Access denied - NTFS alternate data stream paths are not supported", even inside an allowed directory: a colon is accepted only as a drive letter's (`C:\`, `\\?\C:\`). A stream holds data that no directory listing or diff of the file shows. On macOS and Linux a colon is an ordinary file-name character and is not refused
    - On Windows, a path any of whose components is a reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, in any case and with or without an extension, such as `NUL.txt`) is refused with "Access denied - Windows reserved device names ... are not supported", and one any of whose components ends in a dot or a space (`file.txt.`, `dir \file.txt`) with "Access denied - Windows path components ending in a dot or a space are not supported". Windows opens the device rather than a file in the directory, and strips trailing dots and spaces so the name refers to a different file. `.` and `..` are not affected. On macOS and Linux these are ordinary file names and are not refused
+   - **The boundary is where the server reads and writes, not what an operation costs.** The server does not promise a limit on the time or memory an operation takes on the files inside the allowed directories: a very large file can make a call slow, or use a lot of memory. Some operations are limited so that they stay useful, as the API section says; that is not part of the security boundary (see [SECURITY.md](https://github.com/modelcontextprotocol/servers/blob/main/SECURITY.md))
    - **The boundary is path-based, on every platform.** Each call checks the path it is given, at the time of that call. A file is inside the allowed directories whenever a path to it is, however it got there: a file that another local process or user renames, moves or links into an allowed directory is, from that moment, within the server's reach, and the server can read or write it there. So a local process or user that can create, rename or link entries inside an allowed directory can bring other files within the server's reach. **Do not allow a directory that untrusted local users or processes can write to.** Hard links are one case of this (see the hard-link note under `write_file`), and on Windows a junction swapped in during an operation is another (the limit below)
    - **Limit on Windows: a parent directory swapped during an operation.** A path is checked and then used, and a directory on it could be replaced in between. On Linux and macOS the server anchors every write, every read of a file's content or metadata, and every directory listing, to the directory it validated, so a directory replaced with a symlink after the check cannot redirect the operation. **On Windows it cannot do that, and the operation is not protected**: a second local process that can already write inside an allowed directory can replace a parent directory with a junction (or a directory symlink) between the server's check and its open, and so redirect a read, a write or a directory listing outside the allowed directories. The server still checks the final component there (a write refuses a symlink or junction at the file's own name, and the file opened must be the one the directory holds at that name afterwards), which narrows the window without closing it. A directory listing (`list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files`) is checked on both sides of the read instead: before and after it, the listed path must have no junction or symlink on it and must name the same directory, or the call is refused with "Access denied - a directory on the path changed during the operation". That refuses a replacement still in place when the read starts or when it ends. One made and undone in between is not detected, and returns the entry names of the directory it pointed to, so this too narrows the window without closing it
      - **What it takes**: a concurrent local process with write access inside an allowed directory, winning a race against the server. No tool of this server creates a junction or a symlink, so it cannot be set up through the server alone
@@ -179,10 +182,13 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Read any file by its absolute `file://` URI, for example `file:///home/user/project/README.md`. A path with spaces or other reserved characters is percent-encoded, as in any `file://` URL.
   - Text files are returned as `text`, with a MIME type from the extension (`text/plain` for an unknown extension whose bytes are UTF-8). Images, audio, PDFs and other binary files are returned as a base64 `blob` with their MIME type (`application/octet-stream` when unknown).
   - Confined exactly as the tools are: a URI outside the allowed directories, or a symlink whose target is outside them, is refused with an `Access denied` error (`-32602`). A missing file is "resource not found" (`-32602` with the URI in the error data), and a directory is not a resource.
+  - A file over 7 MiB is refused (`-32602`) with an error that gives its size. So is a smaller text file that would take more than about 9.3 MiB as JSON, such as one made mostly of line breaks.
   - `resources/list` returns nothing: the server never enumerates the disk. Find files with `list_directory`, `directory_tree` or `search_files`, then read them by URI.
   - Results carry a cache hint of `ttlMs: 0`, `cacheScope: "private"` (2026-07-28), since a file can change at any time.
 
 ### Tools
+
+Every tool refuses a call with an argument it does not declare, before it reads or writes anything. The error names the argument and lists the names the tool accepts, for example `Unrecognized argument "dry_run" (accepted: path, edits, dryRun)`. The same holds for each item of `edit_file`'s `edits`. The server never guesses which argument was meant. The input schemas say so with `additionalProperties: false`. (Up to 2.6.0 such an argument was ignored, so `dry_run: true` made a real edit; a client that sends extra arguments must stop sending them.)
 
 - **read_text_file**
   - Read complete contents of a file as text
@@ -208,13 +214,16 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - The MIME type comes from the file extension alone (in any letter case); the contents
     are not inspected. The extension also decides the kind of content block:
 
-    | Extensions | Returned as |
-    |---|---|
-    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp` | `image` content |
-    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav` | `audio` content |
-    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type |
-    | Any other extension, or none | An embedded `resource` with the type `application/octet-stream` |
+    | Extensions                                                                                                                         | Returned as                                                     |
+    | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+    | `.apng`, `.avif`, `.bmp`, `.gif`, `.heic`, `.heif`, `.ico`, `.jpeg`, `.jpg`, `.jxl`, `.png`, `.svg`, `.tif`, `.tiff`, `.webp`      | `image` content                                                 |
+    | `.aac`, `.aif`, `.aiff`, `.flac`, `.m4a`, `.mid`, `.midi`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav`                                 | `audio` content                                                 |
+    | `.mov`, `.mp4`, `.webm`; `.docx`, `.gz`, `.pdf`, `.pptx`, `.xlsx`, `.zip`; `.csv`, `.htm`, `.html`, `.json`, `.md`, `.txt`, `.xml` | An embedded `resource` with the file's MIME type                |
+    | Any other extension, or none                                                                                                       | An embedded `resource` with the type `application/octet-stream` |
 
+  - A file over 3.5 MiB is refused with an error that gives its size: as base64,
+    carried twice in the result, more would not fit in the 10 MiB message many
+    clients accept
   - To read a UTF-8 text file as text, use `read_text_file`
 
 - **read_multiple_files**
@@ -286,7 +295,7 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
       - `oldText` (string): Text to search for: an exact substring of the file (line endings aside) or, when there is none, a run of whole lines that differ only in leading and trailing whitespace (see Matching below)
       - `newText` (string): Text to replace with
     - `dryRun` (boolean): Preview changes without applying (default: false)
-  - Returns detailed diff and match information for dry runs, otherwise applies changes
+  - Returns the diff, after a first line that says whether the file was changed: `Applied: …` for a real edit, `Dry run: …` for a preview
   - Matching: `oldText` must match the file's text exactly, except that line endings never matter and, when there is no exact match, a run of whole lines matches if each line is equal once leading and trailing whitespace is ignored. Whitespace inside a line must match; nothing fuzzier is tried. A newline at the end of `oldText` ends its last line rather than adding an empty one, so whole lines copied with their final newline still match when only indentation differs; the matched lines must then be followed by a newline in the file, and that newline is kept only if `newText` also ends with one
   - If any edit has no match, no edits are applied, and the error names the edit, quotes the closest lines of the file with line numbers, and shows the first line that differs (JSON-quoted, so tabs and trailing spaces are visible)
   - An empty `oldText` does not say which text to replace, so it is refused, in a dry run too, and no edits are applied. The exception is a file that is empty, or that an earlier edit in the same call emptied: there `newText` becomes the content. To add text to the end of a file use `append_file`, and to replace all of it use `write_file`
@@ -323,12 +332,12 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Fails if destination exists
   - A source that is itself a symbolic link (on Windows, a junction too) is
     refused with `Cannot move: <source> is a symbolic link. Neither the link
-    nor its target was moved`, wherever the link leads. A link higher up the
+nor its target was moved`, wherever the link leads. A link higher up the
     path is resolved, as it is for every tool. To move what a link points to,
     give its real path
   - A directory cannot be moved into itself: a destination inside the source
     directory fails with `Cannot move a directory into itself: <destination>
-    is inside <source>`, and nothing is moved
+is inside <source>`, and nothing is moved
   - Across filesystems (the source and destination on different mounts or
     disks), a regular file is moved by copying it to a newly created
     destination, with its permissions and modification time, and then removing
@@ -380,13 +389,23 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
     - `path` (string): Starting directory
     - `pattern` (string): Glob matched, case-sensitively, against each entry's
       path relative to `path`: `*.ext` matches entries directly under `path`,
-      `**/*.ext` or `**/name` matches at any depth
+      `**/*.ext` or `**/name` matches at any depth. A leading `#` or `!` is
+      part of the name, so `#*` finds names starting with `#` and
+      `!important.txt` finds that file; to leave entries out, use
+      `excludePatterns`. (`!( )` is an extglob: `!(a|b).txt` matches every
+      `.txt` name but those two)
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
       `directory_tree`'s. A bare name such as `node_modules` excludes an entry
       of that name at any depth and everything below it; it matches whole
-      names, so `node_modules_old` is kept. A pattern containing `*` is a glob
-      matched against the path relative to `path` as written: `*.log` excludes
-      only entries directly under `path`, `**/*.log` at any depth. A glob
+      names, so `node_modules_old` is kept. Without a `*` the name is literal,
+      whatever characters it holds: `[id]`, `(group)`, `{x}`, `a?b`, `#tmp` and
+      `!old` each exclude only entries called exactly that, and `routes/[id]`
+      that path at any depth. A pattern containing `*` is a glob matched
+      against the path relative to `path` as written: `*.log` excludes only
+      entries directly under `path`, `**/*.log` at any depth. A glob can also
+      use `?`, `[ ]`, `{ }` and extglobs such as `!( )`, so `**/file?.txt`
+      excludes `file1.txt` at any depth; a leading `#` or `!` has no other
+      special meaning in one, so `#*` excludes names starting with `#`. A glob
       ending in `/**` also excludes the directory it names, so
       `**/node_modules/**` leaves out every `node_modules` directory itself,
       not only what is inside it. An excluded entry is skipped before it is
@@ -416,11 +435,11 @@ Files inside the allowed directories are also [resources](https://modelcontextpr
   - Inputs:
     - `path` (string): Starting directory
     - `excludePatterns` (string[]): Entries to leave out, read the same way as
-      `search_files`'s: a bare name excludes that name at any depth and the
-      subtree below it, and a pattern containing `*` is a glob matched against
-      the path relative to `path` as written. A glob ending in `/**` also
-      excludes the directory it names, so it is not listed, even as empty, and
-      is never read.
+      `search_files`'s: a bare name excludes that name, literally, at any
+      depth and the subtree below it, and a pattern containing `*` is a glob
+      matched against the path relative to `path` as written. A glob ending in
+      `/**` also excludes the directory it names, so it is not listed, even as
+      empty, and is never read.
     - `depth` (positive integer, optional): How many levels to descend. `1`
       lists only the entries directly in `path`, `2` adds their children, and
       so on. Omitted, the whole tree is returned

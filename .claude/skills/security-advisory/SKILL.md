@@ -230,6 +230,33 @@ this order:
    hostile content, please send that reproduction as a new report.
    ```
 
+5. **For `filesystem`: does it leave the allowed directories, or only cost
+   something?** The server promises where it reads and writes, not how much
+   time or memory that takes (`AGENTS.md`, `SECURITY.md`, and the filesystem
+   README's "Access Control"). A report that a large or unusual file **inside**
+   the allowed directories makes a call slow, or uses a lot of memory, is **out
+   of scope**: recommend **close** (step 3) with the reply below, and an
+   ordinary public issue if the bug is worth fixing. It stays in scope when
+   anything outside the allowed directories or Roots is read, written or
+   revealed, or a read-only directory is written to. This does not apply to
+   `fetch`, whose content other people control and whose documented limits are
+   a boundary.
+
+   Until the milestone merge to `main`, the wording exists only on `v2/main`:
+   link `https://github.com/modelcontextprotocol/servers/blob/v2/main/SECURITY.md`.
+
+   ```text
+   Thank you for the report. server-filesystem confines each operation to
+   its allowed directories; it does not promise a limit on the time or memory
+   an operation takes on the files inside them. This report needs a file that
+   is already inside an allowed directory, and nothing outside is read,
+   written or revealed, so it is outside the server's security boundary as
+   documented in SECURITY.md. We are closing it on that basis. It may well be
+   a bug worth fixing: please open a public issue with the same reproduction,
+   and we will look at it there. If you can reach anything outside the allowed
+   directories, please send that as a new report.
+   ```
+
 ⚠️ **"The SDK's problem" is not a reason to say it in public.** A genuine,
 unfixed vulnerability handed to a public SDK issue is disclosed, by us, on
 someone else's behalf, before they have a fix. Route it through **that SDK's
@@ -245,7 +272,7 @@ names the symptom rather than the class:
 
 | Server | What it can reach | Classes to check |
 | --- | --- | --- |
-| `filesystem` | Reads and writes the local disk, limited to the allowed directories and the client's Roots | **Path traversal** (`..`, absolute paths, Windows drive and UNC forms, a prefix match that lets `/data` admit `/data-other`); **symlink escape** (a link inside an allowed directory pointing out of it, a link swapped in between check and use); **Roots bypass** (the allowed set not narrowed or refreshed as the client's Roots say) |
+| `filesystem` | Reads and writes the local disk, limited to the allowed directories and the client's Roots | **Path traversal** (`..`, absolute paths, Windows drive and UNC forms, a prefix match that lets `/data` admit `/data-other`); **symlink escape** (a link inside an allowed directory pointing out of it, a link swapped in between check and use); **Roots bypass** (the allowed set not narrowed or refreshed as the client's Roots say). Not a class: the time or memory an operation takes on a file inside them (item 5 above) |
 | `git` | Runs git against repository paths it is given, in repositories it trusts | **Path traversal** and **symlink escape** through a tool call's arguments, out of the configured repository; **argument injection** (a value that starts with `-` read by git as an option); **credential exposure** in tool output (`git_remote` URLs). Not a class: a hostile repository's own content (item 4 above) |
 | `fetch` | Makes outbound HTTP requests to URLs it is given | **SSRF** (loopback, private and link-local addresses, cloud metadata endpoints, a redirect or a DNS answer that lands on one); **robots bypass** (`robots.txt` not honored, or not re-checked after a redirect, when the server claims to honor it) |
 

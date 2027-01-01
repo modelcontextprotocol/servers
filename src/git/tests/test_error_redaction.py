@@ -5,8 +5,8 @@ quote a remote URL too: a partial clone's lazy fetch from its promisor remote,
 failing, reports the URL it tried, username or query and fragment included.
 Tool errors (`ToolError`) and prompt errors (JSON-RPC -32602) go to the model
 like any other output, so both pass every URL in their message through
-`redact_url`, and remove every remote-helper address the repository's
-configuration holds that `git_remote` withholds whole, since git quotes that
+`redact_url`, and remove every remote-helper address, from the configuration or
+as git resolves it, that `git_remote` withholds whole, since git quotes that
 address with nothing to mark it as a URL. The protocol tests build a real
 partial clone whose promisor remote fails, once with a 401 (where git quotes
 the username) and once with a refused connection (where it quotes the query and
@@ -219,6 +219,73 @@ async def test_helper_address_in_an_insteadof_base_is_redacted(
     assert SECRET not in text
 
 
+@pytest.mark.parametrize("base", ["http::", "http::user:"])
+@pytest.mark.parametrize("token", [SECRET, f"x\n{SECRET}"], ids=["plain", "newline"])
+async def test_helper_address_joined_by_insteadof_is_redacted(
+    partial_clone: git.Repo, refused_port: int, base: str, token: str
+):
+    # Neither the base nor the remote's own URL is the address git quotes:
+    # git joins the two.
+    partial_clone.git.config(f"url.{base}.insteadOf", "alias:")
+    point_origin_at(partial_clone, f"alias:{token}@127.0.0.1:{refused_port}/r.git")
+    text = await diff_error(partial_clone)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+@pytest.mark.parametrize(("mode", "negotiated"), ERAS)
+async def test_prompt_error_redacts_a_joined_helper_address(
+    partial_clone: git.Repo, refused_port: int, mode: str, negotiated: str
+):
+    partial_clone.git.config("url.http::.insteadOf", "alias:")
+    point_origin_at(partial_clone, f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git")
+    async with connect_era(mode, Path(partial_clone.working_dir)) as client:
+        with pytest.raises(MCPError) as excinfo:
+            await client.get_prompt(
+                "git_summarize_changes",
+                {"repo_path": str(partial_clone.working_dir), "target": "HEAD~1"},
+            )
+    assert excinfo.value.error.code == INVALID_PARAMS
+    assert "<redacted>" in excinfo.value.error.message
+    assert SECRET not in excinfo.value.error.message
+
+
+@pytest.mark.parametrize(
+    ("directory", "content"),
+    [("remotes", "URL: {url}\n"), ("branches", "{url}\n")],
+    ids=["remotes", "branches"],
+)
+async def test_helper_address_in_a_legacy_remote_file_is_redacted(
+    partial_clone: git.Repo, refused_port: int, directory: str, content: str
+):
+    # git reads the remote from these files, and `git config` does not.
+    partial_clone.git.config("--unset-all", "remote.origin.url")
+    legacy = Path(partial_clone.git_dir) / directory
+    legacy.mkdir(exist_ok=True)
+    url = f"http::{SECRET}@127.0.0.1:{refused_port}/r.git"
+    (legacy / "origin").write_text(content.format(url=url))
+    text = await diff_error(partial_clone)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+async def test_helper_address_of_a_remote_in_the_global_config_is_redacted(
+    partial_clone: git.Repo, refused_port: int
+):
+    # `git remote get-url` refuses a remote the repository does not configure.
+    partial_clone.git.config("--remove-section", "remote.origin")
+    for key, value in (
+        ("url.http::.insteadOf", "alias:"),
+        ("remote.origin.url", f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialCloneFilter", "blob:none"),
+    ):
+        partial_clone.git.config("--global", key, value)
+    text = await diff_error(partial_clone)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
 @pytest.mark.parametrize("address", ["/", "http", "//"])
 async def test_short_helper_address_does_not_unmask_a_url(
     partial_clone: git.Repo, unauthorized_port: int, address: str
@@ -336,3 +403,122 @@ def test_only_addresses_git_remote_withholds_are_collected(repo: git.Repo):
     repo.git.config("remote.bare.url", "http::tok@host/r.git")
     repo.git.config("remote.plain.url", "https://host/r.git")
     assert _withheld_helper_addresses([repo]) == ["tok@host/r.git"]
+
+
+@pytest.mark.parametrize("url", ["http::{}", "alias:{}"], ids=["helper", "joined"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("extensions.partialClone", "{url}"),
+        ("remote.{url}.promisor", "true"),
+        ("remote.{url}.partialCloneFilter", "blob:none"),
+    ],
+    ids=["extension", "promisor", "filter"],
+)
+def test_url_in_place_of_a_promisor_name_is_resolved(
+    repo: git.Repo, key: str, value: str, url: str
+):
+    # Asked before any fetch, which would add more keys for the same remote.
+    url = url.format(f"{SECRET}@host/r.git")
+    repo.git.config("url.http::.insteadOf", "alias:")
+    repo.git.config(key.format(url=url), value.format(url=url))
+    assert _withheld_helper_addresses([repo]) == [f"{SECRET}@host/r.git"]
+
+
+async def checkout_hook_error(repo: git.Repo, command: str) -> str:
+    """The error `git_checkout` returns when its hook's `git <command>` fails."""
+    repo.git.branch("other")
+    hook = Path(repo.git_dir) / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ngit {command} || exit 1\n")
+    hook.chmod(0o755)
+    async with connect(None) as session:
+        result = wire(
+            await session.call_tool(
+                "git_checkout",
+                {"repo_path": str(repo.working_dir), "branch_name": "other"},
+            )
+        )
+    assert result["isError"] is True
+    return result["content"][0]["text"]
+
+
+HOOK_COMMANDS = pytest.mark.parametrize(
+    ("rewrite", "command"),
+    [("insteadOf", "fetch origin"), ("pushInsteadOf", "push origin HEAD")],
+    ids=["fetch", "push"],
+)
+
+
+@HOOK_COMMANDS
+@pytest.mark.parametrize(
+    "token",
+    [SECRET, f"x\n{SECRET}", f"x\t{SECRET}"],
+    ids=["plain", "newline", "tab"],
+)
+async def test_helper_address_in_a_failed_hook_is_redacted(
+    repo: git.Repo, refused_port: int, rewrite: str, command: str, token: str
+):
+    # A hook can contact a remote that is no promisor, and git reports what the
+    # hook printed when it fails.
+    repo.git.config(f"url.http::.{rewrite}", "alias:")
+    repo.git.config(
+        "remote.origin.url", f"alias:{token}@127.0.0.1:{refused_port}/r.git"
+    )
+    text = await checkout_hook_error(repo, command)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+@HOOK_COMMANDS
+@pytest.mark.parametrize(
+    ("directory", "content"),
+    [("remotes", "URL: {url}\n"), ("branches", "{url}\n")],
+    ids=["remotes", "branches"],
+)
+async def test_legacy_remote_in_a_failed_hook_is_redacted(
+    repo: git.Repo,
+    refused_port: int,
+    rewrite: str,
+    command: str,
+    directory: str,
+    content: str,
+):
+    repo.git.config(f"url.http::.{rewrite}", "alias:")
+    legacy = Path(repo.git_dir) / directory
+    legacy.mkdir(exist_ok=True)
+    url = f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git"
+    (legacy / "origin").write_text(content.format(url=url))
+    text = await checkout_hook_error(repo, command)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+@pytest.mark.parametrize(
+    ("key", "command"),
+    [
+        ("branch.other.remote", "fetch"),
+        ("branch.other.pushRemote", "push"),
+        ("remote.pushDefault", "push"),
+    ],
+)
+async def test_url_in_place_of_a_remote_name_is_redacted(
+    repo: git.Repo, refused_port: int, key: str, command: str
+):
+    # `git push -u <url>` writes the URL as the branch's remote.
+    repo.git.config("url.http::.insteadOf", "alias:")
+    repo.git.config("push.default", "current")
+    repo.git.config(key, f"alias:{SECRET}@127.0.0.1:{refused_port}/r.git")
+    text = await checkout_hook_error(repo, command)
+    assert "<redacted>" in text
+    assert SECRET not in text
+
+
+def test_legacy_remote_is_found_from_a_linked_worktree(repo: git.Repo, tmp_path: Path):
+    # The files are in the main repository's directory, not the worktree's own.
+    legacy = Path(repo.git_dir) / "remotes"
+    legacy.mkdir(exist_ok=True)
+    (legacy / "origin").write_text(f"URL: http::{SECRET}@host/r.git\n")
+    repo.git.worktree("add", str(tmp_path / "linked"), "-b", "linked")
+    with git.Repo(tmp_path / "linked") as linked:
+        assert _withheld_helper_addresses([linked]) == [f"{SECRET}@host/r.git"]
