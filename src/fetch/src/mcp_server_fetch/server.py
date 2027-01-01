@@ -988,9 +988,15 @@ class _ShortName:
             self._stems.append(hashed[1])
         self._extension = short[2] or ""
         # Windows cuts a name to fill eight characters, so a shorter one holds
-        # every character of the long name that it can spell.
+        # every character of the long name that it can spell. Letters outside
+        # ASCII may count as two, so a name with any is taken to be cut.
         base = short[0].partition(".")[0]
-        self._is_cut = len(base) >= 8 or bool(hashed) or bool(self._extension)
+        self._is_cut = (
+            len(base) >= 8
+            or not base.isascii()
+            or bool(hashed)
+            or bool(self._extension)
+        )
 
     def _may_start(self, part: str, whole: bool) -> bool:
         """Whether the long name may start with ``part``, or be it if ``whole``."""

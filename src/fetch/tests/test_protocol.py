@@ -699,6 +699,11 @@ async def test_robots_disallow_matches_the_windows_file_name(
         ("/stra%C3%9Fe-archiv/", "/STRA%C3%9FE~1/page"),
         ("/%C4%B0stanbul-ar%C5%9Fiv/", "/STANBU~1/page"),
         ("/%C4%B0stanbul-ar%C5%9Fiv/", "/%C4%B0STANB~1/page"),
+        # Letters of two bytes each fill a short name sooner.
+        (
+            "/*backup/",
+            "/%E9%A1%A7%E5%AE%A2%E5%90%8D~1/page",
+        ),
         # A short name that is not cut holds the whole name.
         ("/a+b/", "/A_B~1/page"),
         ("/*b/", "/A_B~1/page"),
