@@ -682,6 +682,12 @@ async def test_robots_disallow_matches_the_windows_file_name(
         # A second short name could be anything.
         ("/documents/private/", "/DOCUME~1/PRIVAT~1/page"),
         ("/*/private/", "/DOCUME~1/PRIVAT~1/page"),
+        ("/documents/*.pdf$", "/DOCUME~1/PRIVAT~1.PDF"),
+        ("/documents/*.pdf$", "/DOCUME~1/QUARTE~1/report.pdf"),
+        ("/documents/*/drafts/", "/DOCUME~1/QUARTE~1/drafts/a"),
+        ("/documents/*?id=", "/DOCUME~1/PRIVAT~1?id=1"),
+        # A short name may drop an extension it cannot spell.
+        ("/archive.", "/ARCHIV~1"),
         # A rule on a query.
         ("/*/search-results?q=", "/x/SEARCH~1?q=1"),
         ("/private*?f[]=", "/PRIVAT~1/?f%5B%5D=1"),
@@ -708,12 +714,23 @@ async def test_robots_disallow_matches_case_and_short_name_variants(
     assert web.urls() == [ROBOTS, PAGE, ROBOTS]
 
 
-@pytest.mark.parametrize("rule", ["/", "/*", "/*/post"])
+async def test_short_names_ignore_a_rule_outside_any_group(web: FakeWeb) -> None:
+    url = "https://example.com/PRIVAT~1/page"
+    web.add(ROBOTS, plain("Disallow: /private/\nUser-agent: *\nDisallow: /x/"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
+
+
+@pytest.mark.parametrize("path", ["/blog~2/post", "/blog~2/post~3/post"])
+@pytest.mark.parametrize("rule", ["/", "/*"])
 async def test_a_rule_that_matches_any_long_name_applies_as_usual(
-    web: FakeWeb, rule: str
+    web: FakeWeb, rule: str, path: str
 ) -> None:
     # Blocking another bot from a site does not refuse its short names here.
-    url = "https://example.com/blog~2/post"
+    url = f"https://example.com{path}"
     web.add(ROBOTS, plain(f"User-agent: OtherBot\nDisallow: {rule}"))
     web.add(url, plain("public-page"))
     async with connect() as (session, _):
@@ -765,6 +782,7 @@ async def test_short_names_count_every_agents_rules_and_no_allow_rule(
         ("/private$", "/PRIVAT~1/page"),
         ("/*/archive/x*", "/blog~2/post"),
         ("/*a/b*c/d*", "/blog~2/post"),
+        ("/private/*.pdf$", "/DOCUME~1/PRIVAT~1.PDF"),
         # Not shaped like a short name.
         ("/private/", "/~private/page"),
         ("/private/", "/private~old/page"),

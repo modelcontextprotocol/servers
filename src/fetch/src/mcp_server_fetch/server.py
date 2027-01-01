@@ -40,6 +40,7 @@ import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from importlib.metadata import version
+from itertools import dropwhile
 from typing import Annotated, Any
 from urllib.parse import (
     quote,
@@ -1012,9 +1013,12 @@ class _ShortName:
         """Whether the long name may hold ``part`` and more after it.
 
         A dot in it starts an extension, if not the last one, unless the name
-        starts with that dot.
+        starts with that dot. What follows a dot at its end is unknown, and
+        may be letters that a short name drops.
         """
         if self._extension or "." not in part or not part.isascii():
+            return True
+        if part.endswith("."):
             return True
         name = part.lstrip(". ")
         return "." not in name and (
@@ -1031,7 +1035,12 @@ class _ShortName:
 
 
 def _rule_may_match_long_name(
-    rule: str, before: str, short: _ShortName, after: str, after_known: bool
+    rule: str,
+    before: str,
+    short: _ShortName,
+    after: str,
+    reversed_after: str,
+    after_known: bool,
 ) -> bool:
     """Whether a Disallow ``rule`` matches ``before``, some long name ``short``
     may stand for, and ``after``, by means of that name.
@@ -1041,7 +1050,8 @@ def _rule_may_match_long_name(
     over have to be in the name, where only the first may begin before it and
     only the last may end after it. When ``after`` holds a further short name
     (not ``after_known``), it is the part ahead of that one, and the rest of
-    the URL is assumed to match.
+    the URL is assumed to match. ``reversed_after`` is ``after`` backwards,
+    made once for all rules.
     """
     anchored = rule.endswith("$")
     parts = rule.removesuffix("$").split("*")
@@ -1052,11 +1062,6 @@ def _rule_may_match_long_name(
         return False
     if anchored and len(parts) > 1 and not parts[-1]:
         anchored = False
-    if in_before and len(parts) == 1:
-        # Ordinary matching has decided this rule.
-        return False
-    if in_before and not after_known:
-        return True
 
     first = position = 0
     if in_before:
@@ -1067,11 +1072,16 @@ def _rule_may_match_long_name(
                 break
             position = found + len(parts[first])
             first += 1
+        if first == len(parts):
+            # The rule matches whatever the name is: ordinary matching decides it.
+            return False
+        if not after_known:
+            return True
 
     last, end = len(parts), len(after)
     if after_known:
-        # Searched backwards as reversed text, since str.rfind can be slow.
-        reversed_after, start = after[::-1], 0
+        # Searched as reversed text, since str.rfind can be slow.
+        start = 0
         while last > max(first, 1):
             part = parts[last - 1][::-1]
             if anchored and last == len(parts):
@@ -1084,11 +1094,11 @@ def _rule_may_match_long_name(
             last -= 1
         end = len(after) - start
     if last <= first:
-        # The rule matches whatever the name is: ordinary matching decides it.
+        # As above: the rule does not depend on the name.
         return False
 
     left_over = parts[first:last]
-    if any(_NAME_END.search(part) for part in left_over[1:-1]):
+    if after_known and any(_NAME_END.search(part) for part in left_over[1:-1]):
         return False
     at_end_of_url = anchored and after_known and last == len(parts)
 
@@ -1099,14 +1109,18 @@ def _rule_may_match_long_name(
         # Each choice of the piece of the part that is in the name: after one
         # name end (or from the start) and up to the next (or to the end).
         for start, stop in zip([0, *(at + 1 for at in ends)], [*ends, len(part)]):
+            if first == 0 and from_before and start != len(before):
+                # The start of the rule is at the start of the URL.
+                continue
             head, name, tail = part[:start], part[start:stop], part[stop:]
-            if first == 0 and from_before:
-                if head != before:
-                    continue
-            elif head and not (
-                from_before
-                and len(head) <= len(before) - position
-                and before.endswith(head)
+            if (
+                first
+                and head
+                and not (
+                    from_before
+                    and len(head) <= len(before) - position
+                    and before.endswith(head)
+                )
             ):
                 continue
             if tail and not into_after:
@@ -1123,7 +1137,7 @@ def _rule_may_match_long_name(
                 return True
         return False
 
-    if len(left_over) == 1:
+    if len(left_over) == 1 or not after_known:
         return fits(left_over[0], from_before=True, into_after=True)
     return fits(left_over[0], from_before=True, into_after=False) and fits(
         left_over[-1], from_before=False, into_after=True
@@ -1156,11 +1170,15 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
         after += f"?{unquote(parts.query)}"
 
     short = _ShortName(match)
+    reversed_after = after[::-1]
     return any(
         _rule_may_match_long_name(
-            rule[1].strip(), before, short, after, following is None
+            rule[1].strip(), before, short, after, reversed_after, following is None
         )
-        for line in robot_txt.splitlines()
+        # A rule ahead of any user agent is not one, and parsing skips it too.
+        for line in dropwhile(
+            lambda line: "agent" not in line.split("#", 1)[0], robot_txt.splitlines()
+        )
         if (rule := _DISALLOW_RULE.match(line))
     )
 
