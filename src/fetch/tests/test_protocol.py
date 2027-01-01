@@ -669,7 +669,20 @@ async def test_robots_disallow_matches_the_windows_file_name(
         # A prefix rule may stop inside the long name.
         ("/.git", "/GITCON~1"),
         ("/my%20pri", "/MYPRIV~1/page"),
-        # A rule on a query is not compared further than the path.
+        # What follows the short name matches as well.
+        ("/private/*.pdf$", "/PRIVAT~1/a.pdf"),
+        ("/private/a/", "/PRIVAT~1/a/page"),
+        ("/*archive", "/blog~2/post"),
+        ("/*archive/*.pdf$", "/blog~2/a.pdf"),
+        ("/*/b*archive/p", "/x/blog~2/post"),
+        ("/x/*/private/", "/x/y/z/PRIVAT~1/page"),
+        ("/*.pdf$", "/REPORT~1/a.pdf"),
+        ("/report*.html$", "/REPORT~1.HTM"),
+        ("/*.git", "/GITCON~1"),
+        # A second short name could be anything.
+        ("/documents/private/", "/DOCUME~1/PRIVAT~1/page"),
+        ("/*/private/", "/DOCUME~1/PRIVAT~1/page"),
+        # A rule on a query.
         ("/*/search-results?q=", "/x/SEARCH~1?q=1"),
         ("/private*?f[]=", "/PRIVAT~1/?f%5B%5D=1"),
         ("/private?q=", "/PRIVAT~1?q=1"),
@@ -693,6 +706,20 @@ async def test_robots_disallow_matches_case_and_short_name_variants(
     assert wire(result)["isError"] is True
     assert "specifies that autonomous fetching" in text_of(result)
     assert web.urls() == [ROBOTS, PAGE, ROBOTS]
+
+
+@pytest.mark.parametrize("rule", ["/", "/*", "/*/post"])
+async def test_a_rule_that_matches_any_long_name_applies_as_usual(
+    web: FakeWeb, rule: str
+) -> None:
+    # Blocking another bot from a site does not refuse its short names here.
+    url = "https://example.com/blog~2/post"
+    web.add(ROBOTS, plain(f"User-agent: OtherBot\nDisallow: {rule}"))
+    web.add(url, plain("public-page"))
+    async with connect() as (session, _):
+        result = await call(session, {"url": url})
+    assert wire(result)["isError"] is False
+    assert "public-page" in text_of(result)
 
 
 @pytest.mark.parametrize(
@@ -727,6 +754,17 @@ async def test_short_names_count_every_agents_rules_and_no_allow_rule(
         ("/*?sort=", "/PRIVAT~1/page"),
         ("/private?q=", "/PRIVAT~1/page"),
         ("/pri?q=", "/PRIVAT~1?q=1"),
+        ("/private?q=", "/PRIVAT~1?other=1"),
+        # The rest of the URL, or the extension, rules the long name out.
+        ("/*.pdf$", "/blog~2/post"),
+        ("/*.pdf$", "/blog~2"),
+        ("/*.pdf", "/blog~2/post"),
+        ("/*.pdf$", "/blog~2.htm"),
+        ("/documents/secret.html$", "/DOCUME~1/public.html"),
+        ("/private.txt$", "/PRIVAT~1.HTM"),
+        ("/private$", "/PRIVAT~1/page"),
+        ("/*/archive/x*", "/blog~2/post"),
+        ("/*a/b*c/d*", "/blog~2/post"),
         # Not shaped like a short name.
         ("/private/", "/~private/page"),
         ("/private/", "/private~old/page"),

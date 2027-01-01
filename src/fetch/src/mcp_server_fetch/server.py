@@ -957,7 +957,7 @@ def _fold_case(text: str) -> str:
 # A path segment shaped like a short (8.3) name Windows generates: up to six
 # characters of the long name, "~", a number, and up to three characters of
 # its extension.
-_SHORT_NAME = re.compile(r"([^/.]{1,6})~[0-9]{1,6}(?:\.[^/.]{0,3})?")
+_SHORT_NAME = re.compile(r"([^/.]{1,6})~[0-9]{1,6}(?:\.([^/.]{0,3}))?")
 # After a few collisions a short name keeps only two characters of the long
 # name, followed by four hex digits of a hash.
 _HASHED_STEM = re.compile("([^/.]{1,2})[0-9a-f]{4}")
@@ -966,6 +966,168 @@ _DISALLOW_RULE = re.compile(
 )
 # What a short name drops from the long one, and what it replaces with "_".
 _SHORT_NAME_CHARACTERS = str.maketrans(":;,=+[]", "_" * 7, " .")
+# What ends a file name in a URL.
+_NAME_END = re.compile("[/?]")
+# A wildcard-free part of a rule with more name ends than this is assumed to
+# match, so that a hostile one cannot make the comparison slow.
+_MAX_NAME_ENDS = 64
+
+
+class _ShortName:
+    """A short name, as what it says about the long name it stands for."""
+
+    def __init__(self, short: re.Match[str]) -> None:
+        self._stems = [short[1]]
+        if hashed := _HASHED_STEM.fullmatch(short[1]):
+            self._stems.append(hashed[1])
+        self._extension = short[2] or ""
+
+    def _may_start(self, part: str, whole: bool) -> bool:
+        """Whether the long name may start with ``part``, or be it if ``whole``."""
+        # A short name spells other characters in ways that vary.
+        known = part
+        if not part.isascii():
+            known = re.split(r"[^\x00-\x7f]", part, maxsplit=1)[0]
+        open_ended = known != part or not whole
+        known = known.translate(_SHORT_NAME_CHARACTERS)
+        for stem in self._stems:
+            if known.startswith(stem) or (open_ended and stem.startswith(known)):
+                return True
+        return False
+
+    def _may_end(self, part: str, whole: bool) -> bool:
+        """Whether the long name may end with ``part``, or be it if ``whole``."""
+        base, dot, extension = part.rstrip(". ").rpartition(".")
+        if not extension.isascii():
+            return True
+        same = extension.translate(_SHORT_NAME_CHARACTERS)[:3] == self._extension
+        if dot and base.strip(". "):
+            return same
+        # No extension here. A leading dot, as in ".git", does not start one.
+        if whole:
+            return not self._extension
+        return not dot or same or self._may_start(part, whole=True)
+
+    def _may_go_on(self, part: str, at_start: bool) -> bool:
+        """Whether the long name may hold ``part`` and more after it.
+
+        A dot in it starts an extension, if not the last one, unless the name
+        starts with that dot.
+        """
+        if self._extension or "." not in part or not part.isascii():
+            return True
+        name = part.lstrip(". ")
+        return "." not in name and (
+            name != part and (at_start or self._may_start(part, whole=False))
+        )
+
+    def may_hold(self, part: str, at_start: bool, at_end: bool) -> bool:
+        """Whether ``part`` may be in the long name, at the given ends of it."""
+        if at_start and not self._may_start(part, whole=at_end):
+            return False
+        if at_end:
+            return self._may_end(part, whole=at_start)
+        return self._may_go_on(part, at_start)
+
+
+def _rule_may_match_long_name(
+    rule: str, before: str, short: _ShortName, after: str, after_known: bool
+) -> bool:
+    """Whether a Disallow ``rule`` matches ``before``, some long name ``short``
+    may stand for, and ``after``, by means of that name.
+
+    The parts of the rule between its wildcards are placed in ``before`` from
+    the left, and in ``after`` from the right, as far as they go. Those left
+    over have to be in the name, where only the first may begin before it and
+    only the last may end after it. When ``after`` holds a further short name
+    (not ``after_known``), it is the part ahead of that one, and the rest of
+    the URL is assumed to match.
+    """
+    anchored = rule.endswith("$")
+    parts = rule.removesuffix("$").split("*")
+    if "%" in rule:
+        parts = [unquote(part) for part in parts]
+    in_before = before.startswith(parts[0])
+    if not in_before and not parts[0].startswith(before):
+        return False
+    if anchored and len(parts) > 1 and not parts[-1]:
+        anchored = False
+    if in_before and len(parts) == 1:
+        # Ordinary matching has decided this rule.
+        return False
+    if in_before and not after_known:
+        return True
+
+    first = position = 0
+    if in_before:
+        first, position = 1, len(parts[0])
+        while first < len(parts) - anchored:
+            found = before.find(parts[first], position)
+            if found < 0:
+                break
+            position = found + len(parts[first])
+            first += 1
+
+    last, end = len(parts), len(after)
+    if after_known:
+        # Searched backwards as reversed text, since str.rfind can be slow.
+        reversed_after, start = after[::-1], 0
+        while last > max(first, 1):
+            part = parts[last - 1][::-1]
+            if anchored and last == len(parts):
+                found = 0 if reversed_after.startswith(part) else -1
+            else:
+                found = reversed_after.find(part, start)
+            if found < 0:
+                break
+            start = found + len(part)
+            last -= 1
+        end = len(after) - start
+    if last <= first:
+        # The rule matches whatever the name is: ordinary matching decides it.
+        return False
+
+    left_over = parts[first:last]
+    if any(_NAME_END.search(part) for part in left_over[1:-1]):
+        return False
+    at_end_of_url = anchored and after_known and last == len(parts)
+
+    def fits(part: str, from_before: bool, into_after: bool) -> bool:
+        ends = [found.start() for found in _NAME_END.finditer(part)]
+        if len(ends) > _MAX_NAME_ENDS and first > 0:
+            return True
+        # Each choice of the piece of the part that is in the name: after one
+        # name end (or from the start) and up to the next (or to the end).
+        for start, stop in zip([0, *(at + 1 for at in ends)], [*ends, len(part)]):
+            head, name, tail = part[:start], part[start:stop], part[stop:]
+            if first == 0 and from_before:
+                if head != before:
+                    continue
+            elif head and not (
+                from_before
+                and len(head) <= len(before) - position
+                and before.endswith(head)
+            ):
+                continue
+            if tail and not into_after:
+                continue
+            if at_end_of_url and into_after:
+                if tail != after:
+                    continue
+            elif not after[:end].startswith(tail) and (
+                after_known or not tail.startswith(after)
+            ):
+                continue
+            at_end = bool(tail) or (at_end_of_url and into_after)
+            if short.may_hold(name, at_start=bool(head), at_end=at_end):
+                return True
+        return False
+
+    if len(left_over) == 1:
+        return fits(left_over[0], from_before=True, into_after=True)
+    return fits(left_over[0], from_before=True, into_after=False) and fits(
+        left_over[-1], from_before=False, into_after=True
+    )
 
 
 def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
@@ -973,55 +1135,34 @@ def _short_name_may_be_disallowed(robot_txt: str, url: str) -> bool:
 
     Windows also opens ``/private`` as ``/PRIVAT~1``. The long name cannot be
     recovered from the short one, so this asks whether a Disallow rule could
-    match any long name it may abbreviate, and errs towards refusing: rules
-    count whichever user agent they are for, Allow rules are not consulted,
-    and what follows the short name is ignored, except that a rule on a query
-    needs the URL to have one. A rule with no wildcard that covers the whole
-    directory the short name is in is left to ordinary matching. Both arguments
-    are case-folded.
+    match the URL with any long name it may abbreviate in its place, and errs
+    towards refusing: such a rule counts whichever user agent it is for, and
+    Allow rules are not consulted. A rule that matches whatever the long name
+    is, such as ``/``, is left to ordinary matching. Both arguments are
+    case-folded.
     """
     parts = urlsplit(url)
-    before = ""
-    for segment in parts.path.split("/"):
-        short = _SHORT_NAME.fullmatch(unquote(segment))
-        if short:
-            break
-        before += unquote(segment) + "/"
-    else:
+    segments = [unquote(segment) for segment in parts.path.split("/")]
+    shorts = [_SHORT_NAME.fullmatch(segment) for segment in segments]
+    at = next((i for i, short in enumerate(shorts) if short), None)
+    if at is None or (match := shorts[at]) is None:
         return False
-    stems = [short[1]]
-    if hashed := _HASHED_STEM.fullmatch(short[1]):
-        stems.append(hashed[1])
+    before = "/".join(segments[:at]) + "/"
+    following = next((i for i, s in enumerate(shorts) if s and i > at), None)
+    after = "".join(f"/{segment}" for segment in segments[at + 1 : following])
+    if following is not None:
+        after += "/"
+    elif parts.query:
+        after += f"?{unquote(parts.query)}"
 
-    for line in robot_txt.splitlines():
-        rule = _DISALLOW_RULE.match(line)
-        if rule is None:
-            continue
-        path, query, _ = rule[1].strip().partition("?")
-        if query and not parts.query:
-            continue
-        literal, *wildcards = path.split("*")
-        anchored = bool(query) or (not wildcards and literal.endswith("$"))
-        literal = unquote(literal.removesuffix("$") if anchored else literal)
-        if before.startswith(literal):
-            # Without a wildcard, ordinary matching has decided this rule.
-            if wildcards:
-                return True
-            continue
-        if not literal.startswith(before):
-            continue
-        name, separator, _ = literal[len(before) :].partition("/")
-        # A short name spells other characters in ways that vary.
-        ascii_name = re.split(r"[^\x00-\x7f]", name, maxsplit=1)[0]
-        # The rule may give only the start of the name.
-        open_ended = ascii_name != name or not (separator or anchored)
-        long_name = ascii_name.translate(_SHORT_NAME_CHARACTERS)
-        for stem in stems:
-            if long_name.startswith(stem) or (
-                open_ended and stem.startswith(long_name)
-            ):
-                return True
-    return False
+    short = _ShortName(match)
+    return any(
+        _rule_may_match_long_name(
+            rule[1].strip(), before, short, after, following is None
+        )
+        for line in robot_txt.splitlines()
+        if (rule := _DISALLOW_RULE.match(line))
+    )
 
 
 def robots_txt_disallows(robot_txt: str, url: str, user_agent: str) -> bool | None:
@@ -1048,7 +1189,11 @@ def robots_txt_disallows(robot_txt: str, url: str, user_agent: str) -> bool | No
         # Most spellings of an ordinary URL are the same.
         if not all(parser.can_fetch(url, user_agent) for url in set(candidates)):
             return True
-    return _short_name_may_be_disallowed(folded_txt, folded[3])
+    # The two Windows spellings: names as they are, and trimmed.
+    return any(
+        _short_name_may_be_disallowed(folded_txt, candidate)
+        for candidate in set(folded[2:4])
+    )
 
 
 async def check_may_autonomously_fetch_url(

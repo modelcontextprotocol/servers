@@ -196,10 +196,10 @@ from each segment). The fetch is refused if any of these is disallowed, so `//pr
 `Disallow: /private/`.
 Each is matched case-sensitively, as RFC 9309 specifies, and again ignoring case, since an origin on Windows or macOS
 usually ignores it: `Disallow: /private` also refuses `/Private`. A segment shaped like a Windows short name, such as
-`/PRIVAT~1`, is refused when a `Disallow` rule, for any user agent and whatever the `Allow` rules say, could match a
-name it abbreviates. A rule with no wildcard that covers the whole directory the name is in, such as `Disallow: /`,
-applies as usual instead. The long name cannot be known, and neither the extension nor the rest of the path is
-compared, so this can refuse a page the rules allow: under `Disallow: /*.pdf$`, `/blog~2/post` is refused.
+`/PRIVAT~1`, is refused when a `Disallow` rule, for any user agent and whatever the `Allow` rules say, could match the
+URL with a name it abbreviates in its place. A rule that matches whatever that name is, such as `Disallow: /`,
+applies as usual instead. The long name cannot be known, so this can refuse a page
+the rules allow: under `Disallow: /*archive`, `/blog~2/post` is refused, since its name could be `blog-archive`.
 If the robots.txt request fails to connect, or is answered
 with 401, 403 or a server error (5xx), the tool refuses the fetch rather than reading the response as rules (RFC 9309
 treats a 5xx robots.txt as complete disallow); any other 4xx is treated as no rules. A byte order mark at the start of
