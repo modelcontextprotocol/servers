@@ -1341,6 +1341,111 @@ def redact_urls_in(text: str) -> str:
     return before + redacted
 
 
+# The config keys that make a remote a promisor, one a lazy fetch uses.
+_PROMISOR_KEYS = (
+    r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$"
+)
+
+
+def _lazy_fetch_urls(repo: git.Repo) -> list[str]:
+    """The URL git resolves for each remote a lazy fetch in `repo` can use.
+
+    A promisor remote's name, or `extensions.partialClone`, can itself be a
+    URL, which no other key holds, so git is asked what each one resolves to.
+    `ls-remote --get-url` answers for any name, prints the one URL a fetch
+    uses, and contacts nothing, so GitPython's refusal of a `<transport>::`
+    argument is lifted.
+    `with_exceptions=False`, since this runs while an error is being reported.
+    """
+    entries = repo.git.config(
+        "-z", "--get-regexp", _PROMISOR_KEYS, with_exceptions=False
+    )
+    names: set[str] = set()
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("remote."):
+            names.add(key[len("remote.") : key.rindex(".")])
+        else:
+            names.add(value)
+    return [
+        str(
+            repo.git.ls_remote(
+                "--get-url",
+                "--",
+                name,
+                with_exceptions=False,
+                allow_unsafe_protocols=True,
+            )
+        )
+        for name in sorted(filter(None, names))
+    ]
+
+
+def _legacy_remote_urls(repo: git.Repo) -> list[str]:
+    """Every fetch and push URL of the remotes in `.git/remotes/<name>` and
+    `.git/branches/<name>` files, as git resolves it.
+
+    `git config` does not read these files and `git remote` does not list
+    them, but a hook or filter that git runs can still use one. Few
+    repositories have any, so asking git about each costs nothing in most. The
+    files are read line by line, so no URL in them holds a newline.
+    """
+    names: set[str] = set()
+    for directory in ("remotes", "branches"):
+        try:
+            names.update(os.listdir(Path(repo.common_dir) / directory))
+        except OSError:
+            continue
+    urls: list[str] = []
+    for name in sorted(names):
+        for direction in ((), ("--push",)):
+            found = repo.git.remote(
+                "get-url", "--all", *direction, "--", name, with_exceptions=False
+            )
+            urls.extend(found.split("\n"))
+    return urls
+
+
+# The config keys that name the remote to use, each of which can hold a URL in
+# place of a name (`git push -u <url>` writes one).
+_REMOTE_NAME_KEYS = r"^(branch\..*\.(remote|pushremote)|remote\.pushdefault)$"
+
+
+def _configured_urls(repo: git.Repo) -> list[str]:
+    """Every URL the configuration can give a remote, raw and rewritten.
+
+    A hook or filter that git runs can fetch from or push to any remote, and
+    its stderr is in the error when it fails. So this holds each remote's `url`
+    and `pushurl`, each value that can be a URL in place of a remote's name
+    (`_REMOTE_NAME_KEYS`), each `insteadOf` and `pushInsteadOf` base, and each URL
+    joined with every base whose prefix it starts with. git uses only the
+    longest prefix, but one address too many hides nothing it should not. They
+    are joined here, from NUL-separated values, because `git remote -v` prints
+    them in lines and columns that a newline or a tab in a URL breaks.
+    """
+    entries = repo.git.config(
+        "-z",
+        "--get-regexp",
+        f"{_REMOTE_URL_KEYS}|{_REMOTE_NAME_KEYS}",
+        with_exceptions=False,
+    )
+    urls: list[str] = []
+    rewrites: list[tuple[str, str]] = []
+    for entry in filter(None, entries.split("\0")):
+        key, _, value = entry.partition("\n")
+        if key.startswith("url."):
+            rewrites.append((key[len("url.") : key.rindex(".")], value))
+        else:
+            urls.append(value)
+    joined = [
+        base + url[len(prefix) :]
+        for url in urls
+        for base, prefix in rewrites
+        if url.startswith(prefix)
+    ]
+    return urls + [base for base, _ in rewrites] + joined
+
+
 def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     """The remote-helper addresses `git_remote` withholds whole, in `repos`.
 
@@ -1348,30 +1453,25 @@ def _withheld_helper_addresses(repos: Sequence[git.Repo]) -> list[str]:
     when the address is no URL it can redact (`http::<token>@host/r.git`, or
     an `ext::` command line). git quotes such an address without its
     `<transport>::` (`url has no scheme: <token>@host/r.git`), so nothing in
-    the text marks it as a URL. So the address is read from the repository's
-    own configuration, from every value and `insteadOf` base `git remote -v`
-    builds a URL from, and found in the text literally, whatever git's
+    the text marks it as a URL. So the address is taken from every URL a
+    remote can have (`_configured_urls`, `_legacy_remote_urls`,
+    `_lazy_fetch_urls`), and found in the text literally, whatever git's
     wording or locale. Longest first, so one address inside another is never
     left half shown.
     """
     addresses: set[str] = set()
     for repo in repos:
-        entries = repo.git.config(
-            "-z", "--get-regexp", _REMOTE_URL_KEYS, with_exceptions=False
-        )
-        for entry in filter(None, entries.split("\0")):
-            key, _, value = entry.partition("\n")
-            values = [value]
-            for suffix in (".insteadof", ".pushinsteadof"):
-                if key.lower().endswith(suffix):
-                    values.append(key[len("url.") : -len(suffix)])
-            for url in values:
-                helper = _REMOTE_HELPER.match(url)
-                if helper is None:
-                    continue
-                address = url[helper.end() :]
-                if address and redact_url(url) == url[: helper.end()] + REDACTED:
-                    addresses.add(address)
+        for url in (
+            *_configured_urls(repo),
+            *_legacy_remote_urls(repo),
+            *_lazy_fetch_urls(repo),
+        ):
+            helper = _REMOTE_HELPER.match(url)
+            if helper is None:
+                continue
+            address = url[helper.end() :]
+            if address and redact_url(url) == url[: helper.end()] + REDACTED:
+                addresses.add(address)
     return sorted(addresses, key=len, reverse=True)
 
 
