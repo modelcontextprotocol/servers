@@ -1135,7 +1135,7 @@ def _rule_may_match_long_name(
                 continue
             head, name, tail = part[:start], part[start:stop], part[stop:]
             if (
-                first
+                (first or not from_before)
                 and head
                 and not (
                     from_before

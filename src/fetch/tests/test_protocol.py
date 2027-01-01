@@ -674,6 +674,8 @@ async def test_robots_disallow_matches_the_windows_file_name(
         ("/private/a/", "/PRIVAT~1/a/page"),
         ("/*archive", "/blog-a~2/post"),
         ("/*archive/*.pdf$", "/blog-a~2/a.pdf"),
+        ("/blog*/private/", "/blog-a~2/private/page"),
+        ("/blog*archive/", "/blog-a~2/post"),
         ("/*/b*archive/p", "/x/blog-a~2/post"),
         ("/x/*/private/", "/x/y/z/PRIVAT~1/page"),
         ("/*.pdf$", "/REPORT~1/a.pdf"),
@@ -786,6 +788,11 @@ async def test_short_names_count_every_agents_rules_and_no_allow_rule(
         ("/*archive", "/blog~2/post"),
         ("/*print", "/page~2"),
         ("/admin/", "/a~1/page"),
+        # Each part of a rule after the name is compared.
+        ("/blog*/private/", "/blog~2/post"),
+        ("/user*/edit/", "/user~12/profile"),
+        ("/doc*/secret/", "/DOCUME~1/public/page"),
+        ("/blog*archive/", "/blog~2/post"),
         # The rest of the URL, or the extension, rules the long name out.
         ("/*.pdf$", "/blog~2/post"),
         ("/*.pdf$", "/blog~2"),
