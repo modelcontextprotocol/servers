@@ -672,9 +672,9 @@ async def test_robots_disallow_matches_the_windows_file_name(
         # What follows the short name matches as well.
         ("/private/*.pdf$", "/PRIVAT~1/a.pdf"),
         ("/private/a/", "/PRIVAT~1/a/page"),
-        ("/*archive", "/blog~2/post"),
-        ("/*archive/*.pdf$", "/blog~2/a.pdf"),
-        ("/*/b*archive/p", "/x/blog~2/post"),
+        ("/*archive", "/blog-a~2/post"),
+        ("/*archive/*.pdf$", "/blog-a~2/a.pdf"),
+        ("/*/b*archive/p", "/x/blog-a~2/post"),
         ("/x/*/private/", "/x/y/z/PRIVAT~1/page"),
         ("/*.pdf$", "/REPORT~1/a.pdf"),
         ("/report*.html$", "/REPORT~1.HTM"),
@@ -697,6 +697,11 @@ async def test_robots_disallow_matches_the_windows_file_name(
         # Letters outside ASCII are not compared in a short name.
         ("/stra%C3%9Fe-archiv/", "/STRAE-~1/page"),
         ("/stra%C3%9Fe-archiv/", "/STRA%C3%9FE~1/page"),
+        ("/%C4%B0stanbul-ar%C5%9Fiv/", "/STANBU~1/page"),
+        ("/%C4%B0stanbul-ar%C5%9Fiv/", "/%C4%B0STANB~1/page"),
+        # A short name that is not cut holds the whole name.
+        ("/a+b/", "/A_B~1/page"),
+        ("/*b/", "/A_B~1/page"),
         # A final sigma is the same letter.
         ("/%CE%9F%CE%94%CE%9F%CE%A3/", "/%CE%BF%CE%B4%CE%BF%CF%83/page"),
     ],
@@ -772,6 +777,10 @@ async def test_short_names_count_every_agents_rules_and_no_allow_rule(
         ("/private?q=", "/PRIVAT~1/page"),
         ("/pri?q=", "/PRIVAT~1?q=1"),
         ("/private?q=", "/PRIVAT~1?other=1"),
+        # A name that is not cut to eight characters holds no more than it shows.
+        ("/*archive", "/blog~2/post"),
+        ("/*print", "/page~2"),
+        ("/admin/", "/a~1/page"),
         # The rest of the URL, or the extension, rules the long name out.
         ("/*.pdf$", "/blog~2/post"),
         ("/*.pdf$", "/blog~2"),

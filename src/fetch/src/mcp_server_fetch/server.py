@@ -932,14 +932,19 @@ _ESCAPES = re.compile("(?:%[0-9a-f]{2})+")
 
 
 def _lower(text: str) -> str:
-    """``text`` in lowercase, with a final sigma as the ordinary one.
+    """``text`` in lowercase, one letter for one letter, as Windows does it.
 
-    Not ``casefold()``, which also spells some letters as several (``ß`` as
-    ``ss``), as Windows does not.
+    So not ``casefold()``, which spells ``ß`` as ``ss``. ``lower()`` spells
+    one letter as two, the capital dotted I, which is put back. A final sigma
+    is made the ordinary one.
     """
-    return text.lower().replace(
-        "\N{GREEK SMALL LETTER FINAL SIGMA}", "\N{GREEK SMALL LETTER SIGMA}"
+    dotted_i = "\N{LATIN CAPITAL LETTER I WITH DOT ABOVE}"
+    sigma, final_sigma = (
+        "\N{GREEK SMALL LETTER SIGMA}",
+        "\N{GREEK SMALL LETTER FINAL SIGMA}",
     )
+    lowered = text.lower().replace(dotted_i.lower(), dotted_i)
+    return lowered.replace(final_sigma, sigma)
 
 
 def _fold_case(text: str) -> str:
@@ -982,6 +987,10 @@ class _ShortName:
         if hashed := _HASHED_STEM.fullmatch(short[1]):
             self._stems.append(hashed[1])
         self._extension = short[2] or ""
+        # Windows cuts a name to fill eight characters, so a shorter one holds
+        # every character of the long name that it can spell.
+        base = short[0].partition(".")[0]
+        self._is_cut = len(base) >= 8 or bool(hashed) or bool(self._extension)
 
     def _may_start(self, part: str, whole: bool) -> bool:
         """Whether the long name may start with ``part``, or be it if ``whole``."""
@@ -1027,6 +1036,12 @@ class _ShortName:
 
     def may_hold(self, part: str, at_start: bool, at_end: bool) -> bool:
         """Whether ``part`` may be in the long name, at the given ends of it."""
+        if (
+            not self._is_cut
+            and part.isascii()
+            and part.translate(_SHORT_NAME_CHARACTERS) not in self._stems[0]
+        ):
+            return False
         if at_start and not self._may_start(part, whole=at_end):
             return False
         if at_end:
